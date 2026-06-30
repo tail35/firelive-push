@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = ["."]
+
+[workspace.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
+gpui_macros = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
+gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
+gpui-component-macros = { git = "https://github.com/longbridge/gpui-component", package = "gpui-component-macros", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
+gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", package = "gpui-component-assets", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
+anyhow = "1"
+log = "0.4"
+smol = "2"
+parking_lot = "0.12"
+sum-tree = { version = "0.2.0", package = "zed-sum-tree" }
+
+[package]
+name = "firepush"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "firepush"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component = { workspace = true }
+anyhow.workspace = true
+log.workspace = true
+smol.workspace = true
+parking_lot.workspace = true
+sum-tree.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+codegen-units = 16
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+resvg = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+smol = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_macros = { opt-level = 3 }
+sum-tree = { opt-level = 3 }
