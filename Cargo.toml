@@ -3,12 +3,12 @@ resolver = "2"
 members = ["."]
 
 [workspace.dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
-gpui_macros = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
-gpui-component-macros = { git = "https://github.com/longbridge/gpui-component", package = "gpui-component-macros", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", package = "gpui-component-assets", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
+gpui = { git = "git@gitlab.weimiaocaishang.com:livesdkgroup/saas-live/saas-live-firepush/gui-dep/zed.git", rev = "53e4d34a71f61f13572919c04335e9da838623e6" }
+gpui_platform = { git = "git@gitlab.weimiaocaishang.com:livesdkgroup/saas-live/saas-live-firepush/gui-dep/zed.git", rev = "53e4d34a71f61f13572919c04335e9da838623e6" }
+gpui_macros = { git = "git@gitlab.weimiaocaishang.com:livesdkgroup/saas-live/saas-live-firepush/gui-dep/zed.git", rev = "53e4d34a71f61f13572919c04335e9da838623e6" }
+gpui-component = { git = "git@gitlab.weimiaocaishang.com:livesdkgroup/saas-live/saas-live-firepush/gui-dep/gpui-compoent.git", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
+gpui-component-macros = { git = "git@gitlab.weimiaocaishang.com:livesdkgroup/saas-live/saas-live-firepush/gui-dep/gpui-compoent.git", package = "gpui-component-macros", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
+gpui-component-assets = { git = "git@gitlab.weimiaocaishang.com:livesdkgroup/saas-live/saas-live-firepush/gui-dep/gpui-compoent.git", package = "gpui-component-assets", rev = "c90fab4de0be868eac0712f8dbb35d7a552b8604" }
 anyhow = "1"
 log = "0.4"
 smol = "2"
