@@ -31,7 +31,7 @@ pub struct Source {
     pub config: HashMap<String, serde_json::Value>,
 }
 
-/// 场景 (gpui 有同名结构体，别名避免歧义)
+/// 场景
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PcpushScene {
     pub id: String,
