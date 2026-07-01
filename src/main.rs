@@ -2,7 +2,6 @@
 // Ref: D:\work6\allproject_wm\saas-live\saas-live-pcpush (Tauri 2.0 source)
 
 use gpui::*;
-use gpui_component::StyledExt;
 mod pcpush_ui;
 use pcpush_ui::app::PcpushApp;
 
