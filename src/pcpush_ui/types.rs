@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 /// 聊天消息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -107,7 +109,7 @@ pub struct StreamStats {
     pub elapsed_secs: u64,
 }
 
-/// 场景
+/// 场景 (gpui 有同名结构体，别名避免歧义)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PcpushScene {
     pub id: String,
@@ -131,8 +133,6 @@ pub struct PcpushSource {
     pub config: serde_json::Value,
 }
 
-use serde::{Deserialize, Serialize};
-
 /// 源类型
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,7 +147,7 @@ pub enum SourceType {
     Screen,
 }
 
-/// 直播间 (gpui 有同名结构体，别名避免歧义)
+/// 直播间
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveRoom {
     pub id: i64,
