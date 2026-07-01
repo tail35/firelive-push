@@ -1,7 +1,7 @@
 use gpui::*;
 use gpui_component::StyledExt;
 
-/// 主窗口
+/// 主窗口 — pcpush 复刻
 pub struct PcpushApp {
     right_width: f32,
 }
@@ -41,7 +41,7 @@ impl Render for PcpushApp {
                     .child(div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("登录"))
                 )
             )
-            // Main content
+            // Main content (flex row: left + divider + right)
             .child(
                 div().flex_1().flex().flex_row().overflow_hidden()
                 // Left column: Preview + BottomBar + StatusBar
