@@ -16,6 +16,17 @@ parking_lot = "0.12"
 sum-tree = { version = "0.2.0", package = "zed-sum-tree" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded", "decoding"] }
+cpal = "0.15"
+bytes = "1"
+ringbuf = "0.4"
+flume = "0.11"
+thiserror = "2"
+bytemuck = "1"
+env_logger = "0.11"
+dirs = "5"
+reqwest = { version = "0.12", features = ["json"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [package]
 name = "firepush"
@@ -49,6 +60,12 @@ windows = { version = "0.58", features = [
     "Win32_System_Memory",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D",
+    "Win32_System_LibraryLoader",
+    "Win32_Media_Audio",
 ] }
 
 [profile.dev]
