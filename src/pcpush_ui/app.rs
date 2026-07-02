@@ -12,6 +12,10 @@ pub struct PcpushApp {
     scenes: Vec<PcpushScene>,
     active_scene_id: String,
     active_source_id: Option<String>,
+    show_room_selector: bool,
+    show_settings: bool,
+    show_login: bool,
+    show_register: bool,
 }
 
 impl PcpushApp {
@@ -25,6 +29,10 @@ impl PcpushApp {
             scenes: vec![PcpushScene { id: "scene_1".to_string(), name: "场景 1".to_string(), sources: vec![] }],
             active_scene_id: "scene_1".to_string(),
             active_source_id: None,
+            show_room_selector: false,
+            show_settings: false,
+            show_login: false,
+            show_register: false,
         }
     }
 }
@@ -65,9 +73,36 @@ impl Render for PcpushApp {
                             .items_center()
                             .pr_2()
                             .gap_1()
-                            .child(div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("直播间"))
-                            .child(div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("设置"))
-                            .child(div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("登录"))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x313244))
+                                    .text_color(rgb(0xcdd6f4))
+                                    .text_xs()
+                                    .child("直播间")
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x313244))
+                                    .text_color(rgb(0xcdd6f4))
+                                    .text_xs()
+                                    .child("设置")
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x313244))
+                                    .text_color(rgb(0xcdd6f4))
+                                    .text_xs()
+                                    .child("登录")
+                            )
                     )
             )
             // Main content
@@ -152,8 +187,8 @@ impl Render for PcpushApp {
                                     .child("30fps")
                                     .child(format!("CPU {:.0}%", 0.0))
                                     .child(format!("MEM {:.0}%", 0.0))
-                                    .child(format!("{}", self.stream_duration))
-                                    .child(format!("{}", self.record_duration))
+                                    .child("00:00:00")
+                                    .child("00:00:00")
                             )
                     )
                     .child(div().w(px(4.0)).bg(rgb(0x313244)))
