@@ -22,6 +22,7 @@ bytes = "1"
 ringbuf = "0.4"
 flume = "0.11"
 thiserror = "2"
+directories = "5"
 bytemuck = "1"
 env_logger = "0.11"
 dirs = "5"
@@ -49,6 +50,7 @@ parking_lot.workspace = true
 sum-tree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+dirs = "5"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [

@@ -3,11 +3,17 @@
 
 use gpui::*;
 mod pcpush_ui;
+mod config;
 use pcpush_ui::app::PcpushApp;
+use config::AppConfig;
 
 fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+
+        // 加载配置
+        let app_config = AppConfig::load();
+        let _ = app_config; // TODO: 后续接入配置到 UI
 
         let bounds = Bounds::new(
             Default::default(),
