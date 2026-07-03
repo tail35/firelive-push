@@ -7,6 +7,8 @@ pub struct PcpushApp {
     right_width: f32,
     is_streaming: bool,
     is_recording: bool,
+    frames_rendered: u64,
+    fps_display: SharedString,
     scenes: Vec<PcpushScene>,
     active_scene_id: String,
 }
@@ -17,7 +19,12 @@ impl PcpushApp {
             right_width: 300.0,
             is_streaming: false,
             is_recording: false,
-            scenes: vec![PcpushScene { id: "scene_1".to_string(), name: "场景 1".to_string(), sources: vec![] }],
+            frames_rendered: 0,
+            fps_display: "0 FPS".into(),
+            scenes: vec![
+                PcpushScene { id: "scene_1".to_string(), name: "场景 1".to_string(), sources: vec![] },
+                PcpushScene { id: "scene_2".to_string(), name: "场景 2".to_string(), sources: vec![] },
+            ],
             active_scene_id: "scene_1".to_string(),
         }
     }
@@ -60,34 +67,13 @@ impl Render for PcpushApp {
                             .pr_2()
                             .gap_1()
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x313244))
-                                    .text_color(rgb(0xcdd6f4))
-                                    .text_xs()
-                                    .child("直播间")
+                                div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("直播间")
                             )
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x313244))
-                                    .text_color(rgb(0xcdd6f4))
-                                    .text_xs()
-                                    .child("设置")
+                                div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("设置")
                             )
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x313244))
-                                    .text_color(rgb(0xcdd6f4))
-                                    .text_xs()
-                                    .child("登录")
+                                div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("登录")
                             )
                     )
             )
@@ -112,9 +98,59 @@ impl Render for PcpushApp {
                                     .border_color(rgb(0x313244))
                                     .rounded_md()
                                     .flex()
+                                    .flex_col()
                                     .items_center()
                                     .justify_center()
-                                    .child(div().text_color(rgb(0x45475a)).text_sm().child("D3D11 Preview — CustomPaint"))
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .text_color(rgb(0x45475a))
+                                            .child("📹")
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x585b70))
+                                            .text_sm()
+                                            .font_bold()
+                                            .child("D3D11 Preview — Frame Buffer")
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x45475a))
+                                            .text_xs()
+                                            .child("等待摄像头/D3D11 帧数据注入...")
+                                    )
+                                    .child(
+                                        div()
+                                            .gap_4()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x181825))
+                                                    .border_1()
+                                                    .border_color(rgb(0x313244))
+                                                    .text_color(rgb(0x6c7086))
+                                                    .text_xs()
+                                                    .child(format!("Frames: {}", self.frames_rendered))
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x181825))
+                                                    .border_1()
+                                                    .border_color(rgb(0x313244))
+                                                    .text_color(rgb(0x6c7086))
+                                                    .text_xs()
+                                                    .child(self.fps_display.clone())
+                                            )
+                                    )
                             )
                             .child(
                                 div()
@@ -126,9 +162,38 @@ impl Render for PcpushApp {
                                     .items_center()
                                     .px_2()
                                     .gap_2()
-                                    .child(div().px_2().py_1().rounded_sm().bg(stream_bg).text_color(if self.is_streaming { rgb(0x1e1e2e) } else { rgb(0xcdd6f4) }).text_xs().font_bold().child("▶ 推流"))
-                                    .child(div().px_2().py_1().rounded_sm().bg(record_bg).text_color(if self.is_recording { rgb(0x1e1e2e) } else { rgb(0xcdd6f4) }).text_xs().font_bold().child("⏺ 录制"))
-                                    .child(div().px_2().py_1().rounded_sm().bg(rgb(0x585b70)).text_color(rgb(0xcdd6f4)).text_xs().child("📷 截图"))
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(stream_bg)
+                                            .text_color(if self.is_streaming { rgb(0x1e1e2e) } else { rgb(0xcdd6f4) })
+                                            .text_xs()
+                                            .font_bold()
+                                            .child("▶ 推流")
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(record_bg)
+                                            .text_color(if self.is_recording { rgb(0x1e1e2e) } else { rgb(0xcdd6f4) })
+                                            .text_xs()
+                                            .font_bold()
+                                            .child("⏺ 录制")
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(rgb(0x585b70))
+                                            .text_color(rgb(0xcdd6f4))
+                                            .text_xs()
+                                            .child("📷 截图")
+                                    )
                                     .child(div().h_full().border_l_1().border_color(rgb(0x313244)))
                                     .children(self.scenes.iter().map(|s| {
                                         div()
@@ -153,8 +218,9 @@ impl Render for PcpushApp {
                                     .gap_2()
                                     .text_xs()
                                     .child("源列表:")
-                                    .child(div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("摄像头"))
-                                    .child(div().px_2().py_1().rounded_sm().bg(rgb(0x585b70)).text_color(rgb(0xcdd6f4)).text_xs().child("+"))
+                                    .child(div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("📷 摄像头"))
+                                    .child(div().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)).text_xs().child("🖥 屏幕"))
+                                    .child(div().px_2().py_1().rounded_sm().bg(rgb(0x585b70)).text_color(rgb(0xcdd6f4)).text_xs().child("+ 新增"))
                             )
                             .child(
                                 div()
@@ -187,15 +253,51 @@ impl Render for PcpushApp {
                             .bg(rgb(0x1e1e2e))
                             .border_l_1()
                             .border_color(rgb(0x313244))
-                            .child(div().flex_1().p_2().text_color(rgb(0x6c7086)).text_xs()
-                                .child("Chat messages:")
-                                .child(div().mt_1().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_xs().child("[12:30] 系统：欢迎来到直播间！"))
-                                .child(div().mt_1().px_2().py_1().rounded_sm().bg(rgb(0x45475a)).text_xs()
-                                    .child(div().text_xs().text_color(rgb(0xf38ba8)).font_bold().child("观众001"))
-                                    .child(div().text_xs().text_color(rgb(0xcdd6f4)).child("主播好！"))))
-                            .child(div().h(px(32.0)).bg(rgb(0x181825)).border_t_1().border_color(rgb(0x313244)).flex().items_center().px_2().gap_2()
-                                .child(div().flex_1().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_color(rgb(0x6c7086)).text_xs().child("Send a message..."))
-                                .child(div().px_3().py_1().rounded_sm().bg(rgb(0x89b4fa)).text_color(rgb(0x1e1e2e)).text_xs().font_bold().child("Send")))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .p_2()
+                                    .text_color(rgb(0x6c7086))
+                                    .text_xs()
+                                    .child("Chat messages:")
+                                    .child(div().mt_1().px_2().py_1().rounded_sm().bg(rgb(0x313244)).text_xs().child("[12:30] 🤖 系统：欢迎来到直播间！"))
+                                    .child(div().mt_1().px_2().py_1().rounded_sm().bg(rgb(0x45475a)).text_xs()
+                                        .child(div().text_xs().text_color(rgb(0xf38ba8)).font_bold().child("👤 观众001"))
+                                        .child(div().text_xs().text_color(rgb(0xcdd6f4)).child("主播好！")))
+                            )
+                            .child(
+                                div()
+                                    .h(px(48.0))
+                                    .bg(rgb(0x181825))
+                                    .border_t_1()
+                                    .border_color(rgb(0x313244))
+                                    .flex()
+                                    .items_center()
+                                    .px_2()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .px_3()
+                                            .py_1_5()
+                                            .rounded_sm()
+                                            .bg(rgb(0x313244))
+                                            .text_color(rgb(0x6c7086))
+                                            .text_xs()
+                                            .child("输入弹幕...")
+                                    )
+                                    .child(
+                                        div()
+                                            .px_4()
+                                            .py_1_5()
+                                            .rounded_sm()
+                                            .bg(rgb(0x89b4fa))
+                                            .text_color(rgb(0x1e1e2e))
+                                            .text_xs()
+                                            .font_bold()
+                                            .child("发送")
+                                    )
+                            )
                     )
             )
     }
