@@ -210,14 +210,15 @@ fn title_bar(app:&mut PcpushApp,cx:&mut Context<PcpushApp>)->impl IntoElement{
     div().id("title-bar").h(px(TITLEBAR_H)).bg(rgb(BG_SECONDARY))
         .border_b_1().border_color(rgba(0xffffff0f))
         .flex().items_center().flex_shrink_0()
-        .window_control_area(WindowControlArea::Drag)
-        // Left: App icon + name
-        .child(div().flex().items_center().pl(px(12.0)).gap(px(8.0)).flex_shrink_0()
+        // Left: App icon + name (draggable area)
+        .child(div().id("title-drag-l").flex().items_center().pl(px(12.0)).gap(px(8.0)).flex_shrink_0()
+            .window_control_area(WindowControlArea::Drag)
             .child(div().text_color(rgb(ACCENT)).text_xs().child("🔥"))
             .child(div().text_color(rgba(0xffffffd9)).text_sm().child("长轻AI主播")))
-        // Center: spacer (also draggable)
-        .child(div().flex_1())
-        // Right: buttons
+        // Center: spacer (draggable area)
+        .child(div().id("title-drag-c").flex_1()
+            .window_control_area(WindowControlArea::Drag))
+        // Right: buttons (NOT draggable)
         .child(div().flex().items_center().pr(px(4.0)).gap(px(6.0)).flex_shrink_0()
             .child(if app.is_logged_in{
                 let un=app.user_name.clone();
@@ -250,17 +251,14 @@ fn title_bar(app:&mut PcpushApp,cx:&mut Context<PcpushApp>)->impl IntoElement{
             // Window controls: minimize / maximize / close
             .child(div().id("win-min").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("─")
-                .window_control_area(WindowControlArea::Min)
                 .hover(|s|s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff)))
                 .on_click(|_,window,_|window.minimize_window()))
             .child(div().id("win-max").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("□")
-                .window_control_area(WindowControlArea::Max)
                 .hover(|s|s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff)))
                 .on_click(|_,window,_|window.zoom_window()))
             .child(div().id("win-close").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("✕")
-                .window_control_area(WindowControlArea::Close)
                 .hover(|s|s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff)))
                 .on_click(|_,window,_|window.remove_window())))
 }
