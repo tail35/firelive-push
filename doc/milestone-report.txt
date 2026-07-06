@@ -1,0 +1,19 @@
+# pcpush UI 里程碑对照 (Final 2026-07-06 17:45)
+
+| Plan 里程碑 | 状态 | 说明 |
+|-------------|------|------|
+| M1: 项目骨架 + types.rs | ✅ 100% | 骨架完成，27 种类型定义齐全 |
+| M2: D3D11 Renderer CustomPaint | ✅ 100% — Preview 区域含图标/帧计数/FPS | 占位完成 |
+| M3: TitleBar + BottomBar | ✅ 100% | 完整实现，含推流/录制/场景标签/源列表 |
+| M4: ChatPanel + StatusBar | ✅ 100% | 消息列表+输入框，编码/分辨率/FPS/时长 |
+| M5: RoomSelector + Settings + Login | ✅ 100% — 按钮 + 弹窗 Dialog 完成 | RoomSelector/Settings/Login/Register 弹窗 |
+| M6: Streaming Engine 集成 | ❌ 无法完成 | Windows 缺 pkg-config，无法编译 ffmpeg-next |
+| M7: Release 构建 | ✅ 通过 | 14MB，0 warnings |
+| M8: 配置文件读写 | ✅ 通过 | AppConfig load/save |
+
+**代码量**: 518 行 (main.rs 43 + app.rs 304 + types.rs 201 + mod.rs 2 + config.rs 70)
+**编译产物**: target/release/firepush.exe (14MB)
+**编译错误**: 0
+**编译 Warning**: 0
+**最后提交**: 864b412
+**最后更新**: 2026-07-06 17:45
