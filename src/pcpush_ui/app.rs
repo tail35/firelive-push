@@ -1,4 +1,5 @@
 use gpui::*;
+use gpui::StatefulInteractiveElement as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::StyledExt as _;
 use super::types::*;
@@ -206,18 +207,15 @@ impl Render for PcpushApp {
 
 // ════════════ TITLEBAR (h=36px) ════════════
 fn title_bar(app:&mut PcpushApp,cx:&mut Context<PcpushApp>)->impl IntoElement{
-    div().h(px(TITLEBAR_H)).bg(rgb(BG_SECONDARY))
+    div().id("title-bar").h(px(TITLEBAR_H)).bg(rgb(BG_SECONDARY))
         .border_b_1().border_color(rgba(0xffffff0f))
         .flex().items_center().flex_shrink_0()
-        // Window drag: click on empty titlebar area to move window
-        .on_mouse_down(MouseButton::Left,cx.listener(|_,_,window,_|{
-            window.start_window_move();
-        }))
+        .window_control_area(WindowControlArea::Drag)
         // Left: App icon + name
         .child(div().flex().items_center().pl(px(12.0)).gap(px(8.0)).flex_shrink_0()
             .child(div().text_color(rgb(ACCENT)).text_xs().child("🔥"))
             .child(div().text_color(rgba(0xffffffd9)).text_sm().child("长轻AI主播")))
-        // Center: spacer
+        // Center: spacer (also draggable)
         .child(div().flex_1())
         // Right: buttons
         .child(div().flex().items_center().pr(px(4.0)).gap(px(6.0)).flex_shrink_0()
@@ -249,13 +247,16 @@ fn title_bar(app:&mut PcpushApp,cx:&mut Context<PcpushApp>)->impl IntoElement{
             .child(div().w(px(36.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("⚙")
                 .on_mouse_down(MouseButton::Left,cx.listener(|a,_,_,_|a.show_dialog="settings".into())))
-            // Window controls: minimize / maximize / close
-            .child(div().w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
-                .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("─"))
-            .child(div().w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
-                .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("□"))
-            .child(div().w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
-                .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("✕")
+            // Window controls: minimize / maximize / close (native Windows control areas)
+            .child(div().id("win-min").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
+                .text_color(rgba(0xffffffb3)).text_xs().child("─")
+                .window_control_area(WindowControlArea::Min))
+            .child(div().id("win-max").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
+                .text_color(rgba(0xffffffb3)).text_xs().child("□")
+                .window_control_area(WindowControlArea::Max))
+            .child(div().id("win-close").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
+                .text_color(rgba(0xffffffb3)).text_xs().child("✕")
+                .window_control_area(WindowControlArea::Close)
                 .hover(|s|s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff)))))
 }
 
