@@ -251,14 +251,17 @@ fn title_bar(app:&mut PcpushApp,cx:&mut Context<PcpushApp>)->impl IntoElement{
             // Window controls: minimize / maximize / close
             .child(div().id("win-min").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("─")
+                .window_control_area(WindowControlArea::Min)
                 .hover(|s|s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff)))
                 .on_click(|_,window,_|window.minimize_window()))
             .child(div().id("win-max").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("□")
+                .window_control_area(WindowControlArea::Max)
                 .hover(|s|s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff)))
                 .on_click(|_,window,_|window.zoom_window()))
             .child(div().id("win-close").w(px(46.0)).h(px(TITLEBAR_H)).flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("✕")
+                .window_control_area(WindowControlArea::Close)
                 .hover(|s|s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff)))
                 .on_click(|_,window,_|window.remove_window())))
 }
