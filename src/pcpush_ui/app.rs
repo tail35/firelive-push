@@ -209,6 +209,10 @@ fn title_bar(app:&mut PcpushApp,cx:&mut Context<PcpushApp>)->impl IntoElement{
     div().h(px(TITLEBAR_H)).bg(rgb(BG_SECONDARY))
         .border_b_1().border_color(rgba(0xffffff0f))
         .flex().items_center().flex_shrink_0()
+        // Window drag: click on empty titlebar area to move window
+        .on_mouse_down(MouseButton::Left,cx.listener(|_,_,window,_|{
+            window.start_window_move();
+        }))
         // Left: App icon + name
         .child(div().flex().items_center().pl(px(12.0)).gap(px(8.0)).flex_shrink_0()
             .child(div().text_color(rgb(ACCENT)).text_xs().child("🔥"))
