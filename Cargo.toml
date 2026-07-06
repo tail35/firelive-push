@@ -50,9 +50,18 @@ parking_lot.workspace = true
 sum-tree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-dirs = "5"
+nokhwa.workspace = true
+cpal.workspace = true
+flume.workspace = true
+bytemuck.workspace = true
+bytes.workspace = true
+ringbuf.workspace = true
+thiserror.workspace = true
+env_logger.workspace = true
+dirs.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-capture = "2"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -62,6 +71,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Memory",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Direct3D11",

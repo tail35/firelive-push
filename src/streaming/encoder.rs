@@ -1,0 +1,353 @@
+//! Video/Audio encoder using ffmpeg-next 8.x API
+
+use crate::streaming::{EncodedPacket, PacketKind, StreamingError, VideoFrame};
+use crate::streaming::traits::{AudioEncoderTrait, VideoEncoderTrait};
+use ffmpeg_next as ffmpeg;
+use ffmpeg::{codec, encoder, format, frame, picture, software, Dictionary, Packet, Rational};
+use std::time::Instant;
+
+// ═══════ Video Encoder (H.264 via ffmpeg) ═══════
+
+pub struct VideoEncoder {
+    encoder: encoder::Video,
+    scaler: software::scaling::Context,
+    input_width: u32,
+    input_height: u32,
+    output_width: u32,
+    output_height: u32,
+    fps: u32,
+    start_time: Instant,
+    packet: Packet,
+}
+
+impl VideoEncoder {
+    pub fn new(
+        input_w: u32,
+        input_h: u32,
+        output_w: u32,
+        output_h: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self, StreamingError> {
+        ffmpeg::init().map_err(|e| StreamingError::Encoder(format!("ffmpeg::init: {}", e)))?;
+
+        let codec = encoder::find(codec::Id::H264).ok_or_else(|| {
+            StreamingError::Encoder("H.264 encoder not found".to_string())
+        })?;
+
+        {
+            let name = codec.name();
+            log::info!("[VideoEncoder] codec: {}", name);
+        }
+
+        let ctx = codec::context::Context::new_with_codec(codec);
+        let mut encoder = ctx
+            .encoder()
+            .video()
+            .map_err(|e| StreamingError::Encoder(format!("encoder.video: {}", e)))?;
+
+        encoder.set_width(output_w as _);
+        encoder.set_height(output_h as _);
+        encoder.set_format(format::Pixel::YUV420P);
+        encoder.set_frame_rate(Some(Rational(fps as i32, 1)));
+        encoder.set_time_base(Rational(1, 1000));
+        encoder.set_bit_rate((bitrate_kbps * 1000) as _);
+
+        let mut opts = Dictionary::new();
+        opts.set("preset", "ultrafast");
+        opts.set("tune", "zerolatency");
+        opts.set("profile", "baseline");
+        opts.set("g", &(fps * 2).to_string());
+
+        let opened = encoder
+            .open_with(opts)
+            .map_err(|e| StreamingError::Encoder(format!("open encoder: {}", e)))?;
+
+        // SwsContext: BGRA -> YUV420P
+        let scaler = software::scaling::Context::get(
+            format::Pixel::BGRA,
+            input_w,
+            input_h,
+            format::Pixel::YUV420P,
+            output_w,
+            output_h,
+            software::scaling::Flags::BILINEAR,
+        )
+        .map_err(|e| StreamingError::Encoder(format!("scaler: {}", e)))?;
+
+        Ok(Self {
+            encoder: opened,
+            scaler,
+            input_width: input_w,
+            input_height: input_h,
+            output_width: output_w,
+            output_height: output_h,
+            fps,
+            start_time: Instant::now(),
+            packet: Packet::empty(),
+        })
+    }
+
+    pub fn encode(&mut self, input: &VideoFrame) -> Result<Vec<EncodedPacket>, StreamingError> {
+        // BGRA input -> Video frame via sws_scale
+        let mut bgra = frame::Video::empty();
+        unsafe {
+            bgra.alloc(format::Pixel::BGRA, self.input_width, self.input_height);
+        }
+        {
+            let stride = bgra.stride(0);
+            let data_slice = bgra.data_mut(0);
+            for row in 0..self.input_height as usize {
+                let src_start = row * self.input_width as usize * 4;
+                let src_end = src_start + self.input_width as usize * 4;
+                if src_end <= input.data.len() {
+                    let dst_start = row * stride;
+                    data_slice[dst_start..dst_start + self.input_width as usize * 4]
+                        .copy_from_slice(&input.data[src_start..src_end]);
+                }
+            }
+        }
+
+        let mut yuv = frame::Video::empty();
+        self.scaler
+            .run(&bgra, &mut yuv)
+            .map_err(|e| StreamingError::Encoder(format!("sws_scale: {}", e)))?;
+
+        let pts = self.start_time.elapsed().as_millis() as i64;
+        yuv.set_pts(Some(pts));
+        yuv.set_kind(picture::Type::None);
+
+        self.encoder
+            .send_frame(&yuv)
+            .map_err(|e| StreamingError::Encoder(format!("send_frame: {}", e)))?;
+
+        let mut packets = Vec::new();
+        loop {
+            match self.encoder.receive_packet(&mut self.packet) {
+                Ok(()) => {
+                    let data = self.packet.data().unwrap_or(&[]).to_vec();
+                    let is_key = self.packet.is_key();
+                    packets.push(EncodedPacket {
+                        data,
+                        is_keyframe: is_key,
+                        timestamp_ms: pts as u64,
+                        kind: PacketKind::Video,
+                    });
+                }
+                Err(e) => {
+                    let err_str = format!("{:?}", e);
+                    if err_str.contains("EAGAIN") {
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(packets)
+    }
+
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>, StreamingError> {
+        self.encoder
+            .send_eof()
+            .map_err(|e| StreamingError::Encoder(format!("send_eof: {}", e)))?;
+
+        let mut packets = Vec::new();
+        loop {
+            match self.encoder.receive_packet(&mut self.packet) {
+                Ok(()) => {
+                    if let Some(data) = self.packet.data() {
+                        packets.push(EncodedPacket {
+                            data: data.to_vec(),
+                            is_keyframe: self.packet.is_key(),
+                            timestamp_ms: 0,
+                            kind: PacketKind::Video,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let err_str = format!("{:?}", e);
+                    if err_str.contains("EAGAIN") {
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(packets)
+    }
+
+    pub fn output_resolution(&self) -> (u32, u32) {
+        (self.output_width, self.output_height)
+    }
+}
+
+impl VideoEncoderTrait for VideoEncoder {
+    fn encode(&mut self, input: &VideoFrame) -> Result<Vec<EncodedPacket>, StreamingError> {
+        VideoEncoder::encode(self, input)
+    }
+    fn flush(&mut self) -> Result<Vec<EncodedPacket>, StreamingError> {
+        VideoEncoder::flush(self)
+    }
+    fn output_resolution(&self) -> (u32, u32) {
+        VideoEncoder::output_resolution(self)
+    }
+}
+
+// ═══════ Audio Encoder (AAC via ffmpeg) ═══════
+
+pub struct AudioEncoder {
+    encoder: encoder::Audio,
+    resampler: Option<software::resampling::Context>,
+    input_sample_rate: u32,
+    input_channels: u16,
+    frame_samples: usize,
+    start_time: Instant,
+    packet: Packet,
+}
+
+impl AudioEncoder {
+    pub fn new(
+        sample_rate: u32,
+        channels: u16,
+        bitrate_kbps: u32,
+    ) -> Result<Self, StreamingError> {
+        ffmpeg::init().map_err(|e| StreamingError::Encoder(format!("ffmpeg::init: {}", e)))?;
+
+        let codec = encoder::find(codec::Id::AAC)
+            .or_else(|| encoder::find_by_name("aac"))
+            .ok_or_else(|| StreamingError::Encoder("AAC encoder not found".to_string()))?;
+
+        let ctx = codec::context::Context::new_with_codec(codec);
+        let mut encoder = ctx
+            .encoder()
+            .audio()
+            .map_err(|e| StreamingError::Encoder(format!("encoder.audio: {}", e)))?;
+
+        encoder.set_rate(sample_rate as i32);
+        encoder.set_channel_layout(ffmpeg::ChannelLayout::default(channels as i32));
+        encoder.set_format(format::Sample::F32(format::sample::Type::Packed));
+        encoder.set_bit_rate((bitrate_kbps * 1000) as _);
+        encoder.set_time_base(Rational(1, sample_rate as i32));
+
+        let opened = encoder
+            .open()
+            .map_err(|e| StreamingError::Encoder(format!("open: {}", e)))?;
+
+        let frame_size = opened.frame_size() as usize;
+
+        log::info!(
+            "[AudioEncoder] {}ch/{}Hz/{}kbps, frame_size={}",
+            channels,
+            sample_rate,
+            bitrate_kbps,
+            frame_size
+        );
+
+        Ok(Self {
+            encoder: opened,
+            resampler: None,
+            input_sample_rate: sample_rate,
+            input_channels: channels,
+            frame_samples: frame_size,
+            start_time: Instant::now(),
+            packet: Packet::empty(),
+        })
+    }
+
+    /// Encode raw PCM f32 to AAC
+    pub fn encode_raw_aac(&mut self, data: &[u8]) -> Result<Vec<EncodedPacket>, StreamingError> {
+        // Convert PCM f32 bytes back to f32 samples
+        let samples: &[f32] = bytemuck::cast_slice(data);
+        let channels = self.input_channels as usize;
+        let frame_step = self.frame_samples * channels;
+
+        let mut packets = Vec::new();
+        let mut pos = 0;
+        while pos + frame_step <= samples.len() {
+            let chunk = &samples[pos..pos + frame_step];
+            pos += frame_step;
+
+            let mut audio_frame = frame::Audio::new(
+                format::Sample::F32(format::sample::Type::Packed),
+                self.frame_samples,
+                ffmpeg::ChannelLayout::default(self.input_channels as i32),
+            );
+            audio_frame.set_rate(self.input_sample_rate);
+            {
+                let plane = audio_frame.plane_mut::<f32>(0);
+                plane.copy_from_slice(chunk);
+            }
+
+            let pts = self.start_time.elapsed().as_millis() as i64;
+            audio_frame.set_pts(Some(pts));
+
+            self.encoder
+                .send_frame(&audio_frame)
+                .map_err(|e| StreamingError::Encoder(format!("audio send_frame: {}", e)))?;
+
+            loop {
+                match self.encoder.receive_packet(&mut self.packet) {
+                    Ok(()) => {
+                        if let Some(d) = self.packet.data() {
+                            packets.push(EncodedPacket {
+                                data: d.to_vec(),
+                                is_keyframe: true,
+                                timestamp_ms: pts as u64,
+                                kind: PacketKind::Audio,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let s = format!("{:?}", e);
+                        if s.contains("EAGAIN") {
+                            break;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(packets)
+    }
+
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>, StreamingError> {
+        self.encoder
+            .send_eof()
+            .map_err(|e| StreamingError::Encoder(format!("audio send_eof: {}", e)))?;
+
+        let mut packets = Vec::new();
+        loop {
+            match self.encoder.receive_packet(&mut self.packet) {
+                Ok(()) => {
+                    if let Some(d) = self.packet.data() {
+                        packets.push(EncodedPacket {
+                            data: d.to_vec(),
+                            is_keyframe: true,
+                            timestamp_ms: 0,
+                            kind: PacketKind::Audio,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let s = format!("{:?}", e);
+                    if s.contains("EAGAIN") {
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(packets)
+    }
+}
+
+impl AudioEncoderTrait for AudioEncoder {
+    fn encode_raw_aac(&mut self, data: &[u8]) -> Result<Vec<EncodedPacket>, StreamingError> {
+        AudioEncoder::encode_raw_aac(self, data)
+    }
+    fn flush(&mut self) -> Result<Vec<EncodedPacket>, StreamingError> {
+        AudioEncoder::flush(self)
+    }
+}

@@ -1,6 +1,3 @@
-// firepush - pcpush UI based on GPUI-Component
-// Ref: D:\work6\allproject_wm\saas-live\saas-live-pcpush (Tauri 2.0 source)
-
 use gpui::*;
 mod pcpush_ui;
 mod config;
@@ -11,9 +8,8 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
 
-        // 加载配置
         let app_config = AppConfig::load();
-        let _ = app_config; // TODO: 后续接入配置到 UI
+        let _ = app_config;
 
         let bounds = Bounds::new(
             Default::default(),
@@ -27,7 +23,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("长轻AI主播推流工具".into()),
+                    title: Some("长轻AI主播".into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
