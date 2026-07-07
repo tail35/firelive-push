@@ -29,9 +29,11 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| {
-                let app = PcpushApp::new(cx);
-                cx.new(|_| app)
+            |window, cx| {
+                cx.new(|cx| {
+                    let view = cx.new(|cx| PcpushApp::new(window, cx));
+                    gpui_component::Root::new(view, window, cx)
+                })
             },
         )
         .expect("Failed to open window");
