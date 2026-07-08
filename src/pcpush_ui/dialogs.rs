@@ -642,12 +642,25 @@ impl Render for SettingsWindow {
                     // Content
                     .child(
                         div().flex_1().flex().flex_col().p(px(16.0)).overflow_hidden()
-                            .child(match tab {
-                                0 => stream_tab(self.streams.clone(), enc, res, fps, self.bitrate_input.as_ref().unwrap().clone(), cx),
-                                1 => record_tab(rec_fmt, rec_q, self.rec_path_input.as_ref().unwrap().clone(), cx),
-                                2 => hotkey_tab(self.hotkeys.clone()),
-                                3 => general_tab(lang, crash, auto_s, auto_v, hw, cx),
-                                _ => div().into_any_element(),
+                            .child({
+                                let mut w = div().overflow_hidden();
+                                if tab != 0 { w = w.h(px(0.0)); }
+                                w.child(stream_tab(self.streams.clone(), enc, res, fps, self.bitrate_input.as_ref().unwrap().clone(), cx))
+                            })
+                            .child({
+                                let mut w = div().overflow_hidden();
+                                if tab != 1 { w = w.h(px(0.0)); }
+                                w.child(record_tab(rec_fmt, rec_q, self.rec_path_input.as_ref().unwrap().clone(), cx))
+                            })
+                            .child({
+                                let mut w = div().overflow_hidden();
+                                if tab != 2 { w = w.h(px(0.0)); }
+                                w.child(hotkey_tab(self.hotkeys.clone()))
+                            })
+                            .child({
+                                let mut w = div().overflow_hidden();
+                                if tab != 3 { w = w.h(px(0.0)); }
+                                w.child(general_tab(lang, crash, auto_s, auto_v, hw, cx))
                             })
                             .child(div().flex_1())
                             .child(
