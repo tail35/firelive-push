@@ -615,8 +615,6 @@ impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(_window, cx);
         let tab = self.tab;
-        let streams = self.streams.clone();
-        let hotkeys = self.hotkeys.clone();
         let enc = self.enc_format;
         let res = self.resolution;
         let fps = self.fps_sel;
@@ -627,8 +625,6 @@ impl Render for SettingsWindow {
         let auto_s = self.auto_start;
         let auto_v = self.auto_vcam;
         let hw = self.hw_accel;
-        let bitrate_ent = self.bitrate_input.as_ref().unwrap().clone();
-        let rec_path_ent = self.rec_path_input.as_ref().unwrap().clone();
 
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
             .child(dlg_titlebar("\u{8bbe}\u{7f6e}", cx))
@@ -647,9 +643,9 @@ impl Render for SettingsWindow {
                     .child(
                         div().flex_1().flex().flex_col().p(px(16.0)).overflow_hidden()
                             .child(match tab {
-                                0 => stream_tab(streams.clone(), enc, res, fps, bitrate_ent, cx),
-                                1 => record_tab(rec_fmt, rec_q, rec_path_ent, cx),
-                                2 => hotkey_tab(hotkeys),
+                                0 => stream_tab(self.streams.clone(), enc, res, fps, self.bitrate_input.as_ref().unwrap().clone(), cx),
+                                1 => record_tab(rec_fmt, rec_q, self.rec_path_input.as_ref().unwrap().clone(), cx),
+                                2 => hotkey_tab(self.hotkeys.clone()),
                                 3 => general_tab(lang, crash, auto_s, auto_v, hw, cx),
                                 _ => div().into_any_element(),
                             })
