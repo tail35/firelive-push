@@ -204,7 +204,7 @@ impl Render for LoginWindow {
         let err = self.error.clone();
         let loading = self.loading;
 
-        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
             .child(dlg_titlebar("登录", cx))
             .child(
                 div().p(px(16.0)).flex().flex_col().gap(px(12.0)).flex_1()
@@ -329,7 +329,7 @@ impl Render for RegisterWindow {
         let loading = self.loading;
         let cd = self.countdown;
 
-        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
             .child(dlg_titlebar("\u{6ce8}\u{518c}", cx))
             .child(
                 div().p(px(16.0)).flex().flex_col().gap(px(10.0)).flex_1()
@@ -455,7 +455,7 @@ impl Render for ForgotWindow {
         let err = self.error.clone();
         let ok = self.success.clone();
 
-        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
             .child(dlg_titlebar("\u{627e}\u{56de}\u{5bc6}\u{7801}", cx))
             .child(
                 div().p(px(16.0)).flex().flex_col().gap(px(10.0)).flex_1()
@@ -546,7 +546,7 @@ impl Render for RoomWindow {
         let ls = self.search.as_ref().unwrap().clone();
         let rooms = self.rooms.clone();
 
-        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
             .child(dlg_titlebar("\u{9009}\u{62e9}\u{76f4}\u{64ad}\u{95f4}", cx))
             .child(
                 div().p(px(12.0)).flex().flex_col().gap(px(8.0)).flex_1()
