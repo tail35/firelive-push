@@ -1,0 +1,74 @@
+# firepush Settings 窗口 vs pcpush SettingsModal.tsx 对照分析
+
+## 窗口模式 (已实现 ✅)
+
+SettingsWindow 在独立窗口中渲染，结构与 pcpush 基本一致。
+
+### 侧边导航 (sidebar) ✅
+| pcpush | firepush | 状态 |
+|--------|----------|------|
+| 推流 (width:120px) | 推流 (w=100px) | ⚠ 侧边栏宽度不一致 (120 vs 100) |
+| 录制 | 录制 | ✅ |
+| 热键 | 热键 | ✅ |
+| 通用 | 通用 | ✅ |
+
+### Tab 0: 推流设置 (stream) — ❌ 严重不符
+
+| 字段 | pcpush 实现 | firepush 实现 | 差距 |
+|------|-------------|---------------|------|
+| **推流地址列表** | ✅ 可动态增减，每行: label+input+delete+add按钮 | ❌ 完全缺失 | **重大遗漏** |
+| **编码格式** | `<select>`: H.264 / H.265 | ✅ 按钮切换 (H.264 / H.265) | 功能等效，样式不同 |
+| **输出分辨率** | `<select>`: 1920×1080, 1280×720, 3840×2160 | ❌ 缺失 | **遗漏** |
+| **帧率** | `<select>`: 30fps / 60fps | ✅ 输入框 (placeholder "30") | 应该是 select 而非 input |
+| **码率 (kbps)** | `<input type="number">`: min=500, max=20000 | ✅ 输入框 (placeholder "4000") | 功能接近 |
+| **宽度/高度** | ❌ 不应单独出现 (被 resolution 代替) | ✅ 有输入框 | **pcpush 中没有这个字段** |
+
+### Tab 1: 录制设置 (record) — ❌ 严重不完整
+
+| 字段 | pcpush 实现 | firepush 实现 | 差距 |
+|------|-------------|---------------|------|
+| **录制格式** | `<select>`: MP4 / MKV / FLV / TS | ✅ 仅 MP4 + MKV 按钮 | **缺少 FLV, TS 选项** |
+| **录制路径** | 输入框 + "浏览"按钮 | ❌ 仅显示路径 "C:\Users\Videos\" + 浏览按钮 | **无输入框可编辑** |
+| **录制质量** | `<select>`: 高 / 中 / 低 | ✅ 高/中/低按钮 | 功能等效 |
+
+### Tab 2: 热键设置 (hotkey) — ❌ 不一致
+
+| 快捷键 | pcpush 定义 | firepush 定义 | 差距 |
+|--------|-------------|---------------|------|
+| 开始/停止推流 | Ctrl+Shift+S | Ctrl+F1 | **不匹配** |
+| 开始/停止录制 | Ctrl+Shift+R | Ctrl+F2 | **不匹配** |
+| 截图 | Ctrl+Shift+P | Ctrl+F3 | **不匹配** |
+| 切换到场景 1-5 | Ctrl+1~5 | Ctrl+1~5 | ✅ |
+
+**firepush 用了 F1-F5 组合键，pcpush 用了 Ctrl+Shift+S 等**。应该用 pcpush 的定义。
+
+### Tab 3: 通用设置 (general) — ❌ 不一致
+
+| 字段 | pcpush 实现 | firepush 实现 | 差距 |
+|------|-------------|---------------|------|
+| **语言** | `<select>`: 简体中文 / English | ❌ 完全缺失 | **重大遗漏** |
+| **崩溃后自动恢复推流** | Checkbox, id="crash-recovery" | ❌ label 为"崩溃后自动恢复推流" — 但 firepush 用的是"崩溃后自动恢复推流"(不完全匹配) | Label 文字不一致 |
+| **开机自启** | Checkbox, id="auto-start" | ✅ | |
+| **启动时自动开启虚拟摄像头** | Checkbox, id="auto-vcam" | ❌ 完全缺失 | **重大遗漏** |
+| **使用硬件编码加速 (推荐)** | Checkbox, id="hw-accel" | ✅ label 为"硬件加速编码" | Label 不完全匹配 |
+
+---
+
+## 总结: 需要修复的问题
+
+1. **侧边栏宽度**: 120px (不是 100px)
+2. **Tab 0 (推流)**:
+   - 新增: 推流地址列表 (动态增删)
+   - 新增: 输出分辨率 select
+   - 删除: 宽度/高度输入 (pcpush 没有)
+   - 改为: 帧率 select (不是 input)
+3. **Tab 1 (录制)**:
+   - 新增: FLV, TS 选项
+   - 改为: 录制路径支持编辑 (不只是浏览)
+4. **Tab 2 (热键)**:
+   - 改为: 使用 Ctrl+Shift+S/R/P 等 (不是 Ctrl+F1~5)
+5. **Tab 3 (通用)**:
+   - 新增: 语言 select
+   - 新增: 启动时自动开启虚拟摄像头 checkbox
+   - 修正: label 文字对齐 pcpush
+6. **Footer 按钮**: 位置/文字对齐 pcpush (取消/保存)
