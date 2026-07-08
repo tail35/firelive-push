@@ -680,7 +680,7 @@ fn toggle_btn(label: &str, active: bool, cx: &mut Context<SettingsWindow>, f: im
         .border_1().border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
         .text_color(if active { rgb(0xffffff) } else { rgb(TEXT_SECONDARY) })
         .text_xs().cursor_pointer().child(label.to_string())
-        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, _cx| f(v)))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| { f(v); cx.notify(); }))
         .into_any_element()
 }
 
@@ -694,7 +694,7 @@ fn cancel_btn(cx: &mut Context<SettingsWindow>) -> AnyElement {
 fn save_btn(cx: &mut Context<SettingsWindow>) -> AnyElement {
     div().px(px(16.0)).py(px(6.0)).rounded_sm().bg(rgb(ACCENT))
         .text_color(rgb(0xffffff)).text_xs().cursor_pointer().child("\u{4fdd}\u{5b58}")
-        .on_mouse_down(MouseButton::Left, cx.listener(|v, _e, w, cx| { v.save(w, cx); w.remove_window(); }))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, w, cx| { v.save(w, cx); cx.notify(); w.remove_window(); }))
         .into_any_element()
 }
 
@@ -710,7 +710,7 @@ fn check_row(label: &str, checked: bool, hint: Option<&str>, cx: &mut Context<Se
         inner.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!("({})", h)))
     } else { inner }
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, _cx| f(v)))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| { f(v); cx.notify(); }))
         .into_any_element()
 }
 
@@ -742,8 +742,9 @@ fn stream_tab(
                         .child(
                             div().px(px(6.0)).py(px(2.0)).rounded_sm()
                                 .text_color(rgb(BG_DANGER)).text_xs().cursor_pointer().child("\u{d7}")
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, _cx| {
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
                                     v.streams.retain(|x| x.id != sid);
+                                    cx.notify();
                                 }))
                         )
                 }))
@@ -751,8 +752,9 @@ fn stream_tab(
                     div().px(px(10.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
                         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer()
                         .child("+ \u{6dfb}\u{52a0}\u{63a8}\u{6d41}\u{5730}\u{5740}")
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, _cx| {
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
                             v.streams.push(StreamItem { id: gen_id(), url: "rtmp://localhost/live/newstream".into() });
+                            cx.notify();
                         }))
                 )
         )
