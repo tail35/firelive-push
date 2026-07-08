@@ -6,7 +6,7 @@ use super::app::{BG_PRIMARY, BG_SECONDARY, BG_INPUT, BG_ACTIVE, BG_DANGER, TEXT_
 #[derive(Clone)]
 pub struct StreamItem {
     pub id: String,
-    pub url: String,
+    pub url_input: Option<Entity<InputState>>,
 }
 
 #[derive(Clone)]
@@ -592,7 +592,7 @@ impl SettingsWindow {
         let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("D:\\Videos\\Recordings"));
         Self {
             tab: 0,
-            streams: vec![StreamItem { id: gen_id(), url: "rtmp://live-push.example.com/live/streamkey".into() }],
+            streams: vec![StreamItem { id: gen_id(), url_input: None }],
             enc_format: 0, resolution: 0, fps_sel: 1,
             bitrate_input: Some(bitrate_input),
             rec_format: 0, rec_path_input: Some(rec_path_input), rec_quality: 0,
@@ -602,7 +602,13 @@ impl SettingsWindow {
         }
     }
 
-    fn ensure_inputs(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for item in &mut self.streams {
+            if item.url_input.is_none() {
+                item.url_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder("rtmp://...")));
+            }
+        }
+    }
 
     fn save(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         let _bitrate = self.bitrate_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
@@ -735,9 +741,11 @@ fn stream_tab(
                                 .child(format!("\u{63a8}\u{6d41} {}", sno))
                         )
                         .child(
-                            div().flex_1().px(px(10.0)).py(px(6.0)).rounded_sm().bg(rgb(BG_INPUT))
-                                .border_1().border_color(rgb(BORDER)).text_xs()
-                                .child(if s.url.is_empty() { "rtmp://...".to_string() } else { s.url.clone() })
+                            if let Some(ref ent) = s.url_input {
+                                Input::new(ent).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
                         )
                         .child(
                             div().px(px(6.0)).py(px(2.0)).rounded_sm()
@@ -753,7 +761,7 @@ fn stream_tab(
                         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer()
                         .child("+ \u{6dfb}\u{52a0}\u{63a8}\u{6d41}\u{5730}\u{5740}")
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
-                            v.streams.push(StreamItem { id: gen_id(), url: "rtmp://localhost/live/newstream".into() });
+                            v.streams.push(StreamItem { id: gen_id(), url_input: None });
                             cx.notify();
                         }))
                 )
