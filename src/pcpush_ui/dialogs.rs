@@ -630,7 +630,6 @@ impl Render for SettingsWindow {
             .child(dlg_titlebar("\u{8bbe}\u{7f6e}", cx))
             .child(
                 div().flex().flex_row().flex_1().overflow_hidden()
-                    // Sidebar
                     .child(
                         div().w(px(120.0)).flex_shrink_0().flex().flex_col().gap(px(1.0)).p(px(6.0))
                             .bg(rgb(BG_SECONDARY)).border_r_1().border_color(rgb(BORDER))
@@ -639,29 +638,12 @@ impl Render for SettingsWindow {
                             .child(nav_btn("\u{70ed}\u{952e}\u{8bbe}\u{7f6e}", 2, tab, cx))
                             .child(nav_btn("\u{901a}\u{7528}\u{8bbe}\u{7f6e}", 3, tab, cx))
                     )
-                    // Content
                     .child(
                         div().flex_1().flex().flex_col().p(px(16.0)).overflow_hidden()
-                            .child({
-                                let mut w = div().overflow_hidden();
-                                if tab != 0 { w = w.h(px(0.0)); }
-                                w.child(stream_tab(self.streams.clone(), enc, res, fps, self.bitrate_input.as_ref().unwrap().clone(), cx))
-                            })
-                            .child({
-                                let mut w = div().overflow_hidden();
-                                if tab != 1 { w = w.h(px(0.0)); }
-                                w.child(record_tab(rec_fmt, rec_q, self.rec_path_input.as_ref().unwrap().clone(), cx))
-                            })
-                            .child({
-                                let mut w = div().overflow_hidden();
-                                if tab != 2 { w = w.h(px(0.0)); }
-                                w.child(hotkey_tab(self.hotkeys.clone()))
-                            })
-                            .child({
-                                let mut w = div().overflow_hidden();
-                                if tab != 3 { w = w.h(px(0.0)); }
-                                w.child(general_tab(lang, crash, auto_s, auto_v, hw, cx))
-                            })
+                            .child(if tab == 0 { stream_tab(self.streams.clone(), enc, res, fps, self.bitrate_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 1 { record_tab(rec_fmt, rec_q, self.rec_path_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 2 { hotkey_tab(self.hotkeys.clone()) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 3 { general_tab(lang, crash, auto_s, auto_v, hw, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(div().flex_1())
                             .child(
                                 div().flex().items_center().justify_end().gap(px(8.0)).pt(px(12.0)).border_t_1().border_color(rgb(BORDER))
@@ -680,7 +662,7 @@ fn nav_btn(label: &str, tab: usize, current: usize, cx: &mut Context<SettingsWin
         .bg(if tab == current { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
         .text_color(if tab == current { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
         .text_xs().cursor_pointer().child(label.to_string())
-        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, _cx| v.tab = tab))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| { v.tab = tab; cx.notify(); }))
         .into_any_element()
 }
 
