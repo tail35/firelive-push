@@ -1,5 +1,7 @@
 use gpui::*;
 use gpui_component::input::{Input, InputState};
+use gpui_component::select::*;
+use gpui_component::IndexPath;
 use super::app::PcpushApp;
 use super::app::{BG_PRIMARY, BG_SECONDARY, BG_INPUT, BG_ACTIVE, BG_DANGER, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, BORDER, ACCENT};
 
@@ -571,15 +573,15 @@ impl Render for RoomWindow {
 pub struct SettingsWindow {
     pub tab: usize,
     pub streams: Vec<StreamItem>,
-    pub enc_format: usize,
-    pub resolution: usize,
-    pub fps_sel: usize,
+    pub enc_format: Entity<SelectState<Vec<&'static str>>>,
+    pub resolution: Entity<SelectState<Vec<&'static str>>>,
+    pub fps_sel: Entity<SelectState<Vec<&'static str>>>,
     pub bitrate_input: Option<Entity<InputState>>,
-    pub rec_format: usize,
+    pub rec_format: Entity<SelectState<Vec<&'static str>>>,
     pub rec_path_input: Option<Entity<InputState>>,
-    pub rec_quality: usize,
+    pub rec_quality: Entity<SelectState<Vec<&'static str>>>,
     pub hotkeys: Vec<HotkeyItem>,
-    pub language: usize,
+    pub language: Entity<SelectState<Vec<&'static str>>>,
     pub crash_recovery: bool,
     pub auto_start: bool,
     pub auto_vcam: bool,
@@ -590,14 +592,20 @@ impl SettingsWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("4500"));
         let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("D:\\Videos\\Recordings"));
+        let enc_format = cx.new(|cx| SelectState::new(vec!["H.264", "H.265"], Some(IndexPath::default()), window, cx));
+        let resolution = cx.new(|cx| SelectState::new(vec!["1920×1080", "1280×720", "3840×2160"], Some(IndexPath::default()), window, cx));
+        let fps_sel = cx.new(|cx| SelectState::new(vec!["30 fps", "60 fps"], Some(IndexPath::new(1)), window, cx));
+        let rec_format = cx.new(|cx| SelectState::new(vec!["MP4", "MKV", "FLV", "TS"], Some(IndexPath::default()), window, cx));
+        let rec_quality = cx.new(|cx| SelectState::new(vec!["高", "中", "低"], Some(IndexPath::default()), window, cx));
+        let language = cx.new(|cx| SelectState::new(vec!["中文", "English"], Some(IndexPath::default()), window, cx));
         Self {
             tab: 0,
             streams: vec![StreamItem { id: gen_id(), url_input: None }],
-            enc_format: 0, resolution: 0, fps_sel: 1,
+            enc_format, resolution, fps_sel,
             bitrate_input: Some(bitrate_input),
-            rec_format: 0, rec_path_input: Some(rec_path_input), rec_quality: 0,
+            rec_format, rec_path_input: Some(rec_path_input), rec_quality,
             hotkeys: hk_defaults(),
-            language: 0,
+            language,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
         }
     }
@@ -613,6 +621,12 @@ impl SettingsWindow {
     fn save(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         let _bitrate = self.bitrate_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
         let _rec_path = self.rec_path_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        let _enc = self.enc_format.read(cx).selected_value().copied();
+        let _res = self.resolution.read(cx).selected_value().copied();
+        let _fps = self.fps_sel.read(cx).selected_value().copied();
+        let _rec_fmt = self.rec_format.read(cx).selected_value().copied();
+        let _rec_q = self.rec_quality.read(cx).selected_value().copied();
+        let _lang = self.language.read(cx).selected_value().copied();
         // TODO: persist settings
     }
 }
@@ -621,12 +635,6 @@ impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(_window, cx);
         let tab = self.tab;
-        let enc = self.enc_format;
-        let res = self.resolution;
-        let fps = self.fps_sel;
-        let rec_fmt = self.rec_format;
-        let rec_q = self.rec_quality;
-        let lang = self.language;
         let crash = self.crash_recovery;
         let auto_s = self.auto_start;
         let auto_v = self.auto_vcam;
@@ -646,10 +654,10 @@ impl Render for SettingsWindow {
                     )
                     .child(
                         div().flex_1().flex().flex_col().p(px(16.0)).overflow_hidden()
-                            .child(if tab == 0 { stream_tab(self.streams.clone(), enc, res, fps, self.bitrate_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
-                            .child(if tab == 1 { record_tab(rec_fmt, rec_q, self.rec_path_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 0 { stream_tab(self.streams.clone(), &self.enc_format, &self.resolution, &self.fps_sel, self.bitrate_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 1 { record_tab(&self.rec_format, &self.rec_quality, self.rec_path_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 2 { hotkey_tab(self.hotkeys.clone()) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
-                            .child(if tab == 3 { general_tab(lang, crash, auto_s, auto_v, hw, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 3 { general_tab(&self.language, crash, auto_s, auto_v, hw, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(div().flex_1())
                             .child(
                                 div().flex().items_center().justify_end().gap(px(8.0)).pt(px(12.0)).border_t_1().border_color(rgb(BORDER))
@@ -724,7 +732,9 @@ fn check_row(label: &str, checked: bool, hint: Option<&str>, cx: &mut Context<Se
 
 fn stream_tab(
     streams: Vec<StreamItem>,
-    enc: usize, res: usize, fps: usize,
+    enc: &Entity<SelectState<Vec<&'static str>>>,
+    res: &Entity<SelectState<Vec<&'static str>>>,
+    fps: &Entity<SelectState<Vec<&'static str>>>,
     bitrate_ent: Entity<InputState>,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
@@ -772,21 +782,12 @@ fn stream_tab(
                 .child(
                     div().flex_1().flex().flex_col().gap(px(4.0))
                         .child(opt_label("\u{7f16}\u{7801}\u{683c}\u{5f0f}"))
-                        .child(
-                            div().flex().gap(px(6.0))
-                                .child(toggle_btn("H.264", enc == 0, cx, |v| v.enc_format = 0))
-                                .child(toggle_btn("H.265", enc == 1, cx, |v| v.enc_format = 1))
-                        )
+                        .child(Select::new(enc))
                 )
                 .child(
                     div().flex_1().flex().flex_col().gap(px(4.0))
                         .child(opt_label("\u{8f93}\u{51fa}\u{5206}\u{8fa8}\u{7387}"))
-                        .child(
-                            div().flex().flex_wrap().gap(px(6.0))
-                                .child(toggle_btn("1920\u{d7}1080", res == 0, cx, |v| v.resolution = 0))
-                                .child(toggle_btn("1280\u{d7}720",  res == 1, cx, |v| v.resolution = 1))
-                                .child(toggle_btn("3840\u{d7}2160", res == 2, cx, |v| v.resolution = 2))
-                        )
+                        .child(Select::new(res))
                 )
         )
         .child(
@@ -794,11 +795,7 @@ fn stream_tab(
                 .child(
                     div().flex_1().flex().flex_col().gap(px(4.0))
                         .child(opt_label("\u{5e27}\u{7387}"))
-                        .child(
-                            div().flex().gap(px(6.0))
-                                .child(toggle_btn("30 fps", fps == 0, cx, |v| v.fps_sel = 0))
-                                .child(toggle_btn("60 fps", fps == 1, cx, |v| v.fps_sel = 1))
-                        )
+                        .child(Select::new(fps))
                 )
                 .child(
                     div().flex_1().flex().flex_col().gap(px(4.0))
@@ -812,7 +809,8 @@ fn stream_tab(
 // ── Tab 1: Record ──
 
 fn record_tab(
-    rec_fmt: usize, rec_q: usize,
+    rec_fmt: &Entity<SelectState<Vec<&'static str>>>,
+    rec_q: &Entity<SelectState<Vec<&'static str>>>,
     rec_path_ent: Entity<InputState>,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
@@ -823,13 +821,7 @@ fn record_tab(
                 .child(
                     div().flex().flex_col().gap(px(4.0))
                         .child(opt_label("\u{5f55}\u{5236}\u{683c}\u{5f0f}"))
-                        .child(
-                            div().flex().gap(px(6.0))
-                                .child(toggle_btn("MP4", rec_fmt == 0, cx, |v| v.rec_format = 0))
-                                .child(toggle_btn("MKV", rec_fmt == 1, cx, |v| v.rec_format = 1))
-                                .child(toggle_btn("FLV", rec_fmt == 2, cx, |v| v.rec_format = 2))
-                                .child(toggle_btn("TS",  rec_fmt == 3, cx, |v| v.rec_format = 3))
-                        )
+                        .child(Select::new(rec_fmt))
                 )
                 .child(
                     div().flex().flex_col().gap(px(4.0))
@@ -846,12 +838,7 @@ fn record_tab(
                 .child(
                     div().flex().flex_col().gap(px(4.0))
                         .child(opt_label("\u{5f55}\u{5236}\u{8d28}\u{91cf}"))
-                        .child(
-                            div().flex().gap(px(6.0))
-                                .child(toggle_btn("\u{9ad8}", rec_q == 0, cx, |v| v.rec_quality = 0))
-                                .child(toggle_btn("\u{4e2d}", rec_q == 1, cx, |v| v.rec_quality = 1))
-                                .child(toggle_btn("\u{4f4e}", rec_q == 2, cx, |v| v.rec_quality = 2))
-                        )
+                        .child(Select::new(rec_q).menu_width(px(100.0)))
                 )
         )
         .into_any_element()
@@ -885,7 +872,7 @@ fn hotkey_tab(hotkeys: Vec<HotkeyItem>) -> AnyElement {
 // ── Tab 3: General ──
 
 fn general_tab(
-    lang: usize,
+    lang: &Entity<SelectState<Vec<&'static str>>>,
     crash_recovery: bool,
     auto_start: bool,
     auto_vcam: bool,
@@ -897,11 +884,7 @@ fn general_tab(
         .child(
             div().flex().flex_col().gap(px(4.0))
                 .child(opt_label("\u{8bed}\u{8a00}"))
-                .child(
-                    div().flex().gap(px(6.0))
-                        .child(toggle_btn("\u{7b80}\u{4f53}\u{4e2d}\u{6587}", lang == 0, cx, |v| v.language = 0))
-                        .child(toggle_btn("English", lang == 1, cx, |v| v.language = 1))
-                )
+                .child(Select::new(lang).menu_width(px(100.0)))
         )
         .child(
             div().flex().flex_col().gap(px(4.0))
