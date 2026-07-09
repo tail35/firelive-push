@@ -4,6 +4,7 @@ use gpui::StatefulInteractiveElement as _;
 use gpui_component::input::{Input, InputState};
 use super::types::*;
 use super::dialogs::*;
+use super::config::load_session;
 
 // ════════════ THEME ════════════
 pub const BG_PRIMARY:    u32 = 0x1a1a2e;
@@ -44,7 +45,9 @@ pub struct PcpushApp {
     right_width: f32, bottom_height: f32,
     pub is_streaming: bool, pub is_recording: bool,
     pub is_logged_in: bool, pub user_name: String,
-    pub active_room: Option<String>, chat_tab: u8,
+    pub account: String, pub token: String,
+    pub active_room: Option<ActiveRoom>, pub push_urls: PushUrls, pub push_env: String,
+    chat_tab: u8,
     scenes: Vec<PcpushScene>, active_scene_id: String, active_source_id: Option<String>,
     messages: Vec<ChatMessage>, announcement: String,
     chat_input: Option<Entity<InputState>>,
@@ -61,11 +64,26 @@ impl PcpushApp {
     }
 
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        let session = load_session();
+        let (is_logged_in, user_name, account, token, active_room, push_urls, push_env) = match session {
+            Some(s) => (
+                s.status,
+                if s.status { s.account.clone() } else { String::new() },
+                s.account.clone(),
+                s.token.clone(),
+                if s.status && s.room_id > 0 { Some(ActiveRoom { id: s.room_id, name: s.room_name.clone() }) } else { None },
+                s.push_urls.clone(),
+                s.env.clone(),
+            ),
+            None => (false, String::new(), String::new(), String::new(), None, PushUrls::default(), "production".into()),
+        };
         Self {
             right_width: RIGHT_W, bottom_height: BOTTOMBAR_H,
             is_streaming: false, is_recording: false,
-            is_logged_in: false, user_name: String::new(),
-            active_room: None, chat_tab: 0,
+            is_logged_in, user_name,
+            account, token,
+            active_room, push_urls, push_env,
+            chat_tab: 0,
             scenes: vec![
                 PcpushScene { id: "s1".into(), name: "场景 1".into(), sources: vec![
                     PcpushSource { id: "src1".into(), name: "摄像头".into(), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null },
@@ -136,9 +154,12 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
             .child(div().text_color(rgba(0xffffffd9)).text_sm().child("长轻AI主播")))
         .child(div().id("title-drag").h_full().flex_1().window_control_area(WindowControlArea::Drag))
         .child(div().flex().items_center().h_full().gap(px(6.0)).flex_shrink_0()
-            .child(if app.is_logged_in {
+            .child(            if app.is_logged_in {
                 let un = app.user_name.clone();
-                let rl = app.active_room.clone().unwrap_or_else(|| "选择直播间 ▼".into());
+                let rl = match &app.active_room {
+                    Some(r) => r.name.clone(),
+                    None => "请选直播id".into(),
+                };
                 let main_app2 = main_app.clone();
                 div().flex().items_center().gap(px(6.0)).flex_shrink_0()
                     .child(div().px(px(10.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgba(0xffffff33))
@@ -171,8 +192,8 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
             })
             .child(div().w(px(36.0)).h_full().flex().items_center().justify_center()
                 .text_color(rgba(0xffffffb3)).text_xs().cursor_pointer().child("⚙")
-                .on_mouse_down(MouseButton::Left, cx.listener(|_a, _e, _w, cx| {
-                    open_settings_window(cx);
+                .on_mouse_down(MouseButton::Left, cx.listener(move |_a, _e, _w, cx| {
+                    open_settings_window(cx, main_app.clone());
                 }))))
         .child(div().flex().items_center().h_full().flex_shrink_0()
             .child(div().id("win-min").w(px(46.0)).h_full().flex().items_center().justify_center()

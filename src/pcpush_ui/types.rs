@@ -161,6 +161,13 @@ pub struct LiveRoom {
     pub player_url: String,
 }
 
+/// 当前选中的直播间（仅携带渲染与拉流所需的 id/name）
+#[derive(Debug, Clone, Default)]
+pub struct ActiveRoom {
+    pub id: i64,
+    pub name: String,
+}
+
 /// 直播间 URL 信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveRoomUrls {
@@ -170,25 +177,25 @@ pub struct LiveRoomUrls {
     pub play_urls: PlayUrls,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PushUrls {
     pub tc: UrlPair,
     pub ws: UrlPair,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UrlPair {
     pub test: String,
     pub prod: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayUrls {
     pub tc: PlayUrlSet,
     pub ws: PlayUrlSet,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayUrlSet {
     pub flv_test: String,
     pub flv_prod: String,

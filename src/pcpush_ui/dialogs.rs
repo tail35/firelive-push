@@ -5,9 +5,71 @@ use gpui_component::IndexPath;
 use super::app::PcpushApp;
 use super::app::{BG_PRIMARY, BG_SECONDARY, BG_INPUT, BG_ACTIVE, BG_DANGER, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, BORDER, ACCENT};
 
+use serde::{Deserialize, Serialize};
+use futures::channel::oneshot;
+use std::time::Duration;
+use super::types::*;
+use super::config::{read_server_base_url, http_get_json, http_post_json};
+
+// ════════════ 后端请求/响应结构 ════════════
+
+#[derive(Serialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct LoginResp {
+    code: i32,
+    message: String,
+    data: Option<LoginData>,
+}
+
+#[derive(Deserialize)]
+struct LoginData {
+    token: String,
+    user: LoginUser,
+}
+
+#[derive(Deserialize)]
+struct LoginUser {
+    username: Option<String>,
+    email: Option<String>,
+    nickname: Option<String>,
+}
+
+impl LoginData {
+    fn user_name(&self) -> String {
+        self.user
+            .nickname
+            .clone()
+            .or(self.user.username.clone())
+            .or(self.user.email.clone())
+            .unwrap_or_else(|| "用户".into())
+    }
+}
+
+#[derive(Deserialize)]
+struct RoomListResp {
+    code: i32,
+    message: String,
+    data: Vec<LiveRoom>,
+}
+
+/// /live-rooms/{id}/urls 响应信封（与登录、房间列表一致：{code,message,data}）
+#[derive(Deserialize)]
+struct RoomUrlsResp {
+    code: i32,
+    message: String,
+    data: Option<LiveRoomUrls>,
+}
+
 #[derive(Clone)]
 pub struct StreamItem {
     pub id: String,
+    pub label: String,
+    pub url: String,
     pub url_input: Option<Entity<InputState>>,
 }
 
@@ -115,23 +177,32 @@ pub fn open_forgot_window(cx: &mut App) {
     ).ok();
 }
 
-pub fn open_settings_window(cx: &mut App) {
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                Size { width: px(660.0), height: px(520.0) },
-            ))),
-            titlebar: Some(TitlebarOptions { title: Some("设置".into()), appears_transparent: true, traffic_light_position: None }),
-            ..Default::default()
-        },
-        |window, cx| {
-            cx.new(|cx| {
-                let view = cx.new(|cx| SettingsWindow::new(window, cx));
-                gpui_component::Root::new(view, window, cx)
-            })
-        },
-    ).ok();
+pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
+    // 必须推迟到事件处理器（标题栏点击，此时 PcpushApp 被可变借用）结束后再读 main_app，
+    // 否则同步 read/update 会触发 GPUI 运行时借用 panic，导致设置窗口打不开。
+    let ma = main_app.clone();
+    cx.defer(move |cx| {
+        let (push_urls, env) = ma
+            .update(cx, |app, _cx| (app.push_urls.clone(), app.push_env.clone()))
+            .unwrap_or_default();
+        let ma2 = ma.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    Size { width: px(660.0), height: px(520.0) },
+                ))),
+                titlebar: Some(TitlebarOptions { title: Some("设置".into()), appears_transparent: true, traffic_light_position: None }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let view = cx.new(|cx| SettingsWindow::new(window, cx, push_urls, env, Some(ma2.clone())));
+                    gpui_component::Root::new(view, window, cx)
+                })
+            },
+        ).ok();
+    });
 }
 
 pub fn open_room_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
@@ -177,22 +248,54 @@ impl LoginWindow {
 
     fn ensure_inputs(&mut self, _w: &mut Window, _cx: &mut Context<Self>) {}
 
-    fn do_login(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
-        let email_str = self.email.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default();
-        let pwd_str = self.pwd.as_ref().map(|p| p.read(cx).value().to_string()).unwrap_or_default();
-        if email_str.is_empty() || pwd_str.is_empty() {
+    fn do_login(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let email = self.email.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default();
+        let pwd = self.pwd.as_ref().map(|p| p.read(cx).value().to_string()).unwrap_or_default();
+        if email.is_empty() || pwd.is_empty() {
             self.error = "请输入邮箱和密码".into();
             return;
         }
         self.loading = true;
         self.error.clear();
-        if let Some(ref main_app) = self.main_app {
-            main_app.update(cx, |app, _cx| {
-                app.is_logged_in = true;
-                app.user_name = email_str.split('@').next().unwrap_or("用户").into();
-            }).ok();
-        }
-        self.loading = false;
+        let base = read_server_base_url();
+        let main_app = self.main_app.clone();
+        let (tx, rx) = oneshot::channel::<Result<LoginResp, String>>();
+        http_post_json(format!("{}/auth/login", base), LoginReq { username: email.clone(), password: pwd }, tx);
+        cx.spawn_in(w, async move |this, cx| {
+            match rx.await {
+                Ok(Ok(resp)) if resp.code == 0 && resp.data.is_some() => {
+                    let data = resp.data.unwrap();
+                    let uname = data.user_name();
+                    let tok = data.token.clone();
+                    if let Some(app) = &main_app {
+                        app.update(cx, |app, _cx| {
+                            app.is_logged_in = true;
+                            app.user_name = uname.clone();
+                            app.account = email.clone();
+                            app.token = tok.clone();
+                        }).ok();
+                    }
+                    super::config::save_session(&super::config::Session {
+                        account: email.clone(),
+                        token: tok,
+                        status: true,
+                        room_id: 0,
+                        room_name: String::new(),
+                        env: "production".into(),
+                        push_urls: PushUrls::default(),
+                    });
+                    let _ = cx.update(|window, _app| window.remove_window());
+                }
+                Ok(Ok(resp)) => {
+                    let msg = if resp.message.is_empty() { "登录失败".into() } else { resp.message };
+                    this.update(cx, |win, _cx| { win.error = msg; win.loading = false; }).ok();
+                }
+                Ok(Err(e)) => {
+                    this.update(cx, |win, _cx| { win.error = format!("网络错误: {}", e); win.loading = false; }).ok();
+                }
+                Err(_) => {}
+            }
+        }).detach();
     }
 }
 
@@ -242,7 +345,7 @@ impl Render for LoginWindow {
                                         div().px(px(16.0)).py(px(6.0)).rounded_sm().bg(rgb(ACCENT))
                                             .text_color(rgb(0xffffff)).text_xs().cursor_pointer()
                                             .child(if loading { "\u{767b}\u{5f55}\u{4e2d}..." } else { "\u{767b}\u{5f55}" })
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|v, _e, w, cx| { v.do_login(w, cx); w.remove_window(); }))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|v, _e, w, cx| { v.do_login(w, cx); }))
                                     )
                             )
                     )
@@ -509,34 +612,123 @@ impl Render for ForgotWindow {
 
 pub struct RoomWindow {
     pub search: Option<Entity<InputState>>,
-    pub rooms: Vec<String>,
+    pub rooms: Vec<LiveRoom>,
     pub error: String,
+    pub loading: bool,
     pub main_app: Option<WeakEntity<PcpushApp>>,
 }
 
 impl RoomWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, main_app: Option<WeakEntity<PcpushApp>>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("\u{641c}\u{7d22}\u{76f4}\u{64ad}\u{95f4}..."));
-        Self {
+        let mut me = Self {
             search: Some(search),
-            rooms: vec![
-                "\u{76f4}\u{64ad}\u{95f4} A - \u{5728}\u{7ebf} 128".into(),
-                "\u{76f4}\u{64ad}\u{95f4} B - \u{5728}\u{7ebf} 64".into(),
-                "\u{76f4}\u{64ad}\u{95f4} C - \u{79bb}\u{7ebf}".into(),
-            ],
+            rooms: Vec::new(),
             error: String::new(),
-            main_app,
-        }
+            loading: true,
+            main_app: main_app.clone(),
+        };
+        // 打开即进入加载态（不再用 mock 占位），拉取真实房间列表。
+        // 注意：token 必须在异步闭包内读取——本函数是在 PcpushApp 被可变借用的
+        // 事件处理器（标题栏点击）中调用的，若在此同步 read 会触发 GPUI 运行时
+        // 借用 panic（BorrowerPanic），导致窗口闪退。
+        me.load_rooms(cx);
+        me
+    }
+
+    /// 拉取真实房间列表：进入加载态，成功后写 rooms 并通知重绘；
+    /// 空列表 / 失败都结束加载态（空列表显示“暂无直播间”，失败显示错误+重试）。
+    fn load_rooms(&mut self, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.error.clear();
+        cx.notify();
+
+        let base = read_server_base_url();
+        let ma = self.main_app.clone();
+        cx.spawn(async move |this, cx| {
+            let token = ma.as_ref()
+                .and_then(|m| m.update(cx, |a, _cx| a.token.clone()).ok())
+                .unwrap_or_default();
+            let (tx, rx) = oneshot::channel::<Result<RoomListResp, String>>();
+            http_get_json(format!("{}/live-rooms", base), token, tx);
+            match rx.await {
+                Ok(Ok(resp)) if resp.code == 0 => {
+                    this.update(cx, |win, cx| {
+                        win.rooms = resp.data;
+                        win.loading = false;
+                        win.error.clear();
+                        cx.notify();
+                    }).ok();
+                }
+                Ok(Ok(resp)) => {
+                    let msg = if resp.message.is_empty() { "获取直播间列表失败".into() } else { resp.message };
+                    this.update(cx, |win, cx| {
+                        win.loading = false;
+                        win.error = msg;
+                        cx.notify();
+                    }).ok();
+                }
+                Ok(Err(e)) => {
+                    this.update(cx, |win, cx| {
+                        win.loading = false;
+                        win.error = format!("加载失败: {}", e);
+                        cx.notify();
+                    }).ok();
+                }
+                Err(_) => {}
+            }
+        }).detach();
     }
 
     fn ensure_inputs(&mut self, _w: &mut Window, _cx: &mut Context<Self>) {}
 
-    fn select_room(&mut self, name: &str, _w: &mut Window, cx: &mut Context<Self>) {
+    fn select_room(&mut self, room: LiveRoom, w: &mut Window, cx: &mut Context<Self>) {
+        let room_id = room.id;
+        let room_name = room.name.clone();
         if let Some(ref main_app) = self.main_app {
             main_app.update(cx, |app, _cx| {
-                app.active_room = Some(name.into());
+                app.active_room = Some(ActiveRoom { id: room_id, name: room_name.clone() });
             }).ok();
         }
+        let main_app = self.main_app.clone();
+        let base = read_server_base_url();
+        let token = main_app.as_ref().and_then(|m| m.upgrade()).map(|e| e.read(cx).token.clone()).unwrap_or_default();
+        let (tx, rx) = oneshot::channel::<Result<RoomUrlsResp, String>>();
+        http_get_json(format!("{}/live-rooms/{}/urls", base, room_id), token, tx);
+        cx.spawn_in(w, async move |this, cx| {
+            match rx.await {
+                Ok(Ok(resp)) if resp.code == 0 && resp.data.is_some() => {
+                    let urls = resp.data.unwrap();
+                    let env = urls.env.clone();
+                    let push = urls.push_urls.clone();
+                    if let Some(app) = &main_app {
+                        let info = app.update(cx, |a, _cx| (a.account.clone(), a.token.clone())).ok().unwrap_or_default();
+                        app.update(cx, |a, _cx| {
+                            a.push_urls = push.clone();
+                            a.push_env = env.clone();
+                        }).ok();
+                        super::config::save_session(&super::config::Session {
+                            account: info.0,
+                            token: info.1,
+                            status: true,
+                            room_id,
+                            room_name: room_name.clone(),
+                            env: env.clone(),
+                            push_urls: push.clone(),
+                        });
+                    }
+                    let _ = cx.update(|window, _app| window.remove_window());
+                }
+                Ok(Ok(resp)) => {
+                    let msg = if resp.message.is_empty() { "获取推流地址失败".into() } else { resp.message };
+                    this.update(cx, |win, _cx| { win.error = msg; }).ok();
+                }
+                Ok(Err(e)) => {
+                    this.update(cx, |win, _cx| { win.error = format!("获取推流地址失败: {}", e); }).ok();
+                }
+                Err(_) => {}
+            }
+        }).detach();
     }
 }
 
@@ -544,34 +736,83 @@ impl Render for RoomWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(_window, cx);
         let ls = self.search.as_ref().unwrap().clone();
+        let loading = self.loading;
+        let error = self.error.clone();
         let rooms = self.rooms.clone();
+
+        // 四种状态：加载中（动画）/ 加载失败（重试）/ 空列表 / 正常列表
+        let body = if loading {
+            div().flex_1().flex().flex_col().justify_center().gap(px(12.0))
+                .child(
+                    div().flex().justify_center().gap(px(6.0))
+                        .child(loading_dot(0))
+                        .child(loading_dot(1))
+                        .child(loading_dot(2))
+                )
+                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("\u{52a0}\u{8f7d}\u{4e2d}..."))
+        } else if !error.is_empty() {
+            div().flex_1().flex().flex_col().justify_center().gap(px(12.0))
+                .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(error.clone()))
+                .child(
+                    div().px(px(16.0)).py(px(6.0)).rounded_sm().cursor_pointer()
+                        .bg(rgb(BG_ACTIVE))
+                        .hover(|s| s.opacity(0.85))
+                        .child(div().text_xs().text_color(rgb(TEXT_PRIMARY)).child("\u{91cd}\u{8bd5}"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
+                            v.load_rooms(cx);
+                        }))
+                )
+        } else if rooms.is_empty() {
+            div().flex_1().flex().justify_center()
+                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("\u{6682}\u{65e0}\u{76f4}\u{64ad}\u{95f4}"))
+        } else {
+            div().flex_1().flex().flex_col().gap(px(2.0)).overflow_hidden()
+                .children(rooms.iter().map(|r| {
+                    let r2 = r.clone();
+                    div().px(px(10.0)).py(px(8.0)).rounded_sm().cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff08)))
+                        .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(r.name.clone()))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, w, cx| {
+                            v.select_room(r2.clone(), w, cx);
+                        }))
+                }))
+        };
 
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
             .child(dlg_titlebar("\u{9009}\u{62e9}\u{76f4}\u{64ad}\u{95f4}", cx))
             .child(
                 div().p(px(12.0)).flex().flex_col().gap(px(8.0)).flex_1()
                     .child(Input::new(&ls))
-                    .child(
-                        div().flex_1().flex().flex_col().gap(px(2.0)).overflow_hidden()
-                            .children(rooms.iter().map(|r| {
-                                let r2 = r.clone();
-                                div().px(px(10.0)).py(px(8.0)).rounded_sm().cursor_pointer()
-                                    .hover(|s| s.bg(rgba(0xffffff08)))
-                                    .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(r.clone()))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, w, cx| {
-                                        v.select_room(&r2, w, cx);
-                                        w.remove_window();
-                                    }))
-                            }))
-                    )
+                    .child(body)
             )
     }
+}
+
+/// 加载动画用的单个圆点：随时间做透明度波浪（三个点用不同相位差形成流动效果）。
+/// 通过 GPUI 自带的 with_animation 驱动，无需外部 notify，动画期间会自动重绘。
+fn loading_dot(i: usize) -> impl IntoElement {
+    let phase = i as f32 * 0.33;
+    div()
+        .w_2()
+        .h_2()
+        .rounded_full()
+        .bg(rgb(ACCENT))
+        .with_animation(
+            format!("room-dot-{}", i),
+            Animation::new(Duration::from_millis(900)).repeat().with_easing(ease_in_out),
+            move |this, delta| {
+                let d = (delta + phase) % 1.0;
+                let tri = 1.0 - (2.0 * d - 1.0).abs(); // 0 -> 1 -> 0 的三角波
+                this.opacity(0.2 + 0.8 * tri)
+            },
+        )
 }
 
 // ════════════ SETTINGS WINDOW ════════════
 
 pub struct SettingsWindow {
     pub tab: usize,
+    pub main_app: Option<WeakEntity<PcpushApp>>,
     pub streams: Vec<StreamItem>,
     pub enc_format: Entity<SelectState<Vec<&'static str>>>,
     pub resolution: Entity<SelectState<Vec<&'static str>>>,
@@ -588,8 +829,17 @@ pub struct SettingsWindow {
     pub hw_accel: bool,
 }
 
+/// 按环境选取推流地址；所选环境为空时回退到另一个，确保设置页一定显示出一个地址
+fn pick_push_url(p: &UrlPair, prod: bool) -> String {
+    if prod {
+        if !p.prod.is_empty() { p.prod.clone() } else { p.test.clone() }
+    } else {
+        if !p.test.is_empty() { p.test.clone() } else { p.prod.clone() }
+    }
+}
+
 impl SettingsWindow {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, push_urls: PushUrls, env: String, main_app: Option<WeakEntity<PcpushApp>>) -> Self {
         let bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("4500"));
         let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("D:\\Videos\\Recordings"));
         let enc_format = cx.new(|cx| SelectState::new(vec!["H.264", "H.265"], Some(IndexPath::default()), window, cx));
@@ -598,9 +848,17 @@ impl SettingsWindow {
         let rec_format = cx.new(|cx| SelectState::new(vec!["MP4", "MKV", "FLV", "TS"], Some(IndexPath::default()), window, cx));
         let rec_quality = cx.new(|cx| SelectState::new(vec!["高", "中", "低"], Some(IndexPath::default()), window, cx));
         let language = cx.new(|cx| SelectState::new(vec!["中文", "English"], Some(IndexPath::default()), window, cx));
+        let env_prod = env == "production";
+        let tc_url = pick_push_url(&push_urls.tc, env_prod);
+        let ws_url = pick_push_url(&push_urls.ws, env_prod);
+        let streams = vec![
+            StreamItem { id: gen_id(), label: "腾讯云推流".into(), url: tc_url, url_input: None },
+            StreamItem { id: gen_id(), label: "网宿推流".into(), url: ws_url, url_input: None },
+        ];
         Self {
             tab: 0,
-            streams: vec![StreamItem { id: gen_id(), url_input: None }],
+            main_app,
+            streams,
             enc_format, resolution, fps_sel,
             bitrate_input: Some(bitrate_input),
             rec_format, rec_path_input: Some(rec_path_input), rec_quality,
@@ -613,7 +871,9 @@ impl SettingsWindow {
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for item in &mut self.streams {
             if item.url_input.is_none() {
-                item.url_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder("rtmp://...")));
+                let ent = cx.new(|cx| InputState::new(window, cx).placeholder("rtmp://..."));
+                let _ = ent.update(cx, |st, inner_cx| st.set_value(item.url.clone(), window, inner_cx));
+                item.url_input = Some(ent);
             }
         }
     }
@@ -627,7 +887,39 @@ impl SettingsWindow {
         let _rec_fmt = self.rec_format.read(cx).selected_value().copied();
         let _rec_q = self.rec_quality.read(cx).selected_value().copied();
         let _lang = self.language.read(cx).selected_value().copied();
-        // TODO: persist settings
+
+        // 读取推流地址（按厂商标签）并写回主应用 + 持久化
+        let mut tc = String::new();
+        let mut ws = String::new();
+        for s in &self.streams {
+            if let Some(ent) = &s.url_input {
+                let v = ent.read(cx).value().to_string();
+                if s.label.contains("腾讯") { tc = v; }
+                else if s.label.contains("网宿") { ws = v; }
+            }
+        }
+        if let Some(app) = &self.main_app {
+            let info = app.update(cx, |a, _cx| (
+                a.account.clone(),
+                a.token.clone(),
+                a.active_room.as_ref().map(|r| r.id).unwrap_or(0),
+                a.active_room.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
+                a.push_env.clone(),
+                a.push_urls.clone(),
+            )).ok();
+            if let Some((account, token, room_id, room_name, env, mut push)) = info {
+                push.tc.prod = tc.clone();
+                push.tc.test = tc;
+                push.ws.prod = ws.clone();
+                push.ws.test = ws;
+                app.update(cx, |a, _cx| { a.push_urls = push.clone(); }).ok();
+                super::config::save_session(&super::config::Session {
+                    account, token, status: true,
+                    room_id, room_name, env,
+                    push_urls: push,
+                });
+            }
+        }
     }
 }
 
@@ -742,13 +1034,12 @@ fn stream_tab(
         .child(sec_title("\u{63a8}\u{6d41}\u{5730}\u{5740}"))
         .child(
             div().flex().flex_col().gap(px(6.0))
-                .children(streams.iter().enumerate().map(|(idx, s)| {
+                .children(streams.iter().enumerate().map(|(_idx, s)| {
                     let sid = s.id.clone();
-                    let sno = idx + 1;
                     div().flex().flex_row().items_center().gap(px(8.0))
                         .child(
-                            div().w(px(55.0)).flex_shrink_0().text_xs().text_color(rgb(TEXT_MUTED))
-                                .child(format!("\u{63a8}\u{6d41} {}", sno))
+                            div().w(px(92.0)).flex_shrink_0().text_xs().text_color(rgb(TEXT_MUTED))
+                                .child(s.label.clone())
                         )
                         .child(
                             if let Some(ref ent) = s.url_input {
@@ -771,7 +1062,7 @@ fn stream_tab(
                         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer()
                         .child("+ \u{6dfb}\u{52a0}\u{63a8}\u{6d41}\u{5730}\u{5740}")
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
-                            v.streams.push(StreamItem { id: gen_id(), url_input: None });
+                            v.streams.push(StreamItem { id: gen_id(), label: "自定义推流地址".into(), url: String::new(), url_input: None });
                             cx.notify();
                         }))
                 )
