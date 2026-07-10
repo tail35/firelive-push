@@ -2,6 +2,7 @@ use gpui::*;
 use gpui::CursorStyle;
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputState};
+use gpui_component::{Icon, IconName};
 use super::types::*;
 use super::dialogs::*;
 use super::config::{load_session, save_session};
@@ -85,6 +86,7 @@ pub const TEXT_MUTED:    u32 = 0x7f8c8d;
 
 pub const BORDER:        u32 = 0x2c3e6b;
 pub const ACCENT:        u32 = 0x3498db;
+pub const BG_HOVER:      u32 = 0x223152;
 
 pub const TITLEBAR_H:    f32 = 36.0;
 pub const STATUSBAR_H:   f32 = 25.0;
@@ -186,6 +188,47 @@ impl PcpushApp {
 
     fn set_active_scene(&mut self, id: String, cx: &mut Context<Self>) { self.active_scene_id = id; cx.notify(); }
     fn set_chat_tab(&mut self, tab: u8, cx: &mut Context<Self>) { self.chat_tab = tab; cx.notify(); }
+
+    // 场景上移/下移：在场景列表里与相邻项交换位置
+    fn move_scene_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.scenes.iter().position(|s| s.id == self.active_scene_id) {
+            if i > 0 { self.scenes.swap(i, i - 1); cx.notify(); }
+        }
+    }
+    fn move_scene_down(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.scenes.iter().position(|s| s.id == self.active_scene_id) {
+            if i + 1 < self.scenes.len() { self.scenes.swap(i, i + 1); cx.notify(); }
+        }
+    }
+    // 源上移/下移：在选中场景的源列表里与相邻项交换位置
+    fn move_source_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(aid) = self.active_source_id.clone() {
+            for sc in &mut self.scenes {
+                if sc.id == self.active_scene_id {
+                    if let Some(i) = sc.sources.iter().position(|s| s.id == aid) {
+                        if i > 0 { sc.sources.swap(i, i - 1); cx.notify(); }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    fn move_source_down(&mut self, cx: &mut Context<Self>) {
+        if let Some(aid) = self.active_source_id.clone() {
+            for sc in &mut self.scenes {
+                if sc.id == self.active_scene_id {
+                    if let Some(i) = sc.sources.iter().position(|s| s.id == aid) {
+                        if i + 1 < sc.sources.len() { sc.sources.swap(i, i + 1); cx.notify(); }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    fn set_active_source(&mut self, id: String, cx: &mut Context<Self>) {
+        self.active_source_id = Some(id);
+        cx.notify();
+    }
 
     fn send_msg(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         let txt: String = self.chat_input.as_ref().unwrap().read(cx).value().to_string();
@@ -364,6 +407,24 @@ fn panel_header(title: &str) -> impl IntoElement {
         .text_xs().text_color(rgb(TEXT_PRIMARY)).child(title.to_string())
 }
 
+/// 统一的图标按钮外观（用于场景/源面板的添加/上移/下移/删除）。
+/// `filled` = 强调色填充（添加）；`danger` = 危险操作（删除，hover 变红）。
+fn icon_button(icon: Icon, filled: bool, danger: bool) -> Div {
+    div()
+        .flex_none()
+        .size(px(32.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(if filled { rgb(ACCENT) } else { rgb(BORDER) })
+        .when(filled, |d| d.bg(rgb(ACCENT)))
+        .when(!filled && !danger, |d| d.hover(|h| h.bg(rgb(BG_HOVER))))
+        .when(!filled && danger, |d| d.hover(|h| h.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff))))
+        .child(icon)
+}
+
 fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     let sid = app.active_scene_id.clone();
     div().w(px(app.scene_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
@@ -378,14 +439,25 @@ fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
                     .text_sm().cursor_pointer().child(s.name.clone())
                     .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_scene(id.clone(), cx)))
             })))
-        .child(div().flex().items_center().justify_center().gap(px(4.0)).px(px(8.0)).py(px(6.0))
-            .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
-            .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
-                .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("+ 添加")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_scene(cx))))
-            .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
-                .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("× 删除")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_scene(cx)))))
+        .child({
+            let sidx = app.scenes.iter().position(|s| s.id == app.active_scene_id);
+            let up_dis = sidx == Some(0);
+            let down_dis = sidx.map_or(true, |i| i + 1 >= app.scenes.len());
+            let del_dis = app.scenes.len() <= 1;
+            div().flex().items_center().justify_center().gap(px(6.0)).px(px(8.0)).py(px(6.0))
+                .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
+                .child(icon_button(Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_scene(cx))))
+                .child(icon_button(Icon::new(IconName::ArrowUp).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                    .when(!up_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_scene_up(cx))))
+                    .when(up_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
+                .child(icon_button(Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                    .when(!down_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_scene_down(cx))))
+                    .when(down_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
+                .child(icon_button(Icon::new(IconName::Delete).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
+                    .when(!del_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_scene(cx))))
+                    .when(del_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
+        })
 }
 
 fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
@@ -398,31 +470,51 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                 vec![div().flex().items_center().justify_center().text_color(rgb(TEXT_MUTED)).text_xs().child("无源").into_any_element()]
             } else {
                 srcs.iter().map(|s| {
-                    let dot = src_dot(&s.source_type); let id_v = s.id.clone(); let id_l = s.id.clone();
+                    let dot = src_dot(&s.source_type); let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone();
                     let nm = s.name.clone(); let vis = s.visible; let lk = s.locked;
                     div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
                         .text_color(if vis { rgb(TEXT_SECONDARY) } else { rgb(TEXT_MUTED) }).text_xs()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_a.clone(), cx)))
                         .child(div().w(px(10.0)).h(px(10.0)).rounded_sm().bg(dot).flex_shrink_0())
                         .child(div().flex_1().child(nm))
                         .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
-                            .text_color(if vis { rgb(TEXT_SECONDARY) } else { rgb(TEXT_MUTED) }).text_xs().cursor_pointer()
-                            .child(if vis { "👁" } else { "🚫" })
+                            .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                            .child(Icon::new(if vis { IconName::Eye } else { IconName::EyeOff }).text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
-                        .child(div().w(px(24.0)).h(px(24.0)).flex().items_center().justify_center()
-                            .text_color(if lk { rgb(ACCENT) } else { rgb(TEXT_MUTED) }).text_xs().cursor_pointer()
-                            .child(if lk { "🔒" } else { "🔓" })
+                        .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
+                            .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                            .child(Icon::empty().path(if lk { "icons/lock.svg" } else { "icons/unlock.svg" }).text_color(rgb(if lk { ACCENT } else { TEXT_MUTED })).size(px(14.0)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_lock(&id_l, cx))))
                         .into_any_element()
                 }).collect()
             }))
-        .child(div().flex().items_center().justify_center().gap(px(4.0)).px(px(8.0)).py(px(6.0))
-            .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
-            .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
-                .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("+ 添加")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_source(cx))))
-            .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
-                .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("× 删除")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_source(cx)))))
+        .child({
+            let (up_dis, down_dis, del_dis) = {
+                let sc = app.scenes.iter().find(|s| s.id == app.active_scene_id);
+                match (sc, &app.active_source_id) {
+                    (Some(sc), Some(aid)) => {
+                        let i = sc.sources.iter().position(|s| s.id == *aid);
+                        let n = sc.sources.len();
+                        (i == Some(0), i.map_or(true, |i| i + 1 >= n), n == 0)
+                    }
+                    _ => (true, true, true),
+                }
+            };
+            div().flex().items_center().justify_center().gap(px(6.0)).px(px(8.0)).py(px(6.0))
+                .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
+                .child(icon_button(Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_source(cx))))
+                .child(icon_button(Icon::new(IconName::ArrowUp).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                    .when(!up_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_source_up(cx))))
+                    .when(up_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
+                .child(icon_button(Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                    .when(!down_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_source_down(cx))))
+                    .when(down_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
+                .child(icon_button(Icon::new(IconName::Delete).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
+                    .when(!del_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_source(cx))))
+                    .when(del_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
+        })
 }
 
 fn mixer_panel(app: &mut PcpushApp, _cx: &mut Context<PcpushApp>) -> impl IntoElement {

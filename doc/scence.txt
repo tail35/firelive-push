@@ -1,0 +1,139 @@
+firepush 图标化改造方案（场景/源面板）
+==========================================
+
+目标：把场景面板、源面板的操作按钮从「文字/emoji」改为「好看的图标按钮」，
+参考 saas-live-pcpush 的「用图标代替文字」思路，但图标品质要升级
+（不用 pcpush 的朴素 Unicode ▲ ▼ ×，也不用 GPUI 下渲染不稳的 emoji）。
+
+状态确认（2026-07-10）：
+- 当前 firepush 场景/源面板底部只有「+ 添加」「× 删除」两个文字按钮。
+- 源每行用 emoji：👁/🚫（显隐）、🔒/🔓（锁定），GPUI 下常渲染成豆腐块，需替换。
+- gpui-component（rev c90fab4）自带一套 SVG 图标（IconName 枚举，源 crates/ui/src/icon.rs），
+  全部描边风格、矢量清晰、随主题变色，可直接复用，无需自建 SVG。
+
+
+一、布局与操作对象（用户已拍板）
+--------------------------------
+【场景面板底部】一排 4 个图标按钮，操作「当前选中的场景」(active_scene_id)：
+  - 添加 Plus      ：新增一个场景
+  - 上移 ArrowUp   ：当前场景在列表里上移一位；已在首项则禁用（置灰）
+  - 下移 ArrowDown ：当前场景在列表里下移一位；已在末项则禁用
+  - 删除 Delete    ：删除当前场景；仅剩 1 个场景时禁用
+
+【源面板底部】一排 4 个图标按钮，操作「当前选中场景里的选中源」：
+  - 添加 Plus      ：在选中场景里新增一个源
+  - 上移 ArrowUp   ：该源在场景源列表里上移一位；已在首项则禁用
+  - 下移 ArrowDown ：该源在场景源列表里下移一位；已在末项则禁用
+  - 删除 Delete    ：删除该源；当前场景无源时禁用
+
+【源每行右侧】显隐/锁定也一并图标化（本次新增范围）：
+  - 显隐：Eye（可见）/ EyeOff（隐藏）  —— 替换 emoji 👁/🚫
+  - 锁定：Lock（锁定）/ Unlock（解锁） —— 替换 emoji 🔒/🔓
+
+说明：底部按钮操作「选中项」，需保证有清晰的选中目标——
+  场景以 active_scene_id 为选中；源以 active_source_id 为选中
+  （active_source_id 已存在于 add_source/del_source 流程，需在点击源行时设置）。
+
+
+二、图标映射（复用 gpui-component IconName）
+-------------------------------------------
+  操作      推荐图标            备注
+  ---------- ------------------ ------------------------------------------
+  添加      Plus               强调色填充成醒目按钮（accent bg + 白图标）
+  删除      Delete(垃圾桶)      hover 变红，强调危险性
+  上移      ArrowUp            实心箭头，比 chevron 更像「移动」
+  下移      ArrowDown          同上
+  显隐(开)  Eye
+  显隐(关)  EyeOff
+  锁定(开)  Lock               ⚠️ 见第三节「缺口与对策」
+  锁定(关)  Unlock             ⚠️ 见第三节「缺口与对策」
+
+以上图标在 gpui-component 的 assets/icons 目录均已存在，仅 Lock/Unlock 缺失（见下）。
+
+
+三、缺口与对策
+--------------
+【缺口】gpui-component 自带图标集里没有 lock / unlock（已 grep 确认：
+        assets/icons 下无 lock.svg / unlock.svg）。
+【对策】（任选其一，实现时定）：
+  A. 在 firepush 本地新建 assets/icons/lock.svg、unlock.svg，
+     用 gpui::svg().path("assets/icons/lock.svg") 直接渲染
+     （不走 IconName，独立加载本地文件）。
+  B. 把 lock/unlock 的 SVG path 数据以字符串形式内联进代码，
+     用 gpui::svg() 配合 path 元素手绘（最省依赖，推荐）。
+  C. 若不想补锁图标，可临时用现有 CircleX / Close 表达「已锁」，
+     但语义不如锁直观，不建议长期用。
+实现时优先方案 B（内联 path 字符串），避免改动 git 依赖的 assets。
+
+
+四、视觉规范（好看 + 醒目）
+--------------------------
+  - 统一描边风格：1.6px stroke、round 端点、fill none、stroke = currentColor。
+  - 主操作（添加）：accent 色填充背景 + 白色图标，做成醒目按钮。
+  - 危险操作（删除）：默认次级文字色，hover 时图标/背景变红（alert）。
+  - 禁用态：TEXT_MUTED 置灰 + cursor default + 不响应点击。
+  - 图标尺寸：14–16px（size_4 / size_5 量级）。
+  - hover 反馈：轻微背景高亮（BG_HOVER），提升可点击感知。
+  - 与现有面板风格一致：按钮圆角 rounded_sm、border_1 + BORDER 描边，
+    与现有「+ 添加」按钮外观呼应，只是把文字换成图标。
+
+
+五、实现步骤（落地顺序）
+------------------------
+1. 引入图标依赖：
+   - 在 app.rs 顶部 use gpui_component::Icon / IconName（确认当前是否已导入）。
+   - 如需本地 lock/unlock，准备内联 SVG path 字符串常量。
+
+2. 新增「上移/下移」方法（当前 PcpushApp 只有 add/del，无 move）：
+   - move_scene_up(cx) / move_scene_down(cx)：对 self.scenes 按 active_scene_id
+     定位索引，与相邻项 swap，越界（首项/末项）则不操作；方法内 cx.notify()。
+   - move_source_up(cx) / move_source_down(cx)：在 active_scene_id 对应场景的
+     sources 里按 active_source_id 定位，swap 相邻项；cx.notify()。
+   - 设置选中源：set_active_source(id, cx)（点击源行时调用，内部 notify），
+     让底部上移/下移/删除有明确目标。
+
+3. 改造场景面板底部按钮（scene_panel 函数）：
+   - 现有「+ 添加」「× 删除」两个文字 div 替换为 4 个图标按钮：
+     Plus / ArrowUp / ArrowDown / Delete。
+   - 上移/下移/删除按 active_scene_id 在列表位置禁用（首项禁上移、末项禁下移、
+     仅 1 个场景禁删除）。
+   - 点击分别调用：add_scene / move_scene_up / move_scene_down / del_scene。
+
+4. 改造源面板底部按钮（source_panel 函数）：
+   - 同样替换为 4 个图标按钮，操作 active_source_id。
+   - 禁用逻辑对应源的列表位置 + 是否有选中源。
+   - 点击调用：add_source / move_source_up / move_source_down / del_source。
+
+5. 源每行显隐/锁定图标化（source_panel 行内）：
+   - 现有 emoji 👁/🚫 改为 Eye / EyeOff 图标（可见态用 TEXT_SECONDARY，
+     隐藏态用 TEXT_MUTED）。
+   - 现有 emoji 🔒/🔓 改为 lock/unlock（按需选方案 B 内联 path）；
+     锁定态用 ACCENT 强调色，解锁态用 TEXT_MUTED。
+   - 整行加 on_mouse_down 设置 active_source_id（set_active_source），
+     使底部按钮能操作这一行。
+
+6. 复用既有 notify 机制：
+   - 所有按钮闭包保持「调用方法、方法内 cx.notify()」模式
+     （前序已修：按钮响应慢的根因就是缺 notify，勿回退）。
+
+7. 编译自测：
+   - cargo check → cargo build --release。
+   - 自测：4 个底部图标按钮点击即时响应、方向/范围正确、禁用态正确；
+     源行显隐/锁定图标显示正常（无豆腐块）、点击切换状态。
+
+
+六、验收标准
+------------
+  - 场景/源面板底部均为 4 个图标按钮（添加/上移/下移/删除），无文字「+ 添加」「× 删除」。
+  - 上移/下移对选中项生效，到首尾自动禁用；删除在唯一项时禁用。
+  - 源每行显隐/锁定为矢量图标（Eye/EyeOff + Lock/Unlock），无 emoji 豆腐块。
+  - 图标风格统一、醒目（accent 添加、红色删除 hover、置灰禁用）。
+  - 点击全部即时响应（notify 正常），无卡顿。
+
+
+七、备注
+------
+  - 本方案不涉及「每行右侧放 上移/下移/删除」的 pcpush 原式（用户已选「底部一排」）。
+  - 若后续要把控制面板/混音器按钮也图标化，可复用同一 IconName 与视觉规范。
+  - 参考：saas-live-pcpush 的 ScenePanel.tsx / SourcePanel.tsx（inline SVG + Unicode，
+    作为思路来源；firepush 改用 gpui-component 矢量图标以提升品质）。

@@ -1922,6 +1922,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui-component",
+ "gpui-component-assets",
  "gpui_macros",
  "gpui_platform",
  "log",
