@@ -1,0 +1,189 @@
+================================================================================
+doc/ui7.txt — UI7 迭代方案：右键菜单 / 窗口标题栏 / 预览拖动+缩放手柄
+================================================================================
+（基于 ui6 已实现的源栈渲染+选中红框+属性对话框，本次只改交互层，不动数据模型）
+
+────────────────────────────────────────────────────────────────
+一、需求（用户确认版）
+────────────────────────────────────────────────────────────────
+① 添加摄像头/图片源时，不自动弹属性对话框，用默认配置创建并居中。
+② 右键源项 → 弹右键菜单（仅「设置」「重命名」两项）；点「设置」才弹属性框。
+④ 属性窗口：自定义标题栏 + 最大化/最小化/关闭按钮 + 可拖动 + 可缩放。
+⑤ 添加图片源同理（不自动弹框）。
+⑥ 选中源在预览区可拖动：拖动主体=移动位置(x/y)；拖 8 个边角手柄=缩放(width/height)。
+
+────────────────────────────────────────────────────────────────
+二、已验证 GPUI API（gpui rev 53e4d34 + gpui-component rev 51c542a）
+────────────────────────────────────────────────────────────────
+窗口控制（crates/gpui/src/window.rs）：
+  - Window::zoom_window()         切换最大化/还原（line 2320）
+  - Window::minimize_window()     最小化（line 5167）
+  - Window::start_window_move()   开始拖动窗口（line 2333，Win/Linux/macOS 均可用）
+  - Window::remove_window()       关闭（已在用）
+  - Window::is_maximized()        判断是否最大化（line 1988）→ 切换按钮图标
+  WindowOptions 字段（platform.rs:1480）：
+  - is_movable: bool      → true
+  - is_resizable: bool    → true（系统原生边框缩放）
+  - is_minimizable: bool  → true
+
+右键菜单（gpui-component menu/context_menu.rs）：
+  - trait ContextMenuExt: InteractiveElement + ParentElement + Styled
+    .context_menu(|menu: PopupMenu, window, cx: &mut Context<PopupMenu>| -> PopupMenu { ... })
+    右键自动在光标处弹出，点外部自动关闭，定位由组件处理。
+  - PopupMenu::menu(label, action: Box<dyn Action>)  → 单项
+    PopupMenu::separator()                            → 分隔线
+  - 菜单项通过 GPUI Action 派发，需在 PcpushApp 注册 on_action 处理器。
+
+拖拽（crates/gpui/src/elements/div.rs）：
+  - Interactivity::on_drag<T, W>(value: T, ctor)      开始拖拽，携带值 T（line 576）
+  - Interactivity::on_drag_move<T>(Fn(&DragMoveEvent<T>, &mut Window, &mut App))（line 315）
+    DragMoveEvent { event: MouseMoveEvent(含 .position), bounds: hitbox.bounds(画布像素边界) }
+    可用 cx.listener 适配出 &mut Self 访问。
+  - 拖拽期间鼠标即使移出元素仍持续派发（全局捕获），适合画布内重定位。
+
+────────────────────────────────────────────────────────────────
+三、各需求实现方案
+────────────────────────────────────────────────────────────────
+
+【①⑤ 不自动弹框】文件：src/pcpush_ui/app.rs
+  - add_source_of_type()：删除末尾
+      if matches!(t, SourceType::Camera | SourceType::Image) {
+          if let Some(id) = self.active_source_id.clone() {
+              let weak = cx.entity().downgrade();
+              open_source_props_window(cx, weak, id);
+          }
+      }
+    整段。源照常用 CameraProps::default()/ImageProps::default() 创建、居中。
+  - import 仍保留 open_source_props_window（右键菜单要用）。
+
+【② 右键菜单：设置 + 重命名】文件：src/pcpush_ui/app.rs（手动右键菜单，不依赖 Action）
+  现状：source_panel 源项 div 的 on_mouse_down(Right) 直接 open_source_props_window。
+  改法：
+  - PcpushApp 新增字段 ctx_menu: Option<CtxMenuState{ source_id, x: f32, y: f32 }>
+  - 源项 on_mouse_down(Right, cx.listener(|app, e, _w, cx| {
+        app.ctx_menu = Some(CtxMenuState{ source_id: id, x: e.position.x.0, y: e.position.y.0 });
+        app.active_source_id = Some(id); cx.notify();
+    }))
+  - app render 末尾 .when(ctx_menu.is_some(), |w| w.child(deferred 全屏遮罩 + 绝对定位菜单))
+    菜单两行：「设置」on_click→open_source_props_window + 清 ctx_menu；
+              「重命名」on_click→renaming_source_id=Some(id) + 清 ctx_menu。
+    遮罩 on_click→清 ctx_menu（点外部关闭）。
+  - 「重命名」：app 新增 renaming_source_id: Option<String>。source_panel 渲染源名时
+    若 s.id==renaming_source_id → 渲染 InputState（回车/失焦提交写回 s.name 并清空；Esc 取消）。
+
+【④ 属性窗口自定义标题栏】文件：src/pcpush_ui/source_props.rs
+  open_source_props_window 的 WindowOptions 补：
+    is_movable: true, is_resizable: true, is_minimizable: true,
+    （titlebar 仍 appears_transparent: true，自绘标题栏）
+
+  新建 fn props_titlebar(win: &SourcePropsWindow, cx) -> AnyElement：
+    布局：h(38px) flex items_center px(14)
+      左：div child "源属性 · {name}"  text_sm TEXT_PRIMARY
+          + div child type_name text_xs TEXT_MUTED
+      右（ml_auto flex gap(2)）：三按钮，每个 w(40) h(28) flex center cursor_pointer
+        — 最小化：点击 w.minimize_window()
+        □ 最大化/还原：点击 w.zoom_window()；图标按 w.is_maximized() 切换 □/❐
+        × 关闭：hover bg 0xe74c3c 文字白；点击 w.remove_window()
+    整个标题栏 div：
+      .on_mouse_down(MouseButton::Left, cx.listener(|_,_,w,_| { w.start_window_move(); }))
+    （标题栏任意空白处按下左键即拖动窗口；按钮的 on_click 先于/独立于拖动。）
+
+  Render 顶层把现有顶部栏（line 251-257）替换为 props_titlebar。
+
+【⑥ 预览拖动 + 缩放手柄】文件：src/pcpush_ui/app.rs
+  坐标模型不变：1920×1080 虚拟系，scale = canvas_px_width / 1920。
+
+  新增拖拽值类型（types.rs）：
+    #[derive(Clone, Copy)] struct SourceDragMove { id: ... }   // 用 source 索引或 id
+    #[derive(Clone, Copy)] struct SourceDragResize { id, handle: ResizeHandle }
+    enum ResizeHandle { TL, TR, BL, BR, T, B, L, R }
+
+  app 新增拖拽状态（拖拽期间持有，on_mouse_move 计算）：
+    drag_state: Option<DragState>
+    struct DragState {
+        source_id: String,
+        mode: DragMode,            // Move | Resize(handle)
+        start_mx: f32, start_my: f32,   // 拖拽起始鼠标【窗口像素】坐标（on_mouse_down 的 e.position）
+        orig_x: f32, orig_y: f32,       // 拖拽起始源 x/y/width/height（虚拟坐标）
+        orig_w: f32, orig_h: f32,
+    }
+    enum DragMode { Move, Resize(ResizeHandle) }
+
+  build_source_stack 改造（选中源才挂交互），用原生鼠标事件（非 on_drag，因此 GPUI 版本
+  无 on_drag_move Stateful 构建器的问题回避）：
+    逆序遍历，对 active 源，外层定位 div 内放【兄弟】子元素（避免冒泡冲突）：
+      - content div（填满容器）on_mouse_down(Left, cx.listener(|app, e, w, cx| {
+            app.active_source_id = Some(id);
+            app.drag_state = Some(DragState{ id, mode:Move, start_mx:e.position.x.0, start_my:e.position.y.0,
+                                              orig_x:s.x, orig_y:s.y, orig_w:s.width, orig_h:s.height });
+            cx.notify();
+        }))
+      - 8 个手柄 div（绝对定位四角四边，8px 白底蓝边圆点，z 高于 content），每个
+        on_mouse_down(Left, cx.listener(|app, e, w, cx| {
+            app.active_source_id = Some(id);
+            app.drag_state = Some(DragState{ id, mode:Resize(handle), start_mx:.., start_my:..,
+                                              orig_x:s.x, orig_y:s.y, orig_w:s.width, orig_h:s.height });
+            cx.stop_propagation();   // 阻止冒泡到 content 的 Move
+            cx.notify();
+        }))
+    cursor 按方向（若 API 可用）：TL/BR=nwse-resize, TR/BL=nesw-resize, L/R=ew-resize, T/B=ns-resize。
+
+  预览画布（preview_panel 内 16:9 容器）改 Stateful，挂 on_mouse_move + on_mouse_up：
+    .on_mouse_move(cx.listener(|app, e, w, cx| {
+        if let Some(ds) = app.drag_state.clone() {
+            // 画布 bounds：用 e.position 所属容器；因 listener 在画布上，需画布自身 bounds。
+            // 简化：start 与 cur 都用【画布内偏移】= e.position - canvas_origin。
+            //   canvas_origin 由画布 on_mouse_down 时记录到 app.canvas_origin（或用 layout 缓存）。
+            let scale = app.canvas_w / 1920.0;     // canvas_w 画布像素宽，布局时记录
+            let cur_vx = (e.position.x.0 - app.canvas_origin_x) / scale;
+            let cur_vy = (e.position.y.0 - app.canvas_origin_y) / scale;
+            let start_vx = (ds.start_mx - app.canvas_origin_x) / scale;
+            let start_vy = (ds.start_my - app.canvas_origin_y) / scale;
+            let dx = cur_vx - start_vx; let dy = cur_vy - start_vy;
+            match ds.mode {
+                Move => update_source_rect(app, &ds.source_id, ds.orig_x+dx, ds.orig_y+dy, ds.orig_w, ds.orig_h),
+                Resize(h) => { /* 按 handle 改 orig：右+dx/左移x且-dx/下+dy/上移y且-dy，角组合；clamp≥32 */ }
+            }
+            cx.notify();
+        }
+    }))
+    .on_mouse_up(cx.listener(|app, _e, _w, cx| { app.drag_state = None; cx.notify(); }))
+  注：canvas_origin/canvas_w 在 preview_panel 布局确定后记入 app（或用 interactivity bounds
+  的 on_drop/布局回调获取；v1 用固定推算：preview 区居中 16:9，可由 canvas 容器 on_mouse_down
+  顺手记录其 bounds.origin）。
+
+────────────────────────────────────────────────────────────────
+四、实现清单（文件改动）
+────────────────────────────────────────────────────────────────
+1. src/pcpush_ui/app.rs
+   - add_source_of_type：删自动弹框
+   - source_panel：源项右键→手动 ctx_menu；删旧右键直接弹框
+   - 新增 renaming_source_id 字段 + 重命名 inline Input 渲染
+   - 新增 ctx_menu 字段 + deferred 浮层菜单渲染
+   - 新增 DragState/drag_state/canvas_origin/canvas_w 字段 + on_mouse_move/up 处理器
+   - build_source_stack：选中源 content 挂 on_mouse_down(Move) + 8 手柄(on_mouse_down Resize)
+   - preview 画布容器改 Stateful 挂 on_mouse_move/on_mouse_up
+   - read_source/update_source 扩展返回/接收 x,y,w,h
+2. src/pcpush_ui/source_props.rs
+   - open_source_props_window WindowOptions 补 is_movable/resizable/minimizable
+   - 新增 props_titlebar（三按钮+拖动）；Render 替换顶部栏
+   - 位置 X/Y 改为读写 source.x/y（经扩展 read_source/update_source）；Transform 构造去 x/y
+3. src/pcpush_ui/types.rs
+   - Transform 去掉 x,y 字段（仅 scale/rotate/align/opacity/crop_*）
+   - 新增 ResizeHandle/DragMode/DragState/CtxMenuState
+4. （无新增依赖）
+
+────────────────────────────────────────────────────────────────
+五、风险 / 注意
+────────────────────────────────────────────────────────────────
+- start_window_move 在 Windows 的行为：API 注释提 Linux/macOS，但 Windows 平台层
+  亦实现，需实测；若无效，备选自绘拖动（on_move 改 window_bounds）。
+- 缩放手柄 cursor 样式 API 待确认；功能不依赖。
+- 8 手柄点击区小，命中可能困难：手柄视觉 8px、命中盒可放大到 12px。
+- on_mouse_move 仅在光标位于画布上时派发；快速拖出画布会停顿，v1 可接受。
+- canvas_origin/canvas_w 需在画布布局后记录到 app（用画布 on_mouse_down 顺手记 bounds.origin）。
+- ★ 一致性决策（已定）：Transform 去掉 x/y；位置只存 PcpushSource.x/y。属性对话框
+  「位置 X/Y」直接读写 source.x/y（经扩展 read_source/update_source）。Transform 仅留
+  scale/rotate/align/opacity/crop。拖动/缩放只改 PcpushSource.x/y/w/h。
+  （transform.scale 当前渲染器未应用，属既有问题，本次不处理，留后续。）
+================================================================================

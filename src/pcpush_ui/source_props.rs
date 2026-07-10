@@ -6,7 +6,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::select::*;
 use gpui_component::IndexPath;
 use crate::pcpush_ui::app::PcpushApp;
-use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY};
+use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY, BG_DANGER};
 use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, SourceType, Transform as SrcTransform};
 use crate::streaming::capture::{list_cameras, list_microphones, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
 use serde_json::Value;
@@ -24,6 +24,9 @@ pub fn open_source_props_window(cx: &mut App, main_app: WeakEntity<PcpushApp>, s
                     Size { width: px(680.0), height: px(580.0) },
                 ))),
                 titlebar: Some(TitlebarOptions { title: Some("源属性".into()), appears_transparent: true, traffic_light_position: None }),
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
                 ..Default::default()
             },
             move |window, cx| {
@@ -72,9 +75,9 @@ struct SourcePropsWindow {
 
 impl SourcePropsWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, main_app: WeakEntity<PcpushApp>, source_id: String) -> Self {
-        let (stype, name, config) = main_app.update(cx, |a, _cx| a.read_source(&source_id))
+        let (stype, name, config, src_x, src_y, src_w, src_h) = main_app.update(cx, |a, _cx| a.read_source(&source_id))
             .unwrap_or(None)
-            .unwrap_or((SourceType::Camera, String::new(), Value::Null));
+            .unwrap_or((SourceType::Camera, String::new(), Value::Null, 0.0, 0.0, 640, 480));
 
         let camera_props: CameraProps = if stype == SourceType::Camera {
             serde_json::from_value(config.clone()).unwrap_or_default()
@@ -111,8 +114,8 @@ impl SourcePropsWindow {
         let t = camera_props.transform;
         let it = image_props.transform;
         let name_ent = Self::new_input(window, cx, "源名称", &name);
-        let x_ent = Self::new_input(window, cx, "0", &t.x.to_string());
-        let y_ent = Self::new_input(window, cx, "0", &t.y.to_string());
+        let x_ent = Self::new_input(window, cx, "0", &src_x.to_string());
+        let y_ent = Self::new_input(window, cx, "0", &src_y.to_string());
         let scale_ent = Self::new_input(window, cx, "100", &t.scale.to_string());
         let rotate_ent = Self::new_input(window, cx, "0", &t.rotate.to_string());
         let opacity_ent = Self::new_input(window, cx, "100", &t.opacity.to_string());
@@ -207,7 +210,7 @@ impl SourcePropsWindow {
             .map(|(m, e)| CameraControlValue { name: m.name.clone(), value: Self::read_f64(e, cx, m.value) })
             .collect();
 
-        let transform = SrcTransform { x, y, scale, rotate, align: 4, opacity, crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0 };
+        let transform = SrcTransform { scale, rotate, align: 4, opacity, crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0 };
 
         let config = if self.source_type == SourceType::Camera {
             let p = CameraProps {
@@ -226,7 +229,7 @@ impl SourcePropsWindow {
 
         if let Some(app) = self.main_app.upgrade() {
             let sid = self.source_id.clone();
-            app.update(cx, |a, _cx| { a.update_source(&sid, name.clone(), config.clone()); });
+            app.update(cx, |a, _cx| { a.update_source(&sid, name.clone(), config.clone(), x, y, width, height); });
         }
         cx.notify();
     }
@@ -242,6 +245,25 @@ fn parse_res(s: &str) -> (u32, u32) {
     (640, 480)
 }
 
+/// 自定义标题栏：左侧标题 + 右侧最小化/最大化/关闭（WindowControlArea 声明式，平台原生处理）。
+fn props_titlebar(name_disp: &str, type_name: &str) -> AnyElement {
+    div().h(px(38.0)).flex().items_center().px(px(14.0))
+        .bg(rgb(BG_SECONDARY)).border_b_1().border_color(rgb(BORDER)).flex_shrink_0()
+        .child(div().text_color(rgb(TEXT_PRIMARY)).text_sm().child(format!("源属性 · {}", name_disp)))
+        .child(div().ml(px(8.0)).text_xs().text_color(rgb(TEXT_MUTED)).child(type_name.to_string()))
+        .child(div().id("sp-drag").flex_1().h_full().window_control_area(WindowControlArea::Drag))
+        .child(div().id("sp-min").w(px(40.0)).h_full().flex().items_center().justify_center()
+            .text_color(rgba(0xffffffb3)).text_xs().child("─").window_control_area(WindowControlArea::Min)
+            .hover(|s| s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff))))
+        .child(div().id("sp-max").w(px(40.0)).h_full().flex().items_center().justify_center()
+            .text_color(rgba(0xffffffb3)).text_xs().child("□").window_control_area(WindowControlArea::Max)
+            .hover(|s| s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff))))
+        .child(div().id("sp-close").w(px(40.0)).h_full().flex().items_center().justify_center()
+            .text_color(rgba(0xffffffb3)).text_xs().child("✕").window_control_area(WindowControlArea::Close)
+            .hover(|s| s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff))))
+        .into_any_element()
+}
+
 impl Render for SourcePropsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_cam = self.source_type == SourceType::Camera;
@@ -253,12 +275,7 @@ impl Render for SourcePropsWindow {
         let name_disp = self.name_ent.read(cx).value().to_string();
 
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
-            .child(
-                div().h(px(38.0)).flex().items_center().gap(px(8.0)).px(px(14.0))
-                    .bg(rgb(BG_SECONDARY)).border_b_1().border_color(rgb(BORDER))
-                    .child(div().text_color(rgb(TEXT_PRIMARY)).text_sm().child(format!("源属性 · {}", name_disp)))
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(type_name))
-            )
+            .child(props_titlebar(&name_disp, &type_name))
             .child(
                 div().flex_1().overflow_y_scrollbar().p(px(16.0)).flex().flex_col().gap(px(14.0))
                     .child(div().flex().flex_col().gap(px(4.0))

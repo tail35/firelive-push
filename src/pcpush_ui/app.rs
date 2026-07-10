@@ -15,6 +15,18 @@ use super::source_props::open_source_props_window;
 #[derive(Clone, Copy, PartialEq)]
 enum DragKind { Chat, Bottom, Scene, Source, Mixer, Control }
 
+/// 预览区源拖动值（on_drag 携带）
+#[derive(Clone)]
+struct SourceDragMove { id: String }
+#[derive(Clone)]
+struct SourceDragResize { id: String, handle: ResizeHandle }
+
+/// on_drag 需要的拖拽 overlay 实体（空渲染）
+struct DragOverlay;
+impl Render for DragOverlay {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement { div() }
+}
+
 /// 拖拽监听的“单一真相”注册点。
 ///
 /// ⚠️ 反模式（旧实现，会卡死）：在 mouse-move *事件* 处理函数里递归调用 on_mouse_event 续订。
@@ -190,6 +202,13 @@ pub struct PcpushApp {
     src_menu_open: bool,
     /// 「+」点击处的屏幕坐标，用作浮层锚点
     src_menu_pos: Point<Pixels>,
+    /// 源项右键菜单（手动浮层）
+    ctx_menu: Option<CtxMenuState>,
+    /// 正在重命名的源 id（inline 编辑）
+    renaming_source_id: Option<String>,
+    rename_ent: Option<Entity<InputState>>,
+    /// 预览区源拖拽/缩放进行中状态
+    drag_state: Option<DragState>,
 }
 
 impl PcpushApp {
@@ -243,6 +262,10 @@ impl PcpushApp {
             stream_dur: "00:00:00".into(), record_dur: "00:00:00".into(),
             src_menu_open: false,
             src_menu_pos: Point::default(),
+            ctx_menu: None,
+            renaming_source_id: None,
+            rename_ent: None,
+            drag_state: None,
         }
     }
 
@@ -250,23 +273,33 @@ impl PcpushApp {
     fn toggle_record(&mut self, _cx: &mut Context<Self>) { self.is_recording = !self.is_recording; _cx.notify(); }
     fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); cx.notify(); }
     fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); cx.notify(); }
-    /// 读取源的配置（供源属性对话框初始化）。返回 (类型, 名称, config)。
-    pub fn read_source(&self, id: &str) -> Option<(SourceType, String, serde_json::Value)> {
+    /// 读取源的配置（供源属性对话框初始化）。返回 (类型, 名称, config, x, y, w, h)。
+    pub fn read_source(&self, id: &str) -> Option<(SourceType, String, serde_json::Value, f32, f32, u32, u32)> {
         for sc in &self.scenes {
             if let Some(s) = sc.sources.iter().find(|s| s.id == id) {
-                return Some((s.source_type, s.name.clone(), s.config.clone()));
+                return Some((s.source_type, s.name.clone(), s.config.clone(), s.x, s.y, s.width, s.height));
             }
         }
         None
     }
-    /// 把对话框写回的 (名称, config) 应用到指定源。
-    pub fn update_source(&mut self, id: &str, name: String, config: serde_json::Value) {
+    /// 把对话框写回的 (名称, config, x, y, w, h) 应用到指定源。
+    pub fn update_source(&mut self, id: &str, name: String, config: serde_json::Value, x: f32, y: f32, w: u32, h: u32) {
         for sc in &mut self.scenes {
             for s in &mut sc.sources {
-                if s.id == id { s.name = name.clone(); s.config = config.clone(); }
+                if s.id == id { s.name = name.clone(); s.config = config.clone(); s.x = x; s.y = y; s.width = w; s.height = h; }
             }
         }
         self.active_source_id = Some(id.to_string());
+    }
+    /// 预览拖动/缩放写回源矩形（虚拟坐标）。
+    pub fn update_source_rect(&mut self, id: &str, x: f32, y: f32, w: f32, h: f32) {
+        let w = w.max(32.0) as u32;
+        let h = h.max(32.0) as u32;
+        for sc in &mut self.scenes {
+            for s in &mut sc.sources {
+                if s.id == id { s.x = x; s.y = y; s.width = w; s.height = h; }
+            }
+        }
     }
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
         for sc in &mut self.scenes {
@@ -287,13 +320,6 @@ impl PcpushApp {
             }
         }
         self.src_menu_open = false;
-        // 摄像头/图片创建后直接弹出源属性对话框
-        if matches!(t, SourceType::Camera | SourceType::Image) {
-            if let Some(id) = self.active_source_id.clone() {
-                let weak = cx.entity().downgrade();
-                open_source_props_window(cx, weak, id);
-            }
-        }
         cx.notify();
     }
     fn toggle_src_menu(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -346,7 +372,42 @@ impl PcpushApp {
         }
     }
     fn set_active_source(&mut self, id: String, cx: &mut Context<Self>) {
-        self.active_source_id = Some(id);
+        self.active_source_id = Some(id.clone());
+        // 切换选中源时取消正在进行的重命名
+        if self.renaming_source_id.as_deref() != Some(&id) {
+            self.renaming_source_id = None;
+            self.rename_ent = None;
+        }
+        cx.notify();
+    }
+    /// 开始重命名：创建 InputState 并填入当前源名。
+    fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.read_source(&id).map(|(_, n, _, _, _, _, _)| n).unwrap_or_default();
+        let ent = cx.new(|cx| InputState::new(window, cx).placeholder("源名称"));
+        ent.update(cx, |st, c| { st.set_value(cur, window, c); });
+        self.renaming_source_id = Some(id);
+        self.rename_ent = Some(ent);
+        cx.notify();
+    }
+    /// 提交重命名：读 Input 值写回源名。
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        if let (Some(id), Some(ent)) = (self.renaming_source_id.clone(), self.rename_ent.clone()) {
+            let v = ent.read(cx).value().to_string();
+            if !v.is_empty() {
+                for sc in &mut self.scenes {
+                    for s in &mut sc.sources {
+                        if s.id == id { s.name = v.clone(); }
+                    }
+                }
+            }
+        }
+        self.renaming_source_id = None;
+        self.rename_ent = None;
+        cx.notify();
+    }
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.renaming_source_id = None;
+        self.rename_ent = None;
         cx.notify();
     }
 
@@ -381,6 +442,7 @@ impl PcpushApp {
 impl Render for PcpushApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
+        let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
             .child(title_bar(self, cx))
             .child(div().flex_1().relative().flex().flex_row().overflow_hidden()
@@ -391,6 +453,7 @@ impl Render for PcpushApp {
                     .child(status_bar(self)))
                 .child(divider(DragKind::Chat, cx))
                 .child(chat_panel(self, cx)))
+            .when_some(cm_overlay, |w, el| w.child(el))
     }
 }
 
@@ -468,11 +531,49 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .bg(rgb(0x000000))
                     .border_1().border_color(rgb(ACCENT))
                     .rounded_sm().overflow_hidden().relative()
-                    .children(build_source_stack(&srcs, &active_id)))))
+                    .children(build_source_stack(&srcs, &active_id, cx))
+                    // 拖动移动
+                    .on_drag_move::<SourceDragMove>(cx.listener(|app, e: &DragMoveEvent<SourceDragMove>, _w, cx| {
+                        if let Some(ds) = app.drag_state.clone() {
+                            if matches!(ds.mode, DragMode::Move) {
+                                let scale = e.bounds.size.width.as_f32() / 1920.0;
+                                if scale < 0.001 { return; }
+                                let ox = e.bounds.origin.x.as_f32(); let oy = e.bounds.origin.y.as_f32();
+                                let cur_vx = (e.event.position.x.as_f32() - ox) / scale;
+                                let cur_vy = (e.event.position.y.as_f32() - oy) / scale;
+                                let start_vx = (ds.start_mx - ox) / scale;
+                                let start_vy = (ds.start_my - oy) / scale;
+                                app.update_source_rect(&ds.source_id, ds.orig_x + (cur_vx - start_vx), ds.orig_y + (cur_vy - start_vy), ds.orig_w, ds.orig_h);
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    // 拖动缩放
+                    .on_drag_move::<SourceDragResize>(cx.listener(|app, e: &DragMoveEvent<SourceDragResize>, _w, cx| {
+                        if let Some(ds) = app.drag_state.clone() {
+                            if let DragMode::Resize(h) = ds.mode {
+                                let scale = e.bounds.size.width.as_f32() / 1920.0;
+                                if scale < 0.001 { return; }
+                                let ox = e.bounds.origin.x.as_f32(); let oy = e.bounds.origin.y.as_f32();
+                                let cur_vx = (e.event.position.x.as_f32() - ox) / scale;
+                                let cur_vy = (e.event.position.y.as_f32() - oy) / scale;
+                                let start_vx = (ds.start_mx - ox) / scale;
+                                let start_vy = (ds.start_my - oy) / scale;
+                                let dx = cur_vx - start_vx; let dy = cur_vy - start_vy;
+                                let (mut nx, mut ny, mut nw, mut nh) = (ds.orig_x, ds.orig_y, ds.orig_w, ds.orig_h);
+                                if matches!(h, ResizeHandle::R | ResizeHandle::TR | ResizeHandle::BR) { nw = ds.orig_w + dx; }
+                                if matches!(h, ResizeHandle::L | ResizeHandle::TL | ResizeHandle::BL) { nx = ds.orig_x + dx; nw = ds.orig_w - dx; }
+                                if matches!(h, ResizeHandle::B | ResizeHandle::BL | ResizeHandle::BR) { nh = ds.orig_h + dy; }
+                                if matches!(h, ResizeHandle::T | ResizeHandle::TL | ResizeHandle::TR) { ny = ds.orig_y + dy; nh = ds.orig_h - dy; }
+                                app.update_source_rect(&ds.source_id, nx, ny, nw, nh);
+                                cx.notify();
+                            }
+                        }
+                    })))))
 }
 
-/// 预览画布内的源栈：逆序渲染（index0 最后画=最上层），选中项叠加红框与四边间距线。
-fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>) -> Vec<AnyElement> {
+/// 预览画布内的源栈：逆序渲染（index0 最后画=最上层），选中项叠加红框、四边间距线、8 缩放手柄。
+fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>) -> Vec<AnyElement> {
     let mut v: Vec<AnyElement> = Vec::new();
     if srcs.is_empty() {
         v.push(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...").into_any_element());
@@ -485,11 +586,55 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>) -> Vec<
         let wpct = s.width as f32 / 1920.0;
         let hpct = s.height as f32 / 1080.0;
         let selected = active_id.as_ref().map_or(false, |a| a == &s.id);
+        let sx = s.x; let sy = s.y; let sw = s.width as f32; let sh = s.height as f32;
         let mut boxdiv = div().absolute()
             .left(relative(left)).top(relative(top))
             .w(relative(wpct)).h(relative(hpct));
         if selected { boxdiv = boxdiv.border_1().border_color(rgb(0xe74c3c)); }
-        v.push(boxdiv.child(source_preview_content(s)).into_any_element());
+        // 内容层：拖动移动
+        let idc = s.id.clone();
+        let content = div().id(SharedString::from(format!("sc-{}", s.id))).size_full()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
+                app.active_source_id = Some(idc.clone());
+                app.drag_state = Some(DragState {
+                    source_id: idc.clone(), mode: DragMode::Move,
+                    start_mx: e.position.x.as_f32(), start_my: e.position.y.as_f32(),
+                    orig_x: sx, orig_y: sy, orig_w: sw, orig_h: sh,
+                });
+                cx.notify();
+            }))
+            .on_drag(SourceDragMove { id: s.id.clone() }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
+            .child(source_preview_content(s));
+        boxdiv = boxdiv.child(content);
+        // 选中时叠加 8 缩放手柄
+        if selected {
+            for (handle, (hl, ht)) in [
+                (ResizeHandle::TL, (0.0, 0.0)), (ResizeHandle::TR, (1.0, 0.0)),
+                (ResizeHandle::BL, (0.0, 1.0)), (ResizeHandle::BR, (1.0, 1.0)),
+                (ResizeHandle::T, (0.5, 0.0)), (ResizeHandle::B, (0.5, 1.0)),
+                (ResizeHandle::L, (0.0, 0.5)), (ResizeHandle::R, (1.0, 0.5)),
+            ] {
+                let idh = s.id.clone();
+                boxdiv = boxdiv.child(
+                    div().id(SharedString::from(format!("hd-{}-{:?}", s.id, handle)))
+                        .absolute().left(relative(hl)).top(relative(ht))
+                        .ml(px(-5.0)).mt(px(-5.0))
+                        .w(px(10.0)).h(px(10.0)).rounded_full()
+                        .bg(rgb(0xffffff)).border_1().border_color(rgb(ACCENT))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
+                            app.active_source_id = Some(idh.clone());
+                            app.drag_state = Some(DragState {
+                                source_id: idh.clone(), mode: DragMode::Resize(handle),
+                                start_mx: e.position.x.as_f32(), start_my: e.position.y.as_f32(),
+                                orig_x: sx, orig_y: sy, orig_w: sw, orig_h: sh,
+                            });
+                            cx.notify();
+                        }))
+                        .on_drag(SourceDragResize { id: s.id.clone(), handle }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
+                );
+            }
+        }
+        v.push(boxdiv.into_any_element());
         if selected {
             let cx_pct = (s.x + s.width as f32 / 2.0) / 1920.0;
             let cy_pct = (s.y + s.height as f32 / 2.0) / 1080.0;
@@ -653,6 +798,47 @@ fn menu_section(title: &str, items: &[SrcMenuItem], cx: &mut Context<PcpushApp>)
 }
 
 /// 源面板「+」弹出的分类菜单浮层（窗口级，可逃出面板 overflow 裁剪；点外部自动关闭）。
+/// 源项右键菜单浮层（设置 / 重命名）。
+fn ctx_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElement {
+    let pos = Point::new(px(cm.x), px(cm.y));
+    deferred(
+        anchored()
+            .position(pos)
+            .snap_to_window_with_margin(px(8.))
+            .anchor(Anchor::TopLeft)
+            .child(
+                div()
+                    .id("src-ctx-menu")
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|app, _e, _w, cx| { app.ctx_menu = None; cx.notify(); }))
+                    .min_w(px(150.0))
+                    .popover_style(cx)
+                    .p_1().rounded_sm()
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
+                        .child(div().text_xs().child("设置"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, w, cx| {
+                            let id = app.ctx_menu.as_ref().map(|c| c.source_id.clone());
+                            app.ctx_menu = None;
+                            if let Some(id) = id { let weak = cx.entity().downgrade(); open_source_props_window(cx, weak, id); }
+                            cx.notify();
+                        })))
+                    .child(div().h(px(1.0)).my(px(2.0)).mx(px(4.0)).bg(rgb(BORDER)))
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(Icon::empty().path("icons/type.svg").text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
+                        .child(div().text_xs().child("重命名"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, w, cx| {
+                            let id = app.ctx_menu.as_ref().map(|c| c.source_id.clone());
+                            app.ctx_menu = None;
+                            if let Some(id) = id { app.start_rename(id, w, cx); } else { cx.notify(); }
+                        })))
+            )
+    ).with_priority(1).into_any_element()
+}
+
 fn src_add_overlay(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> AnyElement {
     let pos = app.src_menu_pos;
     deferred(
@@ -722,29 +908,48 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
             .children(if srcs.is_empty() {
                 vec![div().flex().items_center().justify_center().text_color(rgb(TEXT_MUTED)).text_xs().child("无源").into_any_element()]
             } else {
+                let rename_ent = app.rename_ent.clone();
                 srcs.iter().map(|s| {
                     let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone(); let id_r = s.id.clone();
                     let nm = s.name.clone(); let vis = s.visible; let lk = s.locked;
                     let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
+                    let renaming = app.renaming_source_id.as_deref() == Some(s.id.as_str());
                     div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
                         .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
                         .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_a.clone(), cx)))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |_a, _e, _w, cx| {
-                            let weak = cx.entity().downgrade();
-                            open_source_props_window(cx, weak, id_r.clone());
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |a, e: &MouseDownEvent, _w, cx| {
+                            a.ctx_menu = Some(CtxMenuState { source_id: id_r.clone(), x: e.position.x.as_f32(), y: e.position.y.as_f32() });
+                            a.active_source_id = Some(id_r.clone());
+                            cx.notify();
                         }))
                         .child(src_type_icon(&s.source_type))
-                        .child(div().flex_1().child(nm))
-                        .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
-                            .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                            .child(Icon::new(if vis { IconName::Eye } else { IconName::EyeOff }).text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
-                        .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
-                            .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                            .child(Icon::empty().path(if lk { "icons/lock.svg" } else { "icons/unlock.svg" }).text_color(rgb(if lk { ACCENT } else { TEXT_MUTED })).size(px(14.0)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_lock(&id_l, cx))))
+                        .child(div().flex_1().child(
+                            if renaming {
+                                Input::new(rename_ent.as_ref().unwrap()).into_any_element()
+                            } else {
+                                div().child(nm).into_any_element()
+                            }
+                        ))
+                        .when(renaming, |w| w
+                            .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
+                                .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                .child(Icon::new(IconName::Check).text_color(rgb(BG_SUCCESS)).size(px(14.0)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.commit_rename(cx))))
+                            .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
+                                .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                .child(Icon::new(IconName::Close).text_color(rgb(TEXT_MUTED)).size(px(14.0)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.cancel_rename(cx)))))
+                        .when(!renaming, |w| w
+                            .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
+                                .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                .child(Icon::new(if vis { IconName::Eye } else { IconName::EyeOff }).text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
+                            .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
+                                .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                .child(Icon::empty().path(if lk { "icons/lock.svg" } else { "icons/unlock.svg" }).text_color(rgb(if lk { ACCENT } else { TEXT_MUTED })).size(px(14.0)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_lock(&id_l, cx)))))
                         .into_any_element()
                 }).collect()
             }))

@@ -133,12 +133,10 @@ pub struct PcpushSource {
     pub config: serde_json::Value,
 }
 
-/// 画面/变换公共属性（虚拟坐标 1920×1080 空间）
+/// 画面/变换公共属性（位置 x/y 不在此处，统一存 PcpushSource.x/y）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Transform {
-    pub x: f32,
-    pub y: f32,
     /// 缩放百分比，默认 100
     pub scale: f32,
     /// 旋转角度，默认 0
@@ -156,7 +154,7 @@ pub struct Transform {
 impl Default for Transform {
     fn default() -> Self {
         Self {
-            x: 0.0, y: 0.0, scale: 100.0, rotate: 0.0, align: 4,
+            scale: 100.0, rotate: 0.0, align: 4,
             opacity: 100.0, crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0,
         }
     }
@@ -308,4 +306,42 @@ pub struct PlayUrlEntry {
     pub hls: String,
     pub rtmp: String,
     pub webrtc: String,
+}
+
+// ── 预览拖动 / 缩放手柄 / 右键菜单（UI7）──
+
+/// 缩放手柄方位
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResizeHandle {
+    TL, TR, BL, BR, T, B, L, R,
+}
+
+/// 拖拽模式
+#[derive(Debug, Clone, Copy)]
+pub enum DragMode {
+    Move,
+    Resize(ResizeHandle),
+}
+
+/// 拖拽进行中状态（on_mouse_down 初始化，on_mouse_move 读取，on_mouse_up 清除）
+#[derive(Debug, Clone)]
+pub struct DragState {
+    pub source_id: String,
+    pub mode: DragMode,
+    /// 拖拽起始鼠标【窗口像素】坐标
+    pub start_mx: f32,
+    pub start_my: f32,
+    /// 拖拽起始源矩形（虚拟坐标）
+    pub orig_x: f32,
+    pub orig_y: f32,
+    pub orig_w: f32,
+    pub orig_h: f32,
+}
+
+/// 右键菜单状态（手动浮层菜单）
+#[derive(Debug, Clone)]
+pub struct CtxMenuState {
+    pub source_id: String,
+    pub x: f32,
+    pub y: f32,
 }
