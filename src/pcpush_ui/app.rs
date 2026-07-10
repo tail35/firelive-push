@@ -30,7 +30,7 @@ fn arm_drag(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
                     let delta = cur - start_cursor;
                     let next = match kk {
                         DragKind::Chat => (start_size - delta).clamp(200.0, 600.0),
-                        DragKind::Bottom => (start_size + delta).clamp(140.0, 400.0),
+                        DragKind::Bottom => (start_size - delta).clamp(140.0, 400.0),
                         DragKind::Scene => (start_size + delta).clamp(120.0, 360.0),
                         DragKind::Source => (start_size + delta).clamp(140.0, 480.0),
                         DragKind::Mixer => (start_size + delta).clamp(120.0, 300.0),
@@ -175,14 +175,17 @@ impl PcpushApp {
         }
     }
 
-    fn toggle_stream(&mut self) { self.is_streaming = !self.is_streaming; }
-    fn toggle_record(&mut self) { self.is_recording = !self.is_recording; }
-    fn add_scene(&mut self) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); }
-    fn del_scene(&mut self) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); }
-    fn add_source(&mut self) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { let n = sc.sources.len() + 1; sc.sources.push(PcpushSource { id: format!("ns{}", n + 10), name: format!("新源 {}", n), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null }); break; } } }
-    fn del_source(&mut self) { if let Some(ref aid) = self.active_source_id.clone() { for sc in &mut self.scenes { if sc.id == self.active_scene_id { sc.sources.retain(|s| s.id != *aid); break; } } self.active_source_id = None; } }
-    fn toggle_vis(&mut self, id: &str) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.visible = !s.visible; break; } } break; } } }
-    fn toggle_lock(&mut self, id: &str) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.locked = !s.locked; break; } } break; } } }
+    fn toggle_stream(&mut self, _cx: &mut Context<Self>) { self.is_streaming = !self.is_streaming; _cx.notify(); }
+    fn toggle_record(&mut self, _cx: &mut Context<Self>) { self.is_recording = !self.is_recording; _cx.notify(); }
+    fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); cx.notify(); }
+    fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); cx.notify(); }
+    fn add_source(&mut self, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { let n = sc.sources.len() + 1; sc.sources.push(PcpushSource { id: format!("ns{}", n + 10), name: format!("新源 {}", n), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null }); break; } } cx.notify(); }
+    fn del_source(&mut self, cx: &mut Context<Self>) { if let Some(ref aid) = self.active_source_id.clone() { for sc in &mut self.scenes { if sc.id == self.active_scene_id { sc.sources.retain(|s| s.id != *aid); break; } } self.active_source_id = None; } cx.notify(); }
+    fn toggle_vis(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.visible = !s.visible; break; } } break; } } cx.notify(); }
+    fn toggle_lock(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.locked = !s.locked; break; } } break; } } cx.notify(); }
+
+    fn set_active_scene(&mut self, id: String, cx: &mut Context<Self>) { self.active_scene_id = id; cx.notify(); }
+    fn set_chat_tab(&mut self, tab: u8, cx: &mut Context<Self>) { self.chat_tab = tab; cx.notify(); }
 
     fn send_msg(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         let txt: String = self.chat_input.as_ref().unwrap().read(cx).value().to_string();
@@ -368,16 +371,16 @@ fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
                     .bg(if sel { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
                     .text_color(if sel { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) })
                     .text_sm().cursor_pointer().child(s.name.clone())
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, _cx| a.active_scene_id = id.clone()))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_scene(id.clone(), cx)))
             })))
         .child(div().flex().items_center().justify_center().gap(px(4.0)).px(px(8.0)).py(px(6.0))
             .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
             .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
                 .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("+ 添加")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, _cx| a.add_scene())))
+                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_scene(cx))))
             .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
                 .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("× 删除")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, _cx| a.del_scene()))))
+                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_scene(cx)))))
 }
 
 fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
@@ -399,11 +402,11 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                         .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                             .text_color(if vis { rgb(TEXT_SECONDARY) } else { rgb(TEXT_MUTED) }).text_xs().cursor_pointer()
                             .child(if vis { "👁" } else { "🚫" })
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, _cx| a.toggle_vis(&id_v))))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
                         .child(div().w(px(24.0)).h(px(24.0)).flex().items_center().justify_center()
                             .text_color(if lk { rgb(ACCENT) } else { rgb(TEXT_MUTED) }).text_xs().cursor_pointer()
                             .child(if lk { "🔒" } else { "🔓" })
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, _cx| a.toggle_lock(&id_l))))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_lock(&id_l, cx))))
                         .into_any_element()
                 }).collect()
             }))
@@ -411,10 +414,10 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
             .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
             .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
                 .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("+ 添加")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, _cx| a.add_source())))
+                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_source(cx))))
             .child(div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
                 .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("× 删除")
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, _cx| a.del_source()))))
+                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_source(cx)))))
 }
 
 fn mixer_panel(app: &mut PcpushApp, _cx: &mut Context<PcpushApp>) -> impl IntoElement {
@@ -443,11 +446,11 @@ fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
         .child(div().flex_1().flex().flex_col().gap(px(8.0)).p(px(10.0))
             .child(div().flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))
                 .rounded_sm().bg(sb).text_color(rgb(0xffffff)).text_xs().cursor_pointer().child(sl.to_string())
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, _cx| a.toggle_stream())))
+                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.toggle_stream(cx))))
             .child(div().flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))
                 .rounded_sm().bg(rb).border_1().border_color(rgb(BORDER))
                 .text_color(rgb(TEXT_PRIMARY)).text_xs().cursor_pointer().child(rl.to_string())
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, _cx| a.toggle_record())))
+                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.toggle_record(cx))))
             .child(div().flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))
                 .rounded_sm().bg(rgb(BG_INPUT)).border_1().border_color(rgb(BORDER))
                 .text_color(rgb(TEXT_PRIMARY)).text_xs().cursor_pointer().child("📷 截图")))
@@ -546,5 +549,5 @@ fn chat_tab_btn(label: &str, active: bool, cx: &mut Context<PcpushApp>, tab: u8)
         .border_color(if active { rgb(ACCENT) } else { rgba(0x00000000) })
         .text_color(if active { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
         .text_xs().cursor_pointer().child(label.to_string())
-        .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, _cx| a.chat_tab = tab))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_chat_tab(tab, cx)))
 }
