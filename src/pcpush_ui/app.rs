@@ -106,6 +106,16 @@ fn src_dot(t: &SourceType) -> Rgba {
     }
 }
 
+/// 源类型左侧图标：摄像头/屏幕采集用语义图标（随类型色着色），其余类型保留彩色圆点兜底。
+fn src_type_icon(t: &SourceType) -> AnyElement {
+    let c = src_dot(t);
+    match t {
+        SourceType::Camera => Icon::empty().path("icons/camera.svg").text_color(c).size(px(15.0)).into_any_element(),
+        SourceType::Screen => Icon::empty().path("icons/monitor.svg").text_color(c).size(px(15.0)).into_any_element(),
+        _ => div().w(px(10.0)).h(px(10.0)).rounded_sm().bg(c).flex_shrink_0().into_any_element(),
+    }
+}
+
 // ════════════ STATE ════════════
 pub struct PcpushApp {
     right_width: f32, bottom_height: f32,
@@ -454,7 +464,7 @@ fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
                 .child(icon_button(Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
                     .when(!down_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_scene_down(cx))))
                     .when(down_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
-                .child(icon_button(Icon::new(IconName::Delete).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
+                .child(icon_button(Icon::new(IconName::Close).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
                     .when(!del_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_scene(cx))))
                     .when(del_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
         })
@@ -470,13 +480,15 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                 vec![div().flex().items_center().justify_center().text_color(rgb(TEXT_MUTED)).text_xs().child("无源").into_any_element()]
             } else {
                 srcs.iter().map(|s| {
-                    let dot = src_dot(&s.source_type); let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone();
+                    let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone();
                     let nm = s.name.clone(); let vis = s.visible; let lk = s.locked;
+                    let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
                     div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
-                        .text_color(if vis { rgb(TEXT_SECONDARY) } else { rgb(TEXT_MUTED) }).text_xs()
+                        .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
+                        .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_a.clone(), cx)))
-                        .child(div().w(px(10.0)).h(px(10.0)).rounded_sm().bg(dot).flex_shrink_0())
+                        .child(src_type_icon(&s.source_type))
                         .child(div().flex_1().child(nm))
                         .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                             .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
@@ -511,7 +523,7 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                 .child(icon_button(Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
                     .when(!down_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_source_down(cx))))
                     .when(down_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
-                .child(icon_button(Icon::new(IconName::Delete).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
+                .child(icon_button(Icon::new(IconName::Close).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
                     .when(!del_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_source(cx))))
                     .when(del_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
         })
@@ -530,7 +542,8 @@ fn mixer_chan(label: &str, lv: f32) -> impl IntoElement {
         .child(div().w(px(20.0)).h(px(60.0)).bg(rgb(BG_ACTIVE)).rounded_sm().overflow_hidden().flex().flex_col().justify_end()
             .child(div().w_full().h(px(lv * 0.6)).bg(cc).rounded_sm()))
         .child(div().w(px(26.0)).h(px(26.0)).flex().items_center().justify_center().rounded_sm()
-            .bg(rgb(BG_INPUT)).border_1().border_color(rgb(BORDER)).text_color(rgb(TEXT_SECONDARY)).text_xs().child("~"))
+            .bg(rgb(BG_INPUT)).border_1().border_color(rgb(BORDER)).text_color(rgb(TEXT_SECONDARY))
+            .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_SECONDARY)).size(px(14.0))))
 }
 
 fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
