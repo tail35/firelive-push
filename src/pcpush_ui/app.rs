@@ -1,10 +1,74 @@
 use gpui::*;
+use gpui::CursorStyle;
 use gpui::prelude::FluentBuilder as _;
-use gpui::StatefulInteractiveElement as _;
 use gpui_component::input::{Input, InputState};
 use super::types::*;
 use super::dialogs::*;
-use super::config::load_session;
+use super::config::{load_session, save_session};
+
+/// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind { Chat, Bottom, Scene, Source, Mixer, Control }
+
+/// 拖拽监听的“单一真相”注册点。
+///
+/// ⚠️ 反模式（旧实现，会卡死）：在 mouse-move *事件* 处理函数里递归调用 on_mouse_event 续订。
+/// 由于一帧内常到达多个 mouse-move 事件，每触发一次就新增一个监听器，监听器数量按帧
+/// 指数膨胀，最终占满主线程 → 程序卡死（与“点击按钮无响应”同属事件循环阻塞）。
+///
+/// ✅ 正确做法：每个拖拽只注册一对（move + up）全局监听器，并通过 `on_next_frame`
+/// **每帧仅续订一次**（on_next_frame 的回调本身每帧只触发一次）。这样无论一帧内到达多少
+/// mouse-move 事件，监听器数量始终恒定（每帧 1 个 move + 1 个 up），拖拽结束（drag 为 None）即停止续订。
+fn arm_drag(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
+    // 全局 mouse-move：根据当前拖拽状态更新对应面板尺寸
+    let move_weak = weak.clone();
+    window.on_mouse_event(move |ev: &MouseMoveEvent, _phase, _window, mcx| {
+        if let Some(app) = move_weak.upgrade() {
+            app.update(mcx, |app, cx| {
+                if let Some((kk, start_cursor, start_size)) = app.drag {
+                    let cur = if kk == DragKind::Bottom { ev.position.y.as_f32() } else { ev.position.x.as_f32() };
+                    let delta = cur - start_cursor;
+                    let next = match kk {
+                        DragKind::Chat => (start_size - delta).clamp(200.0, 600.0),
+                        DragKind::Bottom => (start_size + delta).clamp(140.0, 400.0),
+                        DragKind::Scene => (start_size + delta).clamp(120.0, 360.0),
+                        DragKind::Source => (start_size + delta).clamp(140.0, 480.0),
+                        DragKind::Mixer => (start_size + delta).clamp(120.0, 300.0),
+                        DragKind::Control => (start_size + delta).clamp(100.0, 280.0),
+                    };
+                    match kk {
+                        DragKind::Chat => app.right_width = next,
+                        DragKind::Bottom => app.bottom_height = next,
+                        DragKind::Scene => app.scene_w = next,
+                        DragKind::Source => app.source_w = next,
+                        DragKind::Mixer => app.mixer_w = next,
+                        DragKind::Control => app.control_w = next,
+                    }
+                    cx.notify();
+                }
+            });
+        }
+    });
+    // 全局 mouse-up：松手即结束拖拽并持久化布局
+    let up_weak = weak.clone();
+    window.on_mouse_event(move |_ev: &MouseUpEvent, _phase, _window, mcx| {
+        if let Some(app) = up_weak.upgrade() {
+            app.update(mcx, |app, _cx| {
+                if app.drag.is_some() {
+                    app.drag = None;
+                    app.persist_layout();
+                }
+            });
+        }
+    });
+    // 关键：用 on_next_frame 每帧只续订一次，且拖拽未结束才续订
+    window.on_next_frame(move |window, mcx| {
+        let active = weak.upgrade().map_or(false, |a| a.read(mcx).drag.is_some());
+        if active {
+            arm_drag(window, weak.clone());
+        }
+    });
+}
 
 // ════════════ THEME ════════════
 pub const BG_PRIMARY:    u32 = 0x1a1a2e;
@@ -43,6 +107,8 @@ fn src_dot(t: &SourceType) -> Rgba {
 // ════════════ STATE ════════════
 pub struct PcpushApp {
     right_width: f32, bottom_height: f32,
+    scene_w: f32, source_w: f32, mixer_w: f32, control_w: f32,
+    drag: Option<(DragKind, f32, f32)>,
     pub is_streaming: bool, pub is_recording: bool,
     pub is_logged_in: bool, pub user_name: String,
     pub account: String, pub token: String,
@@ -65,7 +131,10 @@ impl PcpushApp {
 
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
         let session = load_session();
-        let (is_logged_in, user_name, account, token, active_room, push_urls, push_env) = match session {
+        let layout = session.as_ref().map(|s| {
+            (s.right_width, s.bottom_height, s.scene_w, s.source_w, s.mixer_w, s.control_w)
+        }).unwrap_or((RIGHT_W, BOTTOMBAR_H, 180.0, 200.0, 160.0, 140.0));
+        let (is_logged_in, user_name, account, token, active_room, push_urls, push_env) = match &session {
             Some(s) => (
                 s.status,
                 if s.status { s.account.clone() } else { String::new() },
@@ -78,7 +147,9 @@ impl PcpushApp {
             None => (false, String::new(), String::new(), String::new(), None, PushUrls::default(), "production".into()),
         };
         Self {
-            right_width: RIGHT_W, bottom_height: BOTTOMBAR_H,
+            right_width: layout.0, bottom_height: layout.1,
+            scene_w: layout.2, source_w: layout.3, mixer_w: layout.4, control_w: layout.5,
+            drag: None,
             is_streaming: false, is_recording: false,
             is_logged_in, user_name,
             account, token,
@@ -127,6 +198,18 @@ impl PcpushApp {
             self.messages.push(ChatMessage { id: format!("m{}", self.messages.len()+1), msg_type: MessageType::Notice, user: "主播".into(), content: txt, time: "12:33".into() });
         }
     }
+
+    /// 拖拽结束后把布局尺寸写回 login.json（保留登录态等其它字段）
+    fn persist_layout(&self) {
+        let mut s = load_session().unwrap_or_default();
+        s.right_width = self.right_width;
+        s.bottom_height = self.bottom_height;
+        s.scene_w = self.scene_w;
+        s.source_w = self.source_w;
+        s.mixer_w = self.mixer_w;
+        s.control_w = self.control_w;
+        save_session(&s);
+    }
 }
 
 impl Render for PcpushApp {
@@ -137,9 +220,10 @@ impl Render for PcpushApp {
             .child(div().flex_1().relative().flex().flex_row().overflow_hidden()
                 .child(div().flex_1().flex().flex_col().overflow_hidden()
                     .child(preview_panel())
+                    .child(divider(DragKind::Bottom, cx))
                     .child(bottom_bar(self, cx))
                     .child(status_bar(self)))
-                .child(div().w(px(4.0)).bg(rgb(BORDER)).flex_shrink_0())
+                .child(divider(DragKind::Chat, cx))
                 .child(chat_panel(self, cx)))
     }
 }
@@ -212,7 +296,44 @@ fn preview_panel() -> impl IntoElement {
         .child(div().flex_1().flex().p(px(4.0)).min_h_0()
             .child(div().flex_1().bg(rgb(0x08080f)).rounded_sm().overflow_hidden().min_h_0()
                 .flex().items_center().justify_center()
-                .child(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入..."))))
+                .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full().bg(rgb(0x000000))
+                    .flex().items_center().justify_center()
+                    .child(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...")))))
+}
+
+// ════════════ DRAGGABLE DIVIDER ════════════
+/// 通用可拖拽分隔线：横向(col-resize)调面板宽，纵向(row-resize)调高度。
+/// 拖动时用 window.capture_pointer 捕获指针，mouse_up 时写回 Session。
+fn divider(kind: DragKind, cx: &mut Context<PcpushApp>) -> impl IntoElement {
+    let id = match kind {
+        DragKind::Chat => "div-chat",
+        DragKind::Bottom => "div-bottom",
+        DragKind::Scene => "div-scene",
+        DragKind::Source => "div-source",
+        DragKind::Mixer => "div-mixer",
+        DragKind::Control => "div-control",
+    };
+    let row = kind == DragKind::Bottom;
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .when(row, |d| d.h(px(5.0)).w_full())
+        .when(!row, |d| d.w(px(5.0)).h_full())
+        .bg(rgb(BORDER))
+        .cursor(if row { CursorStyle::ResizeUpDown } else { CursorStyle::ResizeLeftRight })
+        .on_mouse_down(MouseButton::Left, cx.listener(move |a, e: &MouseDownEvent, w, cx| {
+            let sc = if row { e.position.y.as_f32() } else { e.position.x.as_f32() };
+            let size = match kind {
+                DragKind::Chat => a.right_width,
+                DragKind::Bottom => a.bottom_height,
+                DragKind::Scene => a.scene_w,
+                DragKind::Source => a.source_w,
+                DragKind::Mixer => a.mixer_w,
+                DragKind::Control => a.control_w,
+            };
+            a.drag = Some((kind, sc, size));
+            arm_drag(w, cx.weak_entity());
+        }))
 }
 
 // ════════════ BOTTOM BAR ════════════
@@ -220,13 +341,13 @@ fn bottom_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElem
     div().h(px(app.bottom_height)).flex().flex_row().bg(rgb(BG_PRIMARY))
         .border_t_1().border_color(rgb(BORDER)).overflow_hidden().flex_shrink_0()
         .child(scene_panel(app, cx))
-        .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)).flex_shrink_0())
+        .child(divider(DragKind::Scene, cx))
         .child(source_panel(app, cx))
-        .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)).flex_shrink_0())
-        .child(mixer_panel())
-        .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)).flex_shrink_0())
+        .child(divider(DragKind::Source, cx))
+        .child(mixer_panel(app, cx))
+        .child(divider(DragKind::Mixer, cx))
         .child(control_panel(app, cx))
-        .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)).flex_shrink_0())
+        .child(divider(DragKind::Control, cx))
 }
 
 fn panel_header(title: &str) -> impl IntoElement {
@@ -237,7 +358,7 @@ fn panel_header(title: &str) -> impl IntoElement {
 
 fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     let sid = app.active_scene_id.clone();
-    div().w(px(180.0)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
+    div().w(px(app.scene_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("场景"))
         .child(div().flex_1().overflow_hidden().p(px(4.0))
             .children(app.scenes.iter().map(|s| {
@@ -262,7 +383,7 @@ fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
 fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     let sid = app.active_scene_id.clone();
     let srcs: Vec<PcpushSource> = app.scenes.iter().filter(|s| s.id == sid).flat_map(|s| s.sources.iter()).cloned().collect();
-    div().w(px(200.0)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
+    div().w(px(app.source_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("源"))
         .child(div().flex_1().overflow_hidden().p(px(4.0))
             .children(if srcs.is_empty() {
@@ -296,8 +417,8 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                 .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, _cx| a.del_source()))))
 }
 
-fn mixer_panel() -> impl IntoElement {
-    div().w(px(160.0)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
+fn mixer_panel(app: &mut PcpushApp, _cx: &mut Context<PcpushApp>) -> impl IntoElement {
+    div().w(px(app.mixer_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("混音器"))
         .child(div().flex_1().flex().flex_row().gap(px(12.0)).p(px(12.0)).items_end()
             .child(mixer_chan("🎤", 65.0)).child(mixer_chan("🔊", 45.0)))
@@ -317,7 +438,7 @@ fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
     let rl = if app.is_recording { "⏹ 停止录制" } else { "⏺ 开始录制" };
     let sb = if app.is_streaming { rgb(BG_DANGER) } else { rgb(BG_SUCCESS) };
     let rb = if app.is_recording { rgb(BG_DANGER) } else { rgb(BG_INPUT) };
-    div().w(px(140.0)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
+    div().w(px(app.control_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("控制"))
         .child(div().flex_1().flex().flex_col().gap(px(8.0)).p(px(10.0))
             .child(div().flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))

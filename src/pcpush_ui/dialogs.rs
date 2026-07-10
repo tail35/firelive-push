@@ -11,6 +11,20 @@ use std::time::Duration;
 use super::types::*;
 use super::config::{read_server_base_url, http_get_json, http_post_json};
 
+/// 保存会话时，从磁盘旧会话继承用户已拖拽的布局尺寸，
+/// 避免登录/选房时把布局重置为默认值。
+fn save_session_keep_layout(mut s: super::config::Session) {
+    if let Some(old) = super::config::load_session() {
+        s.right_width = old.right_width;
+        s.bottom_height = old.bottom_height;
+        s.scene_w = old.scene_w;
+        s.source_w = old.source_w;
+        s.mixer_w = old.mixer_w;
+        s.control_w = old.control_w;
+    }
+    super::config::save_session(&s);
+}
+
 // ════════════ 后端请求/响应结构 ════════════
 
 #[derive(Serialize)]
@@ -277,7 +291,7 @@ impl LoginWindow {
                             app.token = tok.clone();
                         }).ok();
                     }
-                    super::config::save_session(&super::config::Session {
+                    save_session_keep_layout(super::config::Session {
                         account: email.clone(),
                         token: tok,
                         status: true,
@@ -285,6 +299,7 @@ impl LoginWindow {
                         room_name: String::new(),
                         env: "production".into(),
                         push_urls: PushUrls::default(),
+                        ..super::config::Session::default()
                     });
                     let _ = cx.update(|window, _app| window.remove_window());
                 }
@@ -709,7 +724,7 @@ impl RoomWindow {
                             a.push_urls = push.clone();
                             a.push_env = env.clone();
                         }).ok();
-                        super::config::save_session(&super::config::Session {
+                        save_session_keep_layout(super::config::Session {
                             account: info.0,
                             token: info.1,
                             status: true,
@@ -717,6 +732,7 @@ impl RoomWindow {
                             room_name: room_name.clone(),
                             env: env.clone(),
                             push_urls: push.clone(),
+                            ..super::config::Session::default()
                         });
                     }
                     let _ = cx.update(|window, _app| window.remove_window());
@@ -910,10 +926,11 @@ impl SettingsWindow {
             if let Some((account, token, room_id, room_name, env)) = info {
                 let push = PushUrls(entries);
                 app.update(cx, |a, _cx| { a.push_urls = push.clone(); }).ok();
-                super::config::save_session(&super::config::Session {
+                save_session_keep_layout(super::config::Session {
                     account, token, status: true,
                     room_id, room_name, env,
                     push_urls: push,
+                    ..super::config::Session::default()
                 });
             }
         }

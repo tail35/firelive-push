@@ -7,16 +7,51 @@ use super::types::PushUrls;
 /// 后端默认基址（当 exe 目录没有 firepush.toml 时回退）
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:5630/api/v1";
 
+// ── 布局默认值（与 pcpush 一致）──
+fn def_right_width() -> f32 { 300.0 }
+fn def_bottom_height() -> f32 { 180.0 }
+fn def_scene_w() -> f32 { 180.0 }
+fn def_source_w() -> f32 { 200.0 }
+fn def_mixer_w() -> f32 { 160.0 }
+fn def_control_w() -> f32 { 140.0 }
+
 /// 登录会话（持久化到 appdata/firepush/config/login.json）
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Session {
-    pub account: String,
-    pub token: String,
-    pub status: bool,
-    pub room_id: i64,
-    pub room_name: String,
-    pub env: String,
-    pub push_urls: PushUrls,
+    #[serde(default)] pub account: String,
+    #[serde(default)] pub token: String,
+    #[serde(default)] pub status: bool,
+    #[serde(default)] pub room_id: i64,
+    #[serde(default)] pub room_name: String,
+    #[serde(default)] pub env: String,
+    #[serde(default)] pub push_urls: PushUrls,
+    // ── 可调布局尺寸（拖拽持久化）──
+    #[serde(default = "def_right_width")] pub right_width: f32,
+    #[serde(default = "def_bottom_height")] pub bottom_height: f32,
+    #[serde(default = "def_scene_w")] pub scene_w: f32,
+    #[serde(default = "def_source_w")] pub source_w: f32,
+    #[serde(default = "def_mixer_w")] pub mixer_w: f32,
+    #[serde(default = "def_control_w")] pub control_w: f32,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            account: String::new(),
+            token: String::new(),
+            status: false,
+            room_id: 0,
+            room_name: String::new(),
+            env: "pro".to_string(),
+            push_urls: PushUrls::default(),
+            right_width: def_right_width(),
+            bottom_height: def_bottom_height(),
+            scene_w: def_scene_w(),
+            source_w: def_source_w(),
+            mixer_w: def_mixer_w(),
+            control_w: def_control_w(),
+        }
+    }
 }
 
 // ── firepush.toml 解析 ──
@@ -195,12 +230,13 @@ mod tests {
             room_name: "示例直播间".into(),
             env: "pro".into(),
             push_urls: PushUrls::default(),
+            ..Session::default()
         };
         let j = serde_json::to_string(&s).unwrap();
         let s2: Session = serde_json::from_str(&j).unwrap();
         assert_eq!(s2.account, "user@x.com");
         assert_eq!(s2.room_id, 42);
         assert_eq!(s2.room_name, "示例直播间");
-        assert_eq!(s2.env, "production");
+        assert_eq!(s2.env, "pro");
     }
 }
