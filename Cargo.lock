@@ -1953,6 +1953,7 @@ dependencies = [
  "gpui-component-assets",
  "gpui_macros",
  "gpui_platform",
+ "image",
  "log",
  "nokhwa",
  "parking_lot",

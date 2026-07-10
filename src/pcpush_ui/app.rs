@@ -10,6 +10,12 @@ use super::types::*;
 use super::dialogs::*;
 use super::config::{load_session, save_session};
 use super::source_props::open_source_props_window;
+use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
+use crate::streaming::capture::CameraCapture;
+use crate::streaming::traits::VideoSourceTrait;
+use crate::streaming::VideoFrame;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
 #[derive(Clone, Copy, PartialEq)]
@@ -25,6 +31,35 @@ struct SourceDragResize { id: String, handle: ResizeHandle }
 struct DragOverlay;
 impl Render for DragOverlay {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement { div() }
+}
+
+/// 摄像头源预览状态：持有 CameraCapture + 最新帧（RenderImage）。
+struct CamPreview {
+    capture: CameraCapture,
+    last_frame: Option<Arc<RenderImage>>,
+}
+
+/// VideoFrame(RGB 3字节) → GPUI RenderImage(BGRA 4字节)。
+fn frame_to_render(vf: &VideoFrame) -> Option<Arc<RenderImage>> {
+    let n = (vf.width as usize) * (vf.height as usize);
+    if vf.data.len() < n * 3 { return None; }
+    let mut bgra = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let r = vf.data[i * 3]; let g = vf.data[i * 3 + 1]; let b = vf.data[i * 3 + 2];
+        bgra.push(b); bgra.push(g); bgra.push(r); bgra.push(255);
+    }
+    let buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(vf.width, vf.height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buf)])))
+}
+
+/// 摄像头帧轮询：每帧 on_next_frame 调用，取最新帧并 notify 刷新。
+fn arm_cam_poll(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
+    window.on_next_frame(move |window, mcx| {
+        if let Some(app) = weak.upgrade() {
+            app.update(mcx, |app, cx| { app.poll_cameras(cx); });
+            arm_cam_poll(window, weak.clone());
+        }
+    });
 }
 
 /// 拖拽监听的“单一真相”注册点。
@@ -209,6 +244,10 @@ pub struct PcpushApp {
     rename_ent: Option<Entity<InputState>>,
     /// 预览区源拖拽/缩放进行中状态
     drag_state: Option<DragState>,
+    /// 摄像头源预览：source_id → CamPreview（持有 CameraCapture + 最新帧）
+    cam_previews: HashMap<String, CamPreview>,
+    /// cam 轮询是否已 armed（render 首次触发）
+    cam_armed: bool,
 }
 
 impl PcpushApp {
@@ -266,6 +305,8 @@ impl PcpushApp {
             renaming_source_id: None,
             rename_ent: None,
             drag_state: None,
+            cam_previews: HashMap::new(),
+            cam_armed: false,
         }
     }
 
@@ -300,6 +341,43 @@ impl PcpushApp {
                 if s.id == id { s.x = x; s.y = y; s.width = w; s.height = h; }
             }
         }
+    }
+
+    /// 轮询所有摄像头源：启动/停止 CameraCapture，取最新帧刷新预览。
+    fn poll_cameras(&mut self, cx: &mut Context<Self>) {
+        // 1. 收集当前活动场景的摄像头源信息
+        let cam_infos: Vec<(String, u32, u32, u32, u32)> = self.scenes.iter()
+            .find(|sc| sc.id == self.active_scene_id)
+            .map(|sc| sc.sources.iter().filter_map(|s| {
+                if s.source_type == SourceType::Camera {
+                    let p: CameraProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    Some((s.id.clone(), p.device_index.parse::<u32>().unwrap_or(0), p.width, p.height, p.fps))
+                } else { None }
+            }).collect())
+            .unwrap_or_default();
+        let live_ids: std::collections::HashSet<String> = cam_infos.iter().map(|(id, _, _, _, _)| id.clone()).collect();
+
+        // 2. 为新摄像头源启动采集
+        for (id, dev, w, h, fps) in &cam_infos {
+            if !self.cam_previews.contains_key(id) {
+                if let Ok(cap) = CameraCapture::new(*dev, *w, *h, *fps) {
+                    self.cam_previews.insert(id.clone(), CamPreview { capture: cap, last_frame: None });
+                    log::info!("[CamPreview] started capture for {}", id);
+                }
+            }
+        }
+        // 3. 移除已不存在的源采集（drop → 停摄像头）
+        self.cam_previews.retain(|id, _| live_ids.contains(id));
+
+        // 4. 取最新帧
+        let mut changed = false;
+        for cp in self.cam_previews.values_mut() {
+            while let Ok(Some(vf)) = cp.capture.grab() {
+                cp.last_frame = frame_to_render(&vf);
+                changed = true;
+            }
+        }
+        if changed { cx.notify(); }
     }
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
         for sc in &mut self.scenes {
@@ -442,6 +520,10 @@ impl PcpushApp {
 impl Render for PcpushApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
+        if !self.cam_armed {
+            self.cam_armed = true;
+            arm_cam_poll(window, cx.weak_entity());
+        }
         let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
             .child(title_bar(self, cx))
@@ -524,6 +606,9 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
     let sid = app.active_scene_id.clone();
     let srcs: Vec<PcpushSource> = app.scenes.iter().filter(|s| s.id == sid).flat_map(|s| s.sources.iter()).cloned().collect();
     let active_id = app.active_source_id.clone();
+    let frames: HashMap<String, Arc<RenderImage>> = app.cam_previews.iter()
+        .filter_map(|(id, cp)| cp.last_frame.clone().map(|f| (id.clone(), f)))
+        .collect();
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
@@ -531,7 +616,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .bg(rgb(0x000000))
                     .border_1().border_color(rgb(ACCENT))
                     .rounded_sm().overflow_hidden().relative()
-                    .children(build_source_stack(&srcs, &active_id, cx))
+                    .children(build_source_stack(&srcs, &active_id, cx, &frames))
                     // 拖动移动
                     .on_drag_move::<SourceDragMove>(cx.listener(|app, e: &DragMoveEvent<SourceDragMove>, _w, cx| {
                         if let Some(ds) = app.drag_state.clone() {
@@ -573,7 +658,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
 }
 
 /// 预览画布内的源栈：逆序渲染（index0 最后画=最上层），选中项叠加红框、四边间距线、8 缩放手柄。
-fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>) -> Vec<AnyElement> {
+fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>, frames: &HashMap<String, Arc<RenderImage>>) -> Vec<AnyElement> {
     let mut v: Vec<AnyElement> = Vec::new();
     if srcs.is_empty() {
         v.push(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...").into_any_element());
@@ -604,7 +689,7 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
                 cx.notify();
             }))
             .on_drag(SourceDragMove { id: s.id.clone() }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
-            .child(source_preview_content(s));
+            .child(source_preview_content(s, frames));
         boxdiv = boxdiv.child(content);
         // 选中时叠加 8 缩放手柄
         if selected {
@@ -669,7 +754,7 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
     v
 }
 
-fn source_preview_content(s: &PcpushSource) -> AnyElement {
+fn source_preview_content(s: &PcpushSource, frames: &HashMap<String, Arc<RenderImage>>) -> AnyElement {
     let placeholder = |txt: &str| -> AnyElement {
         div().w_full().h_full().flex().items_center().justify_center()
             .text_color(rgb(TEXT_MUTED)).text_xs().child(txt.to_string()).into_any_element()
@@ -684,8 +769,14 @@ fn source_preview_content(s: &PcpushSource) -> AnyElement {
             }
         }
         SourceType::Color => div().w_full().h_full().bg(src_dot(&s.source_type)).into_any_element(),
-        SourceType::Camera => div().w_full().h_full().flex().items_center().justify_center()
-            .text_color(rgb(TEXT_MUTED)).text_xs().child(format!("{} · 摄像头预览", s.name)).into_any_element(),
+        SourceType::Camera => {
+            if let Some(frame) = frames.get(&s.id) {
+                gpui::img(frame.clone()).w_full().h_full().into_any_element()
+            } else {
+                div().w_full().h_full().flex().items_center().justify_center()
+                    .text_color(rgb(TEXT_MUTED)).text_xs().child(format!("{} · 等待摄像头...", s.name)).into_any_element()
+            }
+        }
         _ => placeholder(&s.name),
     }
 }
