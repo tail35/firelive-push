@@ -426,10 +426,12 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
 
 fn preview_panel() -> impl IntoElement {
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
-        .child(div().flex_1().flex().p(px(4.0)).min_h_0()
-            .child(div().flex_1().bg(rgb(0x08080f)).rounded_sm().overflow_hidden().min_h_0()
-                .flex().items_center().justify_center()
-                .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full().bg(rgb(0x000000))
+        .child(div().flex_1().flex().p(px(10.0)).min_h_0()
+            .child(div().flex_1().flex().items_center().justify_center().min_h_0()
+                .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full()
+                    .bg(rgb(0x000000))
+                    .border_2().border_color(rgb(0xbdc3c7))
+                    .rounded_sm().overflow_hidden()
                     .flex().items_center().justify_center()
                     .child(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...")))))
 }
