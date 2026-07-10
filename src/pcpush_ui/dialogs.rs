@@ -71,6 +71,8 @@ pub struct StreamItem {
     pub label: String,
     pub url: String,
     pub url_input: Option<Entity<InputState>>,
+    pub provider: String,   // 透传后端 provider，前端不据此做分支
+    pub is_custom: bool,    // 自定义地址（不持久化）
 }
 
 #[derive(Clone)]
@@ -182,8 +184,8 @@ pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
     // 否则同步 read/update 会触发 GPUI 运行时借用 panic，导致设置窗口打不开。
     let ma = main_app.clone();
     cx.defer(move |cx| {
-        let (push_urls, env) = ma
-            .update(cx, |app, _cx| (app.push_urls.clone(), app.push_env.clone()))
+        let push_urls = ma
+            .update(cx, |app, _cx| app.push_urls.clone())
             .unwrap_or_default();
         let ma2 = ma.clone();
         cx.open_window(
@@ -197,7 +199,7 @@ pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    let view = cx.new(|cx| SettingsWindow::new(window, cx, push_urls, env, Some(ma2.clone())));
+                    let view = cx.new(|cx| SettingsWindow::new(window, cx, push_urls, Some(ma2.clone())));
                     gpui_component::Root::new(view, window, cx)
                 })
             },
@@ -830,16 +832,8 @@ pub struct SettingsWindow {
 }
 
 /// 按环境选取推流地址；所选环境为空时回退到另一个，确保设置页一定显示出一个地址
-fn pick_push_url(p: &UrlPair, prod: bool) -> String {
-    if prod {
-        if !p.prod.is_empty() { p.prod.clone() } else { p.test.clone() }
-    } else {
-        if !p.test.is_empty() { p.test.clone() } else { p.prod.clone() }
-    }
-}
-
 impl SettingsWindow {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, push_urls: PushUrls, env: String, main_app: Option<WeakEntity<PcpushApp>>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, push_urls: PushUrls, main_app: Option<WeakEntity<PcpushApp>>) -> Self {
         let bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("4500"));
         let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("D:\\Videos\\Recordings"));
         let enc_format = cx.new(|cx| SelectState::new(vec!["H.264", "H.265"], Some(IndexPath::default()), window, cx));
@@ -848,13 +842,17 @@ impl SettingsWindow {
         let rec_format = cx.new(|cx| SelectState::new(vec!["MP4", "MKV", "FLV", "TS"], Some(IndexPath::default()), window, cx));
         let rec_quality = cx.new(|cx| SelectState::new(vec!["高", "中", "低"], Some(IndexPath::default()), window, cx));
         let language = cx.new(|cx| SelectState::new(vec!["中文", "English"], Some(IndexPath::default()), window, cx));
-        let env_prod = env == "production";
-        let tc_url = pick_push_url(&push_urls.tc, env_prod);
-        let ws_url = pick_push_url(&push_urls.ws, env_prod);
-        let streams = vec![
-            StreamItem { id: gen_id(), label: "腾讯云推流".into(), url: tc_url, url_input: None },
-            StreamItem { id: gen_id(), label: "网宿推流".into(), url: ws_url, url_input: None },
-        ];
+        // 推流地址：按后端返回数组顺序生成，标签中性化（推流1/推流2...），不暴露厂商名
+        let streams: Vec<StreamItem> = push_urls.0.iter().enumerate().map(|(i, e)| {
+            StreamItem {
+                id: gen_id(),
+                label: format!("推流{}", i + 1),
+                url: e.url.clone(),
+                url_input: None,
+                provider: e.provider.clone(),
+                is_custom: false,
+            }
+        }).collect();
         Self {
             tab: 0,
             main_app,
@@ -888,15 +886,18 @@ impl SettingsWindow {
         let _rec_q = self.rec_quality.read(cx).selected_value().copied();
         let _lang = self.language.read(cx).selected_value().copied();
 
-        // 读取推流地址（按厂商标签）并写回主应用 + 持久化
-        let mut tc = String::new();
-        let mut ws = String::new();
+        // 读取推流地址（按 streams 顺序重建，自定义地址不持久化）并写回主应用 + 持久化
+        let mut entries: Vec<PushUrlEntry> = Vec::new();
         for s in &self.streams {
-            if let Some(ent) = &s.url_input {
-                let v = ent.read(cx).value().to_string();
-                if s.label.contains("腾讯") { tc = v; }
-                else if s.label.contains("网宿") { ws = v; }
+            if s.is_custom {
+                continue;
             }
+            let v = if let Some(ent) = &s.url_input {
+                ent.read(cx).value().to_string()
+            } else {
+                s.url.clone()
+            };
+            entries.push(PushUrlEntry { provider: s.provider.clone(), url: v });
         }
         if let Some(app) = &self.main_app {
             let info = app.update(cx, |a, _cx| (
@@ -905,13 +906,9 @@ impl SettingsWindow {
                 a.active_room.as_ref().map(|r| r.id).unwrap_or(0),
                 a.active_room.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
                 a.push_env.clone(),
-                a.push_urls.clone(),
             )).ok();
-            if let Some((account, token, room_id, room_name, env, mut push)) = info {
-                push.tc.prod = tc.clone();
-                push.tc.test = tc;
-                push.ws.prod = ws.clone();
-                push.ws.test = ws;
+            if let Some((account, token, room_id, room_name, env)) = info {
+                let push = PushUrls(entries);
                 app.update(cx, |a, _cx| { a.push_urls = push.clone(); }).ok();
                 super::config::save_session(&super::config::Session {
                     account, token, status: true,
@@ -1062,7 +1059,7 @@ fn stream_tab(
                         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer()
                         .child("+ \u{6dfb}\u{52a0}\u{63a8}\u{6d41}\u{5730}\u{5740}")
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
-                            v.streams.push(StreamItem { id: gen_id(), label: "自定义推流地址".into(), url: String::new(), url_input: None });
+                            v.streams.push(StreamItem { id: gen_id(), label: "自定义推流地址".into(), url: String::new(), url_input: None, provider: String::new(), is_custom: true });
                             cx.notify();
                         }))
                 )

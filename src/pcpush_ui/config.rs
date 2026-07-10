@@ -29,6 +29,7 @@ struct ServerConfig {
 #[derive(Deserialize)]
 struct ServerSection {
     base_url: String,
+    env: Option<String>,
 }
 
 /// 从 exe 同级目录的 firepush.toml 读取 [server] base_url
@@ -46,6 +47,41 @@ pub fn read_server_base_url() -> String {
         }
     }
     DEFAULT_BASE_URL.to_string()
+}
+
+/// 从 exe 同级目录的 firepush.toml 读取 [server] env（pro/test），默认 pro
+pub fn read_env() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("firepush.toml");
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                if let Ok(cfg) = toml::from_str::<ServerConfig>(&s) {
+                    if let Some(e) = cfg.server.env {
+                        let e = e.trim().to_lowercase();
+                        if e == "test" || e == "testing" {
+                            return "test".to_string();
+                        } else if e == "pro" || e == "production" {
+                            return "pro".to_string();
+                        } else if !e.is_empty() {
+                            return e;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "pro".to_string()
+}
+
+/// 在每个请求 URL 上附带 ?env=pro/test（前端单一事实源在 firepush.toml）
+fn with_env(mut url: String) -> String {
+    let e = read_env();
+    if url.contains('?') {
+        url.push_str(&format!("&env={}", e));
+    } else {
+        url.push_str(&format!("?env={}", e));
+    }
+    url
 }
 
 #[cfg(test)]
@@ -85,6 +121,7 @@ pub fn http_get_json<R>(url: String, token: String, tx: oneshot::Sender<Result<R
 where
     R: DeserializeOwned + Send + 'static,
 {
+    let url = with_env(url);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -111,6 +148,7 @@ where
     B: Serialize + Send + 'static,
     R: DeserializeOwned + Send + 'static,
 {
+    let url = with_env(url);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -155,7 +193,7 @@ mod tests {
             status: true,
             room_id: 42,
             room_name: "示例直播间".into(),
-            env: "production".into(),
+            env: "pro".into(),
             push_urls: PushUrls::default(),
         };
         let j = serde_json::to_string(&s).unwrap();

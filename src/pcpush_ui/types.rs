@@ -178,31 +178,22 @@ pub struct LiveRoomUrls {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PushUrls {
-    pub tc: UrlPair,
-    pub ws: UrlPair,
+pub struct PushUrls(pub Vec<PushUrlEntry>);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushUrlEntry {
+    pub provider: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UrlPair {
-    pub test: String,
-    pub prod: String,
-}
+pub struct PlayUrls(pub Vec<PlayUrlEntry>);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PlayUrls {
-    pub tc: PlayUrlSet,
-    pub ws: PlayUrlSet,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PlayUrlSet {
-    pub flv_test: String,
-    pub flv_prod: String,
-    pub hls_test: String,
-    pub hls_prod: String,
-    pub rtmp_test: String,
-    pub rtmp_prod: String,
-    pub webrtc_test: String,
-    pub webrtc_prod: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayUrlEntry {
+    pub provider: String,
+    pub flv: String,
+    pub hls: String,
+    pub rtmp: String,
+    pub webrtc: String,
 }
