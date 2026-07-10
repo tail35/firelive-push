@@ -97,12 +97,17 @@ impl CameraCapture {
                 }
             }
         };
-        let camera = nokhwa::CallbackCamera::new(
+        let mut camera = nokhwa::CallbackCamera::new(
             nokhwa::utils::CameraIndex::Index(index),
             format,
             callback,
         )
         .map_err(|e| StreamingError::Capture(format!("Camera open: {}", e)))?;
+        // 启动取流：open_stream 会 spawn 回调线程，每帧回调推 VideoFrame 到 flume。
+        // 不调则回调永不触发，grab() 永远空。
+        camera
+            .open_stream()
+            .map_err(|e| StreamingError::Capture(format!("Camera open_stream: {}", e)))?;
         Ok(Self {
             frame_recv: rx,
             camera,
