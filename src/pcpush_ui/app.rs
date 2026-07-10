@@ -15,7 +15,8 @@ use crate::streaming::capture::CameraCapture;
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
 #[derive(Clone, Copy, PartialEq)]
@@ -33,10 +34,69 @@ impl Render for DragOverlay {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement { div() }
 }
 
-/// 摄像头源预览状态：持有 CameraCapture + 最新帧（RenderImage）。
+/// 摄像头源预览状态：**后台线程**打开相机 + 采集 + 转帧，主线程只读 `latest`。
+///
+/// ⚠️ 之前在主线程 `CameraCapture::new`（打开相机设备 + open_stream 都是阻塞操作），
+/// 且失败时每帧重试 → 主线程被相机初始化反复阻塞 → 界面完全卡死。
+/// 改为后台线程后，主线程绝不触碰相机设备，绝不阻塞。
 struct CamPreview {
-    capture: CameraCapture,
-    last_frame: Option<Arc<RenderImage>>,
+    /// 后台线程写入的最新帧；主线程 lock+clone 读取（cheap）。
+    latest: Arc<Mutex<Option<Arc<RenderImage>>>>,
+    /// 停止标志（drop 时置 true，后台线程轮询后退出）。
+    stop: Arc<AtomicBool>,
+    /// 后台线程 handle（drop 时不再 join，靠 stop 标志让线程自行退出）。
+    _thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CamPreview {
+    fn drop(&mut self) {
+        self.stop.store(true, AOrdering::Relaxed);
+    }
+}
+
+impl CamPreview {
+    /// 在后台线程打开相机 + 循环采集；主线程立即返回（不阻塞）。
+    /// 相机打开失败只记日志并让线程退出，绝不阻塞或重试主线程。
+    fn spawn(dev: u32, w: u32, h: u32, fps: u32) -> CamPreview {
+        let latest: Arc<Mutex<Option<Arc<RenderImage>>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest_c = latest.clone();
+        let stop_c = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("cam-cap-{}", dev))
+            .spawn(move || {
+                // 后台线程打开相机（阻塞不影响主线程）
+                let mut cap = match CameraCapture::new(dev, w, h, fps) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log::error!(
+                            "[CamPreview] CameraCapture::new failed (dev={} {}x{}@{}): {}",
+                            dev, w, h, fps, e
+                        );
+                        return;
+                    }
+                };
+                log::info!("[CamPreview] capture started (dev={} {}x{}@{})", dev, w, h, fps);
+                while !stop_c.load(AOrdering::Relaxed) {
+                    // drain 到最新一帧（grab 是 try_recv 非阻塞）
+                    let mut latest_vf: Option<VideoFrame> = None;
+                    while let Ok(Some(vf)) = cap.grab() {
+                        latest_vf = Some(vf);
+                    }
+                    if let Some(vf) = latest_vf {
+                        if let Some(r) = frame_to_render(vf) {
+                            *latest_c.lock().unwrap() = Some(r);
+                        }
+                    } else {
+                        // 没新帧，短暂休眠避免空转（30fps ≈ 33ms/帧）
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                }
+                log::info!("[CamPreview] capture thread exiting (dev={})", dev);
+            })
+            .ok();
+        CamPreview { latest, stop, _thread: thread }
+    }
 }
 
 /// VideoFrame(BGRA 4字节, 回调线程已转换) → GPUI RenderImage（直接包装，无逐像素循环）。
@@ -338,7 +398,8 @@ impl PcpushApp {
         }
     }
 
-    /// 轮询所有摄像头源：启动/停止 CameraCapture，取最新帧刷新预览。
+    /// 轮询所有摄像头源：为新增源 spawn 后台采集，移除已删源，有源时持续 notify 刷新画面。
+    /// **主线程绝不触碰 CameraCapture**（相机设备打开/取流都在后台线程），避免阻塞 UI。
     fn poll_cameras(&mut self, cx: &mut Context<Self>) {
         // 1. 收集当前活动场景的摄像头源信息
         let cam_infos: Vec<(String, u32, u32, u32, u32)> = self.scenes.iter()
@@ -352,29 +413,17 @@ impl PcpushApp {
             .unwrap_or_default();
         let live_ids: std::collections::HashSet<String> = cam_infos.iter().map(|(id, _, _, _, _)| id.clone()).collect();
 
-        // 2. 为新摄像头源启动采集
+        // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开）
         for (id, dev, w, h, fps) in &cam_infos {
             if !self.cam_previews.contains_key(id) {
-                if let Ok(cap) = CameraCapture::new(*dev, *w, *h, *fps) {
-                    self.cam_previews.insert(id.clone(), CamPreview { capture: cap, last_frame: None });
-                    log::info!("[CamPreview] started capture for {}", id);
-                }
+                self.cam_previews.insert(id.clone(), CamPreview::spawn(*dev, *w, *h, *fps));
             }
         }
-        // 3. 移除已不存在的源采集（drop → 停摄像头）
+        // 3. 移除已不存在的源采集（drop CamPreview → stop 标志 → 后台线程自行退出）
         self.cam_previews.retain(|id, _| live_ids.contains(id));
 
-        // 4. 取最新帧（drain 到最新一帧，只转换一次，避免主线程逐帧转换卡死）
-        let mut changed = false;
-        for cp in self.cam_previews.values_mut() {
-            let mut latest = None;
-            while let Ok(Some(vf)) = cp.capture.grab() { latest = Some(vf); }
-            if let Some(vf) = latest {
-                cp.last_frame = frame_to_render(vf);
-                changed = true;
-            }
-        }
-        if changed { cx.notify(); }
+        // 4. 有摄像头源时持续 notify（视频预览需要持续刷新；后台线程异步更新 latest）
+        if !self.cam_previews.is_empty() { cx.notify(); }
     }
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
         for sc in &mut self.scenes {
@@ -604,7 +653,9 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
     let srcs: Vec<PcpushSource> = app.scenes.iter().filter(|s| s.id == sid).flat_map(|s| s.sources.iter()).cloned().collect();
     let active_id = app.active_source_id.clone();
     let frames: HashMap<String, Arc<RenderImage>> = app.cam_previews.iter()
-        .filter_map(|(id, cp)| cp.last_frame.clone().map(|f| (id.clone(), f)))
+        .filter_map(|(id, cp)| {
+            cp.latest.lock().ok().and_then(|g| g.clone().map(|f| (id.clone(), f)))
+        })
         .collect();
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
