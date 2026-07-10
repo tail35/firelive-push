@@ -619,8 +619,8 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
                     div().id(SharedString::from(format!("hd-{}-{:?}", s.id, handle)))
                         .absolute().left(relative(hl)).top(relative(ht))
                         .ml(px(-5.0)).mt(px(-5.0))
-                        .w(px(10.0)).h(px(10.0)).rounded_full()
-                        .bg(rgb(0xffffff)).border_1().border_color(rgb(ACCENT))
+                        .w(px(10.0)).h(px(10.0))
+                        .bg(rgb(0xe74c3c)).border_1().border_color(rgb(0xffffff))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
                             app.active_source_id = Some(idh.clone());
                             app.drag_state = Some(DragState {
@@ -645,6 +645,18 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
             v.push(div().absolute().left(relative(cx_pct)).top(relative(bot_pct)).w(px(1.0)).h(relative(1.0 - bot_pct)).bg(red).into_any_element());
             v.push(div().absolute().left(relative(0.0)).top(relative(cy_pct)).w(relative(left)).h(px(1.0)).bg(red).into_any_element());
             v.push(div().absolute().left(relative(right_pct)).top(relative(cy_pct)).w(relative(1.0 - right_pct)).h(px(1.0)).bg(red).into_any_element());
+            // 四边间距距离标注（虚拟坐标 px）
+            let dist_label = |mx: f32, my: f32, txt: String| -> AnyElement {
+                div().absolute().left(relative(mx)).top(relative(my))
+                    .ml(px(-22.0)).mt(px(-8.0)).w(px(44.0)).h(px(16.0))
+                    .flex().items_center().justify_center()
+                    .bg(rgb(0x0a0a14)).text_xs().text_color(red)
+                    .child(txt).into_any_element()
+            };
+            v.push(dist_label(cx_pct, top / 2.0, format!("{}px", s.y as i32)));
+            v.push(dist_label(cx_pct, (bot_pct + 1.0) / 2.0, format!("{}px", (1080.0 - (s.y + s.height as f32)) as i32)));
+            v.push(dist_label(left / 2.0, cy_pct, format!("{}px", s.x as i32)));
+            v.push(dist_label((right_pct + 1.0) / 2.0, cy_pct, format!("{}px", (1920.0 - (s.x + s.width as f32)) as i32)));
         }
     }
     v
