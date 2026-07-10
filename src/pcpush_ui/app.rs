@@ -615,12 +615,19 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
                 (ResizeHandle::L, (0.0, 0.5)), (ResizeHandle::R, (1.0, 0.5)),
             ] {
                 let idh = s.id.clone();
+                let cur = match handle {
+                    ResizeHandle::TL | ResizeHandle::BR => CursorStyle::ResizeUpLeftDownRight,
+                    ResizeHandle::TR | ResizeHandle::BL => CursorStyle::ResizeUpRightDownLeft,
+                    ResizeHandle::T | ResizeHandle::B => CursorStyle::ResizeUpDown,
+                    ResizeHandle::L | ResizeHandle::R => CursorStyle::ResizeLeftRight,
+                };
                 boxdiv = boxdiv.child(
                     div().id(SharedString::from(format!("hd-{}-{:?}", s.id, handle)))
                         .absolute().left(relative(hl)).top(relative(ht))
                         .ml(px(-5.0)).mt(px(-5.0))
                         .w(px(10.0)).h(px(10.0))
-                        .bg(rgb(0xe74c3c)).border_1().border_color(rgb(0xffffff))
+                        .border_2().border_color(rgb(0xe74c3c))
+                        .cursor(cur)
                         .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
                             app.active_source_id = Some(idh.clone());
                             app.drag_state = Some(DragState {
