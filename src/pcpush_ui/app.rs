@@ -368,7 +368,7 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
         .flex().items_center().flex_shrink_0()
         .child(div().flex().items_center().h_full().pl(px(12.0)).gap(px(8.0)).flex_shrink_0()
             .child(div().text_color(rgb(ACCENT)).text_xs().child("🔥"))
-            .child(div().text_color(rgba(0xffffffd9)).text_sm().child("长轻AI主播")))
+            .child(div().text_color(rgba(0xffffffd9)).text_sm().child("firelive Ai主播")))
         .child(div().id("title-drag").h_full().flex_1().window_control_area(WindowControlArea::Drag))
         .child(div().flex().items_center().h_full().gap(px(6.0)).flex_shrink_0()
             .child(            if app.is_logged_in {
@@ -430,7 +430,7 @@ fn preview_panel() -> impl IntoElement {
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
                 .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full()
                     .bg(rgb(0x000000))
-                    .border_2().border_color(rgb(0xbdc3c7))
+                    .border_1().border_color(rgb(ACCENT))
                     .rounded_sm().overflow_hidden()
                     .flex().items_center().justify_center()
                     .child(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...")))))
