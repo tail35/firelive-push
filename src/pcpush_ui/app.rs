@@ -317,12 +317,13 @@ fn divider(kind: DragKind, cx: &mut Context<PcpushApp>) -> impl IntoElement {
         DragKind::Control => "div-control",
     };
     let row = kind == DragKind::Bottom;
+    // 外层保留 5px 命中区便于抓取；内层只画 1.5px 可见细线（视觉 1.5px，拖拽手感不变）
     div()
         .id(id)
         .flex_shrink_0()
+        .flex().justify_center().items_center()
         .when(row, |d| d.h(px(5.0)).w_full())
         .when(!row, |d| d.w(px(5.0)).h_full())
-        .bg(rgb(BORDER))
         .cursor(if row { CursorStyle::ResizeUpDown } else { CursorStyle::ResizeLeftRight })
         .on_mouse_down(MouseButton::Left, cx.listener(move |a, e: &MouseDownEvent, w, cx| {
             let sc = if row { e.position.y.as_f32() } else { e.position.x.as_f32() };
@@ -337,12 +338,16 @@ fn divider(kind: DragKind, cx: &mut Context<PcpushApp>) -> impl IntoElement {
             a.drag = Some((kind, sc, size));
             arm_drag(w, cx.weak_entity());
         }))
+        .child(div()
+            .when(row, |d| d.h(px(1.5)).w_full())
+            .when(!row, |d| d.w(px(1.5)).h_full())
+            .bg(rgb(BORDER)))
 }
 
 // ════════════ BOTTOM BAR ════════════
 fn bottom_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     div().h(px(app.bottom_height)).flex().flex_row().bg(rgb(BG_PRIMARY))
-        .border_t_1().border_color(rgb(BORDER)).overflow_hidden().flex_shrink_0()
+        .overflow_hidden().flex_shrink_0()
         .child(scene_panel(app, cx))
         .child(divider(DragKind::Scene, cx))
         .child(source_panel(app, cx))
@@ -494,7 +499,7 @@ fn chat_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElem
     let online = app.online; let mc = app.msg_count;
     let cit = app.chat_input.as_ref().unwrap().clone();
 
-    div().w(px(app.right_width)).flex_shrink_0().flex().flex_col().overflow_hidden().bg(rgb(BG_SECONDARY)).border_l_1().border_color(rgb(BORDER))
+    div().w(px(app.right_width)).flex_shrink_0().flex().flex_col().overflow_hidden().bg(rgb(BG_SECONDARY))
         .child(div().flex().flex_row().border_b_1().border_color(rgb(BORDER)).flex_shrink_0()
             .child(chat_tab_btn("💬 聊天", ct == 0, cx, 0))
             .child(chat_tab_btn("📢 公告", ct == 1, cx, 1))
