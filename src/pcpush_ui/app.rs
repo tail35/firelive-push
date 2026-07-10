@@ -226,6 +226,7 @@ fn bottom_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElem
         .child(mixer_panel())
         .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)).flex_shrink_0())
         .child(control_panel(app, cx))
+        .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)).flex_shrink_0())
 }
 
 fn panel_header(title: &str) -> impl IntoElement {
