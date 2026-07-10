@@ -1,0 +1,63 @@
+# ui5.txt — 源面板「+」按钮弹出「添加源」菜单
+
+> 目标：点击源面板底部的「+」按钮，弹出分类菜单，选择后在该场景创建对应类型的源。
+> 参考 OBS 源类型 + 现有 SourceType 模型 + firelive Ai主播 定位。
+
+## 一、现有模型已支持的源类型（types.rs SourceType）
+Camera / Audio / Video / Image / Text / Browser / Window / Screen（共 8 种，snake_case 序列化）。
+
+## 二、菜单项清单（分组 + 必备标记）
+
+### 画面来源
+- 视频设备采集 → Camera（已有）★必备
+- 屏幕采集 → Screen（已有）★必备
+- 窗口采集 → Window（已有）★必备
+- 游戏采集 → Game（新增）进阶
+- 本地视频 → Video（已有）★必备
+- 本地图片 → Image（已有）★必备
+- 文本 → Text（已有）★必备
+- 浏览器源 → Browser（已有）★必备
+- 色源（纯色背景）→ Color（新增）进阶
+
+### 音频来源
+- 麦克风（音频输入）→ Mic（新增，拆自 Audio）★必备
+- 系统声音（音频输出）→ SystemAudio（新增）★必备
+
+### 组合 / AI
+- 嵌套场景 → Scene（新增）进阶
+- AI 数字人 → AiAvatar（新增，呼应 Ai主播）特色
+
+## 三、模型缺口（需在 types.rs 补的变体）
+Mic / SystemAudio / Game / Color / Scene / AiAvatar
+序列化名（snake_case）：mic / system_audio / game / color / scene / ai_avatar
+
+## 四、图标方案（menu_icon）
+- Camera → icons/camera.svg（已有）
+- Screen → icons/monitor.svg（已有）
+- Window → IconName::Window（自带）
+- Game → icons/gamepad.svg（新增）
+- Video → icons/film.svg（新增）
+- Image → icons/image.svg（新增）
+- Text → icons/type.svg（新增）
+- Browser → IconName::Globe（自带）
+- Mic → icons/mic.svg（新增）
+- SystemAudio → icons/volume-2.svg（新增）
+- Color → IconName::Palette（自带）
+- Scene → icons/layers.svg（新增）
+- AiAvatar → IconName::Bot（自带）
+- 源行左侧图标（src_type_icon）保持现状：Camera/Screen 用语义图标，其余彩色圆点兜底。
+
+## 五、交互实现方案（GPUI）
+- 不用 gpui-component 的 Popover（其 trigger 要求 Selectable trait，Div 未实现）。
+- 采用与 ContextMenu 同源的 `deferred(anchored())` 窗口级浮层：能逃出面板 `overflow_hidden` 裁剪，自带 `on_mouse_down_out` 关闭。
+- 「+」按钮 on_mouse_down（左键）：记录点击屏幕坐标到 src_menu_pos，置 src_menu_open=true；再次点击则关闭（避免与 on_mouse_down_out 冲突导致不关）。
+- 浮层 menu 面板用 popover_style(cx) 给背景/边框/阴影；分组用小标题 + 分隔线；每个菜单项 div 带稳定 id（hover 高亮用 BG_HOVER）。
+- 菜单项 on_mouse_down：通过 WeakEntity<PcpushApp> 回写 app.add_source_of_type(typ)，并在该方法内关闭菜单。
+- add_source 重命名为 add_source_of_type(typ)：按类型给默认名称(类型+序号)、默认宽高、visible=true、locked=false，并设为 active_source_id。
+
+## 六、音频源说明
+Mic/SystemAudio 作为源进入源列表（图标区分），混音器面板当前为两路固定通道（🎤/🔊），本期不强制打通音频路由，后续可扩展。
+
+## 七、验证
+- cargo check / cargo build --release 通过
+- 自测：源面板「+」弹菜单 → 选「视频设备采集」创建摄像头源；选「AI数字人」创建 ai_avatar 源；点外部/再点+ 关闭菜单；菜单项 hover 高亮。

@@ -1,8 +1,11 @@
 use gpui::*;
 use gpui::CursorStyle;
+use gpui::Anchor;
+use gpui::{anchored, deferred};
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputState};
 use gpui_component::{Icon, IconName};
+use gpui_component::StyledExt as _;
 use super::types::*;
 use super::dialogs::*;
 use super::config::{load_session, save_session};
@@ -104,6 +107,12 @@ fn src_dot(t: &SourceType) -> Rgba {
         SourceType::Browser => rgb(0x1abc9c),
         SourceType::Window  => rgb(0xe91e63),
         SourceType::Screen  => rgb(0xe74c3c),
+        SourceType::Mic         => rgb(0x16a085),
+        SourceType::SystemAudio => rgb(0x2c9e6b),
+        SourceType::Game        => rgb(0x9b59b6),
+        SourceType::Color       => rgb(0x95a5a6),
+        SourceType::Scene       => rgb(0x34495e),
+        SourceType::AiAvatar    => rgb(0xe84393),
     }
 }
 
@@ -115,6 +124,48 @@ fn src_type_icon(t: &SourceType) -> AnyElement {
         SourceType::Screen => Icon::empty().path("icons/monitor.svg").text_color(c).size(px(15.0)).into_any_element(),
         _ => div().w(px(10.0)).h(px(10.0)).rounded_sm().bg(c).flex_shrink_0().into_any_element(),
     }
+}
+
+/// 菜单里每个源类型对应的图标（全部用语义图标，含 gpui-component 自带与补充 SVG）。
+fn menu_icon(t: SourceType) -> Icon {
+    let c = src_dot(&t);
+    match t {
+        SourceType::Camera => Icon::empty().path("icons/camera.svg").text_color(c),
+        SourceType::Screen => Icon::empty().path("icons/monitor.svg").text_color(c),
+        SourceType::Window => Icon::empty().path("icons/window.svg").text_color(c),
+        SourceType::Game   => Icon::empty().path("icons/gamepad.svg").text_color(c),
+        SourceType::Video  => Icon::empty().path("icons/film.svg").text_color(c),
+        SourceType::Image  => Icon::empty().path("icons/image.svg").text_color(c),
+        SourceType::Text   => Icon::empty().path("icons/type.svg").text_color(c),
+        SourceType::Browser => Icon::new(IconName::Globe).text_color(c),
+        SourceType::Mic      => Icon::empty().path("icons/mic.svg").text_color(c),
+        SourceType::SystemAudio => Icon::empty().path("icons/volume-2.svg").text_color(c),
+        SourceType::Color   => Icon::new(IconName::Palette).text_color(c),
+        SourceType::Scene   => Icon::empty().path("icons/layers.svg").text_color(c),
+        SourceType::AiAvatar => Icon::new(IconName::Bot).text_color(c),
+        SourceType::Audio   => Icon::empty().path("icons/volume-2.svg").text_color(c),
+    }
+}
+
+/// 各源类型创建时的默认名称与画布尺寸（音频类尺寸仅作占位）。
+fn default_src(t: &SourceType, n: usize) -> (String, u32, u32) {
+    let (base, w, h) = match t {
+        SourceType::Camera  => ("摄像头", 640, 480),
+        SourceType::Audio   => ("音频", 320, 80),
+        SourceType::Video   => ("本地视频", 640, 360),
+        SourceType::Image   => ("本地图片", 800, 600),
+        SourceType::Text    => ("文本", 400, 120),
+        SourceType::Browser => ("浏览器源", 800, 600),
+        SourceType::Window  => ("窗口采集", 1280, 720),
+        SourceType::Screen  => ("屏幕采集", 1920, 1080),
+        SourceType::Mic         => ("麦克风", 320, 80),
+        SourceType::SystemAudio => ("系统声音", 320, 80),
+        SourceType::Game        => ("游戏采集", 1280, 720),
+        SourceType::Color       => ("色源", 1920, 1080),
+        SourceType::Scene       => ("嵌套场景", 1280, 720),
+        SourceType::AiAvatar    => ("AI数字人", 480, 640),
+    };
+    (format!("{} {}", base, n), w, h)
 }
 
 // ════════════ STATE ════════════
@@ -134,6 +185,10 @@ pub struct PcpushApp {
     stream_n: usize, total_n: usize,
     cpu: f64, mem: f64, fps_drop: u32,
     stream_dur: String, record_dur: String,
+    /// 源面板「+」添加菜单是否展开
+    src_menu_open: bool,
+    /// 「+」点击处的屏幕坐标，用作浮层锚点
+    src_menu_pos: Point<Pixels>,
 }
 
 impl PcpushApp {
@@ -185,6 +240,8 @@ impl PcpushApp {
             online: 128, msg_count: 3, stream_n: 0, total_n: 2,
             cpu: 0.0, mem: 0.0, fps_drop: 0,
             stream_dur: "00:00:00".into(), record_dur: "00:00:00".into(),
+            src_menu_open: false,
+            src_menu_pos: Point::default(),
         }
     }
 
@@ -192,7 +249,26 @@ impl PcpushApp {
     fn toggle_record(&mut self, _cx: &mut Context<Self>) { self.is_recording = !self.is_recording; _cx.notify(); }
     fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); cx.notify(); }
     fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); cx.notify(); }
-    fn add_source(&mut self, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { let n = sc.sources.len() + 1; sc.sources.push(PcpushSource { id: format!("ns{}", n + 10), name: format!("新源 {}", n), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null }); break; } } cx.notify(); }
+    fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
+        for sc in &mut self.scenes {
+            if sc.id == self.active_scene_id {
+                let n = sc.sources.len() + 1;
+                let (name, w, h) = default_src(&t, n);
+                let id = format!("ns{}", n + 10);
+                sc.sources.push(PcpushSource { id: id.clone(), name, source_type: t, visible: true, locked: false, x: 0.0, y: 0.0, width: w, height: h, config: serde_json::Value::Null });
+                self.active_source_id = Some(id);
+                break;
+            }
+        }
+        self.src_menu_open = false;
+        cx.notify();
+    }
+    fn toggle_src_menu(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.src_menu_open { self.src_menu_open = false; }
+        else { self.src_menu_pos = e.position; self.src_menu_open = true; }
+        cx.notify();
+    }
+    fn close_src_menu(&mut self, cx: &mut Context<Self>) { self.src_menu_open = false; cx.notify(); }
     fn del_source(&mut self, cx: &mut Context<Self>) { if let Some(ref aid) = self.active_source_id.clone() { for sc in &mut self.scenes { if sc.id == self.active_scene_id { sc.sources.retain(|s| s.id != *aid); break; } } self.active_source_id = None; } cx.notify(); }
     fn toggle_vis(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.visible = !s.visible; break; } } break; } } cx.notify(); }
     fn toggle_lock(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.locked = !s.locked; break; } } break; } } cx.notify(); }
@@ -439,6 +515,77 @@ fn icon_button(id: &'static str, icon: Icon, filled: bool, danger: bool) -> Stat
         .child(icon)
 }
 
+// ════════════ 源添加菜单 ════════════
+struct SrcMenuItem { id: &'static str, label: &'static str, typ: SourceType }
+const SRC_MENU_VISUAL: &[SrcMenuItem] = &[
+    SrcMenuItem { id: "mi-camera",  label: "视频设备采集", typ: SourceType::Camera },
+    SrcMenuItem { id: "mi-screen",  label: "屏幕采集",     typ: SourceType::Screen },
+    SrcMenuItem { id: "mi-window",  label: "窗口采集",     typ: SourceType::Window },
+    SrcMenuItem { id: "mi-game",    label: "游戏采集",     typ: SourceType::Game },
+    SrcMenuItem { id: "mi-video",   label: "本地视频",     typ: SourceType::Video },
+    SrcMenuItem { id: "mi-image",   label: "本地图片",     typ: SourceType::Image },
+    SrcMenuItem { id: "mi-text",    label: "文本",         typ: SourceType::Text },
+    SrcMenuItem { id: "mi-browser", label: "浏览器源",     typ: SourceType::Browser },
+    SrcMenuItem { id: "mi-color",   label: "色源",         typ: SourceType::Color },
+];
+const SRC_MENU_AUDIO: &[SrcMenuItem] = &[
+    SrcMenuItem { id: "mi-mic",   label: "麦克风",     typ: SourceType::Mic },
+    SrcMenuItem { id: "mi-sysau", label: "系统声音",   typ: SourceType::SystemAudio },
+];
+const SRC_MENU_COMBO: &[SrcMenuItem] = &[
+    SrcMenuItem { id: "mi-scene", label: "嵌套场景",   typ: SourceType::Scene },
+    SrcMenuItem { id: "mi-ai",    label: "AI 数字人",  typ: SourceType::AiAvatar },
+];
+
+/// 单个菜单项：图标 + 文字，hover 高亮，点击创建对应源并关闭菜单。
+fn menu_row(item: &SrcMenuItem, cx: &mut Context<PcpushApp>) -> AnyElement {
+    let t = item.typ;
+    div().id(item.id)
+        .flex().items_center().gap(px(8.0))
+        .px(px(8.0)).py(px(5.0)).rounded_sm()
+        .cursor_pointer()
+        .text_color(rgb(TEXT_SECONDARY))
+        .hover(|h| h.bg(rgb(BG_HOVER)))
+        .child(menu_icon(t).size(px(15.0)))
+        .child(div().text_xs().child(item.label.to_string()))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |app, _e, _w, cx| app.add_source_of_type(t, cx)))
+        .into_any_element()
+}
+
+/// 一个分组：小标题 + 若干菜单项。
+fn menu_section(title: &str, items: &[SrcMenuItem], cx: &mut Context<PcpushApp>) -> AnyElement {
+    div().flex().flex_col().gap_y_0p5()
+        .child(div().px(px(8.0)).py(px(2.0)).text_xs().text_color(rgb(TEXT_MUTED)).child(title.to_string()))
+        .children(items.iter().map(|it| menu_row(it, cx)))
+        .into_any_element()
+}
+
+/// 源面板「+」弹出的分类菜单浮层（窗口级，可逃出面板 overflow 裁剪；点外部自动关闭）。
+fn src_add_overlay(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> AnyElement {
+    let pos = app.src_menu_pos;
+    deferred(
+        anchored()
+            .position(pos)
+            .snap_to_window_with_margin(px(8.))
+            .anchor(Anchor::TopLeft)
+            .child(
+                div()
+                    .id("src-add-menu")
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|app, _e, _w, cx| app.close_src_menu(cx)))
+                    .min_w(px(190.0))
+                    .popover_style(cx)
+                    .p_1().rounded_sm()
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .child(menu_section("画面来源", SRC_MENU_VISUAL, cx))
+                    .child(div().h(px(1.0)).my(px(4.0)).mx(px(4.0)).bg(rgb(BORDER)))
+                    .child(menu_section("音频来源", SRC_MENU_AUDIO, cx))
+                    .child(div().h(px(1.0)).my(px(4.0)).mx(px(4.0)).bg(rgb(BORDER)))
+                    .child(menu_section("组合 / AI", SRC_MENU_COMBO, cx))
+            )
+    ).with_priority(1).into_any_element()
+}
+
 fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     let sid = app.active_scene_id.clone();
     div().w(px(app.scene_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
@@ -519,8 +666,13 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
             };
             div().flex().items_center().justify_center().gap(px(6.0)).px(px(8.0)).py(px(6.0))
                 .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
-                .child(icon_button("source-add", Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_source(cx))))
+                .child({
+                    let add_btn = icon_button("source-add", Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|a, e: &MouseDownEvent, _w, cx| a.toggle_src_menu(e, cx)));
+                    div().id("source-add-wrap").relative()
+                        .child(add_btn)
+                        .when(app.src_menu_open, |w| w.child(src_add_overlay(app, cx)))
+                })
                 .child(icon_button("source-up", Icon::new(IconName::ArrowUp).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
                     .when(!up_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_source_up(cx))))
                     .when(up_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))

@@ -134,7 +134,7 @@ pub struct PcpushSource {
 }
 
 /// 源类型
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceType {
     Camera,
@@ -145,6 +145,18 @@ pub enum SourceType {
     Browser,
     Window,
     Screen,
+    /// 麦克风（音频输入）
+    Mic,
+    /// 系统声音（音频输出）
+    SystemAudio,
+    /// 游戏采集
+    Game,
+    /// 色源（纯色背景）
+    Color,
+    /// 嵌套场景
+    Scene,
+    /// AI 数字人
+    AiAvatar,
 }
 
 /// 直播间
