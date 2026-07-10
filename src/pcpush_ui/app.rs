@@ -86,6 +86,7 @@ pub const TEXT_MUTED:    u32 = 0x7f8c8d;
 
 pub const BORDER:        u32 = 0x2c3e6b;
 pub const ACCENT:        u32 = 0x3498db;
+pub const ACCENT_HOVER:  u32 = 0x5dade2;
 pub const BG_HOVER:      u32 = 0x223152;
 
 pub const TITLEBAR_H:    f32 = 36.0;
@@ -432,7 +433,7 @@ fn icon_button(id: &'static str, icon: Icon, filled: bool, danger: bool) -> Stat
         .rounded_sm()
         .border_1()
         .border_color(if filled { rgb(ACCENT) } else { rgb(BORDER) })
-        .when(filled, |d| d.bg(rgb(ACCENT)))
+        .when(filled, |d| d.bg(rgb(ACCENT)).hover(|h| h.bg(rgb(ACCENT_HOVER))))
         .when(!filled && !danger, |d| d.hover(|h| h.bg(rgb(BG_HOVER))))
         .when(!filled && danger, |d| d.text_color(rgb(TEXT_SECONDARY)).hover(|h| h.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff))))
         .child(icon)
