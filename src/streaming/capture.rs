@@ -80,8 +80,21 @@ impl CameraCapture {
             let res = buffer.resolution();
             match buffer.decode_image::<nokhwa::pixel_format::RgbFormat>() {
                 Ok(decoded) => {
+                    // 在回调线程(nokhwa 线程)把 RGB(3字节) 转 BGRA(4字节)，
+                    // 避免主线程逐像素转换导致 UI 卡死。VideoFrame.data 现为 BGRA。
+                    let raw = decoded.into_raw();
+                    let n = (res.width_x as usize) * (res.height_y as usize);
+                    let mut bgra = Vec::with_capacity(n * 4);
+                    if raw.len() >= n * 3 {
+                        for i in 0..n {
+                            bgra.push(raw[i * 3 + 2]); // B
+                            bgra.push(raw[i * 3 + 1]); // G
+                            bgra.push(raw[i * 3]);     // R
+                            bgra.push(255);             // A
+                        }
+                    }
                     let _ = tx.send(VideoFrame {
-                        data: decoded.into_raw(),
+                        data: bgra,
                         width: res.width_x,
                         height: res.height_y,
                         timestamp_ms: start.elapsed().as_millis() as u64,

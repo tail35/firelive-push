@@ -39,16 +39,11 @@ struct CamPreview {
     last_frame: Option<Arc<RenderImage>>,
 }
 
-/// VideoFrame(RGB 3字节) → GPUI RenderImage(BGRA 4字节)。
-fn frame_to_render(vf: &VideoFrame) -> Option<Arc<RenderImage>> {
+/// VideoFrame(BGRA 4字节, 回调线程已转换) → GPUI RenderImage（直接包装，无逐像素循环）。
+fn frame_to_render(vf: VideoFrame) -> Option<Arc<RenderImage>> {
     let n = (vf.width as usize) * (vf.height as usize);
-    if vf.data.len() < n * 3 { return None; }
-    let mut bgra = Vec::with_capacity(n * 4);
-    for i in 0..n {
-        let r = vf.data[i * 3]; let g = vf.data[i * 3 + 1]; let b = vf.data[i * 3 + 2];
-        bgra.push(b); bgra.push(g); bgra.push(r); bgra.push(255);
-    }
-    let buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(vf.width, vf.height, bgra)?;
+    if vf.data.len() < n * 4 { return None; }
+    let buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(vf.width, vf.height, vf.data)?;
     Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buf)])))
 }
 
@@ -369,11 +364,13 @@ impl PcpushApp {
         // 3. 移除已不存在的源采集（drop → 停摄像头）
         self.cam_previews.retain(|id, _| live_ids.contains(id));
 
-        // 4. 取最新帧
+        // 4. 取最新帧（drain 到最新一帧，只转换一次，避免主线程逐帧转换卡死）
         let mut changed = false;
         for cp in self.cam_previews.values_mut() {
-            while let Ok(Some(vf)) = cp.capture.grab() {
-                cp.last_frame = frame_to_render(&vf);
+            let mut latest = None;
+            while let Ok(Some(vf)) = cp.capture.grab() { latest = Some(vf); }
+            if let Some(vf) = latest {
+                cp.last_frame = frame_to_render(vf);
                 changed = true;
             }
         }
