@@ -1,0 +1,437 @@
+//! 源属性对话框（摄像头 / 图片），OBS 风格分组排版，对接 nokhwa 真实后端。
+use gpui::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui_component::input::{Input, InputState};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::select::*;
+use gpui_component::IndexPath;
+use crate::pcpush_ui::app::PcpushApp;
+use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY};
+use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, SourceType, Transform as SrcTransform};
+use crate::streaming::capture::{list_cameras, list_microphones, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
+use serde_json::Value;
+
+/// 打开源属性对话框（独立 GPUI 窗口），仿 open_settings_window + cx.defer 规避借用冲突。
+pub fn open_source_props_window(cx: &mut App, main_app: WeakEntity<PcpushApp>, source_id: String) {
+    let ma = main_app.clone();
+    let sid = source_id.clone();
+    cx.defer(move |cx| {
+        let ma2 = ma.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    Size { width: px(680.0), height: px(580.0) },
+                ))),
+                titlebar: Some(TitlebarOptions { title: Some("源属性".into()), appears_transparent: true, traffic_light_position: None }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let view = cx.new(|cx| SourcePropsWindow::new(window, cx, ma2.clone(), sid.clone()));
+                    gpui_component::Root::new(view, window, cx)
+                })
+            },
+        ).ok();
+    });
+}
+
+struct SourcePropsWindow {
+    main_app: WeakEntity<PcpushApp>,
+    source_id: String,
+    source_type: SourceType,
+    name_ent: Entity<InputState>,
+    x_ent: Entity<InputState>,
+    y_ent: Entity<InputState>,
+    scale_ent: Entity<InputState>,
+    rotate_ent: Entity<InputState>,
+    opacity_ent: Entity<InputState>,
+    // 摄像头
+    cameras: Vec<CameraInfo>,
+    mics: Vec<AudioDeviceInfo>,
+    device_sel: Entity<SelectState<Vec<String>>>,
+    res_sel: Entity<SelectState<Vec<String>>>,
+    fps_sel: Entity<SelectState<Vec<String>>>,
+    fmt_sel: Entity<SelectState<Vec<String>>>,
+    flip_h: bool,
+    flip_v: bool,
+    deinterlace: bool,
+    cr_sel: Entity<SelectState<Vec<String>>>,
+    capture_mic: bool,
+    volume_ent: Entity<InputState>,
+    controls_meta: Vec<CameraPropertyInfo>,
+    control_ents: Vec<Entity<InputState>>,
+    // 图片
+    path_ent: Entity<InputState>,
+    fit_sel: Entity<SelectState<Vec<String>>>,
+    radius_ent: Entity<InputState>,
+    border_w_ent: Entity<InputState>,
+    border_color_ent: Entity<InputState>,
+    blend_sel: Entity<SelectState<Vec<String>>>,
+}
+
+impl SourcePropsWindow {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, main_app: WeakEntity<PcpushApp>, source_id: String) -> Self {
+        let (stype, name, config) = main_app.update(cx, |a, _cx| a.read_source(&source_id))
+            .unwrap_or(None)
+            .unwrap_or((SourceType::Camera, String::new(), Value::Null));
+
+        let camera_props: CameraProps = if stype == SourceType::Camera {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        } else { CameraProps::default() };
+        let image_props: ImageProps = if stype == SourceType::Image {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        } else { ImageProps::default() };
+
+        let cameras = list_cameras().unwrap_or_default();
+        let mics = list_microphones().unwrap_or_default();
+        let dev_idx = cameras.iter().position(|c| c.index == camera_props.device_index).unwrap_or(0);
+        let cam_resolutions: Vec<String> = cameras.get(dev_idx)
+            .map(|c| c.resolutions.iter().map(|(w, h)| format!("{}×{}", w, h)).collect())
+            .unwrap_or_else(|| vec!["640×480".into()]);
+
+        // 探测真实硬件控制（打开摄像头读取 min/max/step，读取后立刻释放设备）
+        let (controls_meta, control_ents): (Vec<CameraPropertyInfo>, Vec<Entity<InputState>>) = if stype == SourceType::Camera {
+            if let Ok(mut cap) = CameraCapture::new(
+                camera_props.device_index.parse::<u32>().unwrap_or(0),
+                camera_props.width, camera_props.height, camera_props.fps,
+            ) {
+                match cap.get_all_properties() {
+                    Ok(props) => {
+                        let ents: Vec<Entity<InputState>> = props.iter().map(|p| {
+                            Self::new_input(window, cx, "0", &p.value.to_string())
+                        }).collect();
+                        (props, ents)
+                    }
+                    Err(_) => (vec![], vec![]),
+                }
+            } else { (vec![], vec![]) }
+        } else { (vec![], vec![]) };
+
+        let t = camera_props.transform;
+        let it = image_props.transform;
+        let name_ent = Self::new_input(window, cx, "源名称", &name);
+        let x_ent = Self::new_input(window, cx, "0", &t.x.to_string());
+        let y_ent = Self::new_input(window, cx, "0", &t.y.to_string());
+        let scale_ent = Self::new_input(window, cx, "100", &t.scale.to_string());
+        let rotate_ent = Self::new_input(window, cx, "0", &t.rotate.to_string());
+        let opacity_ent = Self::new_input(window, cx, "100", &t.opacity.to_string());
+        let volume_ent = Self::new_input(window, cx, "100", &camera_props.volume.to_string());
+        let path_ent = Self::new_input(window, cx, "图片路径", &image_props.path);
+        let radius_ent = Self::new_input(window, cx, "0", &image_props.radius.to_string());
+        let border_w_ent = Self::new_input(window, cx, "0", &image_props.border_w.to_string());
+        let border_color_ent = Self::new_input(window, cx, "#000000", &image_props.border_color);
+
+        let device_sel = cx.new(|cx| SelectState::new(
+            cameras.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            Some(IndexPath::new(dev_idx)), window, cx,
+        ));
+        let res_sel = cx.new(|cx| SelectState::new(cam_resolutions, Some(IndexPath::default()), window, cx));
+        let fps_sel = cx.new(|cx| SelectState::new(
+            vec!["30 fps".into(), "60 fps".into()],
+            Some(IndexPath::new(if camera_props.fps >= 60 { 1 } else { 0 })), window, cx,
+        ));
+        let fmt_sel = cx.new(|cx| SelectState::new(
+            vec!["NV12".into(), "YUY2".into(), "RGB32".into(), "MJPEG".into()],
+            Some(IndexPath::default()), window, cx,
+        ));
+        let cr_sel = cx.new(|cx| SelectState::new(
+            vec!["partial".into(), "full".into()], Some(IndexPath::default()), window, cx,
+        ));
+        let fit_sel = cx.new(|cx| SelectState::new(
+            vec!["fit".into(), "fill".into(), "stretch".into(), "original".into()],
+            Some(IndexPath::default()), window, cx,
+        ));
+        let blend_sel = cx.new(|cx| SelectState::new(
+            vec!["normal".into(), "overlay".into(), "screen".into()],
+            Some(IndexPath::default()), window, cx,
+        ));
+
+        Self {
+            main_app, source_id, source_type: stype,
+            name_ent, x_ent, y_ent, scale_ent, rotate_ent, opacity_ent,
+            cameras, mics, device_sel, res_sel, fps_sel, fmt_sel,
+            flip_h: camera_props.flip_h, flip_v: camera_props.flip_v,
+            deinterlace: camera_props.deinterlace, cr_sel,
+            capture_mic: camera_props.capture_mic, volume_ent,
+            controls_meta, control_ents,
+            path_ent, fit_sel, radius_ent, border_w_ent, border_color_ent, blend_sel,
+        }
+    }
+
+    fn new_input(window: &mut Window, cx: &mut Context<Self>, placeholder: &str, value: &str) -> Entity<InputState> {
+        let e = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_string()));
+        e.update(cx, |st, c| { st.set_value(value.to_string(), window, c); });
+        e
+    }
+
+    fn read_num(ent: &Entity<InputState>, cx: &App, default: f32) -> f32 {
+        ent.read(cx).value().parse::<f32>().unwrap_or(default)
+    }
+
+    fn read_f64(ent: &Entity<InputState>, cx: &App, default: f64) -> f64 {
+        ent.read(cx).value().parse::<f64>().unwrap_or(default)
+    }
+
+    fn read_u32(ent: &Entity<InputState>, cx: &App, default: u32) -> u32 {
+        ent.read(cx).value().parse::<u32>().unwrap_or(default)
+    }
+
+    /// 把当前控件值写回主应用的源 config（不关闭窗口）。
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        let name = self.name_ent.read(cx).value().to_string();
+        let x = Self::read_num(&self.x_ent, cx, 0.0);
+        let y = Self::read_num(&self.y_ent, cx, 0.0);
+        let scale = Self::read_num(&self.scale_ent, cx, 100.0);
+        let rotate = Self::read_num(&self.rotate_ent, cx, 0.0);
+        let opacity = Self::read_num(&self.opacity_ent, cx, 100.0);
+        let volume = Self::read_num(&self.volume_ent, cx, 100.0);
+        let path = self.path_ent.read(cx).value().to_string();
+        let radius = Self::read_u32(&self.radius_ent, cx, 0);
+        let border_w = Self::read_u32(&self.border_w_ent, cx, 0);
+        let border_color = self.border_color_ent.read(cx).value().to_string();
+
+        let dev_name = self.device_sel.read(cx).selected_value().cloned().unwrap_or_default();
+        let device_index = self.cameras.iter().find(|c| c.name == dev_name)
+            .map(|c| c.index.clone()).unwrap_or_else(|| "0".into());
+        let res = self.res_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "640×480".into());
+        let (width, height) = parse_res(&res);
+        let fps = self.fps_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "30 fps".into())
+            .split_whitespace().next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(30);
+        let pixel_format = self.fmt_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "NV12".into());
+        let color_range = self.cr_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "partial".into());
+        let fit = self.fit_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "fit".into());
+        let blend = self.blend_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "normal".into());
+
+        let controls: Vec<CameraControlValue> = self.controls_meta.iter().zip(self.control_ents.iter())
+            .map(|(m, e)| CameraControlValue { name: m.name.clone(), value: Self::read_f64(e, cx, m.value) })
+            .collect();
+
+        let transform = SrcTransform { x, y, scale, rotate, align: 4, opacity, crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0 };
+
+        let config = if self.source_type == SourceType::Camera {
+            let p = CameraProps {
+                device_index, name: name.clone(), width, height, fps, pixel_format, transform, controls,
+                flip_h: self.flip_h, flip_v: self.flip_v, deinterlace: self.deinterlace,
+                color_range, capture_mic: self.capture_mic, volume,
+            };
+            serde_json::to_value(p).unwrap_or(Value::Null)
+        } else {
+            let p = ImageProps {
+                path, transform, fit, radius, border_w, border_color, blend,
+                flip_h: self.flip_h, flip_v: self.flip_v,
+            };
+            serde_json::to_value(p).unwrap_or(Value::Null)
+        };
+
+        if let Some(app) = self.main_app.upgrade() {
+            let sid = self.source_id.clone();
+            app.update(cx, |a, _cx| { a.update_source(&sid, name.clone(), config.clone()); });
+        }
+        cx.notify();
+    }
+}
+
+fn parse_res(s: &str) -> (u32, u32) {
+    let parts: Vec<&str> = s.split('×').collect();
+    if parts.len() == 2 {
+        if let (Ok(w), Ok(h)) = (parts[0].trim().parse::<u32>(), parts[1].trim().parse::<u32>()) {
+            return (w, h);
+        }
+    }
+    (640, 480)
+}
+
+impl Render for SourcePropsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_cam = self.source_type == SourceType::Camera;
+        let type_name = match self.source_type {
+            SourceType::Camera => "视频设备".to_string(),
+            SourceType::Image => "本地图片".to_string(),
+            other => format!("{:?}", other),
+        };
+        let name_disp = self.name_ent.read(cx).value().to_string();
+
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
+            .child(
+                div().h(px(38.0)).flex().items_center().gap(px(8.0)).px(px(14.0))
+                    .bg(rgb(BG_SECONDARY)).border_b_1().border_color(rgb(BORDER))
+                    .child(div().text_color(rgb(TEXT_PRIMARY)).text_sm().child(format!("源属性 · {}", name_disp)))
+                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(type_name))
+            )
+            .child(
+                div().flex_1().overflow_y_scrollbar().p(px(16.0)).flex().flex_col().gap(px(14.0))
+                    .child(div().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("源名称"))
+                        .child(Input::new(&self.name_ent)))
+                    .when(is_cam, |w| w.children(camera_sections(self, cx)))
+                    .when(!is_cam, |w| w.children(image_sections(self, cx)))
+            )
+            .child(
+                div().flex().items_center().justify_end().gap(px(8.0)).px(px(16.0)).py(px(10.0)).border_t_1().border_color(rgb(BORDER))
+                    .child(cancel_btn(cx))
+                    .child(apply_btn(cx))
+                    .child(ok_btn(cx))
+            )
+    }
+}
+
+// ── 摄像头分组 ──
+fn camera_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> Vec<AnyElement> {
+    let mut v: Vec<AnyElement> = Vec::new();
+    // 视频设备
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("视频设备"))
+        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("设备")).child(Select::new(&win.device_sel)))
+        .into_any_element());
+    // 画面与变换
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("画面与变换"))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(field("位置 X", &win.x_ent))
+            .child(field("位置 Y", &win.y_ent)))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(field("缩放 %", &win.scale_ent))
+            .child(field("旋转 °", &win.rotate_ent)))
+        .child(field("不透明度 %", &win.opacity_ent))
+        .into_any_element());
+    // 分辨率与帧率
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("分辨率与帧率"))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("分辨率")).child(Select::new(&win.res_sel)))
+            .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("帧率")).child(Select::new(&win.fps_sel))))
+        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("像素格式")).child(Select::new(&win.fmt_sel)))
+        .into_any_element());
+    // 摄像头硬件属性
+    if !win.controls_meta.is_empty() {
+        v.push(div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("摄像头硬件属性"))
+            .child(div().flex().flex_col().gap(px(6.0))
+                .children(win.controls_meta.iter().zip(win.control_ents.iter()).map(|(m, e)| {
+                    let hint = format!("{}..{}", m.min as i64, m.max as i64);
+                    div().flex().items_center().gap(px(8.0))
+                        .child(div().w(px(96.0)).text_xs().text_color(rgb(TEXT_SECONDARY)).child(m.name.clone()))
+                        .child(Input::new(e).w(px(80.0)))
+                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(hint))
+                        .child(if m.active { div().text_xs().text_color(rgb(ACCENT)).child("自动") } else { div() })
+                        .into_any_element()
+                }).collect::<Vec<AnyElement>>()))
+            .into_any_element());
+    }
+    // 色彩与翻转
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("色彩与翻转"))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("色彩范围")).child(Select::new(&win.cr_sel))))
+        .child(div().flex().gap(px(16.0)).pt(px(4.0))
+            .child(check_row("水平翻转", win.flip_h, cx, |v| v.flip_h = !v.flip_h))
+            .child(check_row("垂直翻转", win.flip_v, cx, |v| v.flip_v = !v.flip_v))
+            .child(check_row("反交错", win.deinterlace, cx, |v| v.deinterlace = !v.deinterlace)))
+        .into_any_element());
+    // 音频
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("音频"))
+        .child(check_row("捕获麦克风", win.capture_mic, cx, |v| v.capture_mic = !v.capture_mic))
+        .child(field("音量 %", &win.volume_ent))
+        .into_any_element());
+    v
+}
+
+// ── 图片分组 ──
+fn image_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> Vec<AnyElement> {
+    let mut v: Vec<AnyElement> = Vec::new();
+    // 文件
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("文件"))
+        .child(div().flex().flex_row().gap(px(8.0)).items_center()
+            .child(div().flex_1().child(Input::new(&win.path_ent)))
+            .child(browse_btn(win, cx)))
+        .into_any_element());
+    // 画面与变换
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("画面与变换"))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(field("位置 X", &win.x_ent))
+            .child(field("位置 Y", &win.y_ent)))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(field("缩放 %", &win.scale_ent))
+            .child(field("旋转 °", &win.rotate_ent)))
+        .child(field("不透明度 %", &win.opacity_ent))
+        .into_any_element());
+    // 适配方式
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("适配方式"))
+        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("适配")).child(Select::new(&win.fit_sel)))
+        .into_any_element());
+    // 外观
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("外观"))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(field("圆角 px", &win.radius_ent))
+            .child(field("边框宽 px", &win.border_w_ent)))
+        .child(field("边框颜色", &win.border_color_ent))
+        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("混合模式")).child(Select::new(&win.blend_sel)))
+        .child(div().flex().gap(px(16.0)).pt(px(4.0))
+            .child(check_row("水平翻转", win.flip_h, cx, |v| v.flip_h = !v.flip_h))
+            .child(check_row("垂直翻转", win.flip_v, cx, |v| v.flip_v = !v.flip_v)))
+        .into_any_element());
+    v
+}
+
+// ── 小部件 ──
+fn sec_title(text: &str) -> impl IntoElement {
+    div().text_xs().text_color(rgb(TEXT_MUTED)).pb(px(4.0)).border_b_1().border_color(rgb(BORDER)).child(text.to_string())
+}
+fn opt_label(text: &str) -> impl IntoElement {
+    div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(text.to_string())
+}
+fn field(label: &str, ent: &Entity<InputState>) -> AnyElement {
+    div().flex().flex_col().gap(px(4.0))
+        .child(opt_label(label))
+        .child(Input::new(ent))
+        .into_any_element()
+}
+fn check_row(label: &str, checked: bool, cx: &mut Context<SourcePropsWindow>, f: impl Fn(&mut SourcePropsWindow) + 'static) -> AnyElement {
+    div().flex().items_center().gap(px(8.0)).text_xs().text_color(rgb(TEXT_PRIMARY))
+        .child(div().w(px(14.0)).h(px(14.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+            .flex().items_center().justify_center()
+            .child(if checked { div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(rgb(ACCENT)) } else { div() }))
+        .child(div().child(label.to_string()))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| { f(v); cx.notify(); }))
+        .into_any_element()
+}
+fn browse_btn(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> AnyElement {
+    let ent = win.path_ent.clone();
+    div().px(px(12.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+        .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("浏览")
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, window, cx| {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+                .pick_file()
+            {
+                let p = p.to_string_lossy().to_string();
+                ent.update(cx, |st, c| { st.set_value(p, window, c); });
+            }
+        }))
+        .into_any_element()
+}
+fn cancel_btn(cx: &mut Context<SourcePropsWindow>) -> AnyElement {
+    div().px(px(16.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+        .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("取消")
+        .on_mouse_down(MouseButton::Left, cx.listener(|_v, _e, w, _cx| { w.remove_window(); }))
+        .into_any_element()
+}
+fn apply_btn(cx: &mut Context<SourcePropsWindow>) -> AnyElement {
+    div().px(px(16.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+        .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("应用")
+        .on_mouse_down(MouseButton::Left, cx.listener(|v, _e, _w, cx| { v.apply(cx); }))
+        .into_any_element()
+}
+fn ok_btn(cx: &mut Context<SourcePropsWindow>) -> AnyElement {
+    div().px(px(16.0)).py(px(6.0)).rounded_sm().bg(rgb(ACCENT))
+        .text_color(rgb(0xffffff)).text_xs().cursor_pointer().child("确定")
+        .on_mouse_down(MouseButton::Left, cx.listener(|v, _e, w, cx| { v.apply(cx); w.remove_window(); }))
+        .into_any_element()
+}

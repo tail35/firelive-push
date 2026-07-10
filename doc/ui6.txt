@@ -1,0 +1,75 @@
+# ui6 — 源属性对话框 + 多源 z-order + 预览选中指示
+
+> 设计稿（OBS 风格，结合本项目代码）。实现阶段见末尾「A 阶段清单」。
+
+## 0. 三项决策（已确认）
+1. 源属性对话框用**独立 GPUI 窗口** `SourcePropsWindow`（仿 `open_settings_window`，接收 `WeakEntity<PcpushApp>` + `cx.defer` 规避借用冲突）。
+2. 摄像头/图片的**设备与硬件属性直接接真实后端**（nokhwa，非静态占位）。
+3. 源的类型专属配置用**强类型 `CameraProps` / `ImageProps`**（序列化进 `PcpushSource.config` 的 JSON），不用裸 `serde_json::Value` 手写。
+
+## 1. 坐标与数据模型约定
+- 预览虚拟画布坐标系统一 **1920×1080（16:9）**。`PcpushSource.x/y/width/height` 解释为该虚拟坐标（非像素）。
+- 渲染时 `scale = canvas_px_width / 1920`；源矩形 = 虚拟值 × scale。
+- **add 时居中**：`x=(1920-w)/2, y=(1080-h)/2`（当前是 `x:0,y:0` 左上角，需改）。
+- **z-order = 源列表顺序**：`sc.sources` 索引 0 = 列表最上 = 渲染最上层。`move_source_up/down`（app.rs:291-314）已正确，底部上下箭头已接线、首/尾禁用态已正确。预览需**逆序遍历**渲染，保证列表顶=画面顶。
+- 配置存储：新增强类型 struct，序列化进 `PcpushSource.config`。
+
+## 2. 真实后端对接点（src/streaming/capture.rs，已存在）
+- 设备下拉 ← `list_cameras() -> Vec<CameraInfo{index:String, name:String, resolutions:Vec<(u32,u32)>}>`（nokhwa `query`）。
+- 分辨率/帧率预设 ← `CameraInfo.resolutions` 或 `list_formats(index) -> Vec<CameraFormatInfo>`。
+- 硬件属性滑块 ← `CameraCapture::get_all_properties() -> Vec<CameraPropertyInfo{name, value, min, max, step, default, active}>`；每属性一条滑块（min/max/step 来自后端），`active` 字段即「自动」复选。`set_property(name, value)` 写回 nokhwa。覆盖亮度/对比度/饱和度/色相/伽马/清晰度/白平衡/增益/曝光/对焦/背光补偿/PTZ 等（取决于摄像头 `KnownCameraControl`）。
+- 音频设备 ← `list_microphones() -> Vec<AudioDeviceInfo>`。
+- 实时预览（B 阶段）← `CameraCapture::new(index,w,h,fps).frame_recv` 是 flume `Receiver<VideoFrame{data:RGB,...}>`；preview 侧轮询通道、构造 `gpui::Texture` 注入画布子元素。
+
+## 3. 需求1：添加视频采集设备 / 添加图片
+- 入口已具备：`+` 菜单「摄像头」「本地图片」→ `add_source_of_type`（app.rs:252）。
+- 加摄像头：创建后**立即弹 `SourcePropsWindow`**，默认选第一个设备；设备列表空时显示「未检测到采集设备」。
+- 加图片：创建后**先弹系统文件选择框** → 路径写入 `config.path` → 再弹 `SourcePropsWindow`；框内也有「浏览」可改图。
+- 新源默认 `visible=true`、居中、默认尺寸。
+
+## 4. 需求2：右键源项 → 属性对话框（OBS 风格排版）
+- 交互：源项加 `.on_mouse_down(MouseButton::Right, ...)` → `open_source_props_window(cx, weak, source_id)`。
+- 容器：独立 GPUI 窗口，标题栏=源名+类型图标，顶部可改名。
+- **摄像头排版**（分组）：
+  - 视频设备：设备下拉 + 刷新 + 状态
+  - 画面与变换：位置 X/Y、缩放%、旋转°、对齐(9宫格)、不透明度%、裁剪(左/右/上/下)
+  - 分辨率与帧率：分辨率预设 + 像素格式(NV12/YUY2/RGB32/MJPEG) + 帧率 + 缓冲(ms)
+  - 摄像头硬件属性：亮度/对比度/饱和度/清晰度/色相/伽马/白平衡/增益/曝光/对焦/背光补偿/PTZ 平移俯仰缩放（每项带「自动」复选 + 滑块 min/max/step）
+  - 色彩与翻转：水平翻转 / 垂直翻转 / 反交错 / 色彩范围(部分/完整)
+  - 音频：捕获麦克风 + 音量
+  - 底部：取消 / 应用 / 确定
+- **图片源排版（差异项）**：
+  - 文件：路径 + 浏览 + 重载
+  - 画面与变换（同摄像头）
+  - 适配方式：适应 / 填充 / 拉伸 / 原始大小
+  - 外观：圆角(px)、边框宽+色、混合模式(普通/叠加/滤色)、不透明度
+  - 色彩校正：亮度/对比/饱和/色相
+  - 底部：取消 / 应用 / 确定
+- 确定/应用：控件值写回 `PcpushSource.config` 并 `main_app.update(...)` 刷新主界面 + notify。
+
+## 5. 需求3：多源 z-order（已基本具备）
+- 列表顺序即层级，上下箭头已接线。本次只需预览**逆序渲染**。
+- 建议（非必须）：源项行加左侧拖拽手柄（未来拖拽排序）；锁定源仍可调整层级（同 OBS）。
+
+## 6. 需求4：选中源 → 预览红框 + 四边间距线
+- 前提：预览区当前只画占位文字，必须改为**真正渲染源栈**。
+- `preview_panel()` 改为逆序遍历 `sc.sources` 的 `visible` 源，在虚拟坐标内 `div().absolute().left/top/w/h`（×scale）：
+  - 图片源：`img(path)` 显示真图（成本低，A 阶段做）
+  - 摄像头源：先占位（类型色块+名称+「摄像头预览」），B 阶段接 `gpui::Texture`
+  - 色源：填 `config.color`；文本源：填文字；其余占位
+- 选中指示（当 `active_source_id == s.id`）：
+  - 叠加 **1px 红框** `border_1().border_color(rgb(0xe74c3c))`（= BG_DANGER 红）
+  - **四边间距引导线**：从源矩形四条边中点各画一条红色虚线延伸到画布对应边（绝对定位细线 + 虚线），表现源到画布四边的间距/对齐参考。仅选中时显示，随缩放实时更新。
+
+## 7. A 阶段实现清单
+1. `types.rs`：新增 `Transform{x,y,scale,rotate,align,opacity,crop}` + `CameraProps{device_index,name,width,height,fps,pixel_format,transform,controls:Vec<(name,value)>,flip_h,flip_v,deinterlace,color_range,capture_mic,volume}` + `ImageProps{path,transform,fit,radius,border_w,border_color,blend,flip_h,flip_v}`；序列化进 `PcpushSource.config`。
+2. `add_source_of_type` 居中；Camera/Image 创建后分别走「弹属性框 / 弹文件框+弹属性框」。
+3. 源项 `on_mouse_down(Right)` → `open_source_props_window`。
+4. `dialogs.rs` 新增 `SourcePropsWindow` + `open_source_props_window`：按源类型渲染摄像头版/图片版排版；摄像头控件读写 nokhwa；确定/应用写回 `main_app` 源 config。
+5. `preview_panel()` 真正渲染源栈 + 选中红框 + 四边间距线；确认逆序渲染（z-order）。
+6. 顺手：`CameraInfo.resolutions` 改为 `list_formats` 真实枚举（低成本）。
+
+## 8. 风险/注意
+- 「为预览单独开一路采集」会占用摄像头；若设备正被推流占用需复用同一 `CameraCapture` 或提示。A 阶段先用「开预览即开一路」简单实现，B 阶段统一到推流管线。
+- `CameraInfo.resolutions` 当前硬编码三档，可改 `list_formats` 真实枚举。
+- 锁定源仍可调层级（同 OBS）。

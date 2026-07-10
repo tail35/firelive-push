@@ -9,6 +9,7 @@ use gpui_component::StyledExt as _;
 use super::types::*;
 use super::dialogs::*;
 use super::config::{load_session, save_session};
+use super::source_props::open_source_props_window;
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
 #[derive(Clone, Copy, PartialEq)]
@@ -249,18 +250,50 @@ impl PcpushApp {
     fn toggle_record(&mut self, _cx: &mut Context<Self>) { self.is_recording = !self.is_recording; _cx.notify(); }
     fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); cx.notify(); }
     fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); cx.notify(); }
+    /// 读取源的配置（供源属性对话框初始化）。返回 (类型, 名称, config)。
+    pub fn read_source(&self, id: &str) -> Option<(SourceType, String, serde_json::Value)> {
+        for sc in &self.scenes {
+            if let Some(s) = sc.sources.iter().find(|s| s.id == id) {
+                return Some((s.source_type, s.name.clone(), s.config.clone()));
+            }
+        }
+        None
+    }
+    /// 把对话框写回的 (名称, config) 应用到指定源。
+    pub fn update_source(&mut self, id: &str, name: String, config: serde_json::Value) {
+        for sc in &mut self.scenes {
+            for s in &mut sc.sources {
+                if s.id == id { s.name = name.clone(); s.config = config.clone(); }
+            }
+        }
+        self.active_source_id = Some(id.to_string());
+    }
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
         for sc in &mut self.scenes {
             if sc.id == self.active_scene_id {
                 let n = sc.sources.len() + 1;
                 let (name, w, h) = default_src(&t, n);
                 let id = format!("ns{}", n + 10);
-                sc.sources.push(PcpushSource { id: id.clone(), name, source_type: t, visible: true, locked: false, x: 0.0, y: 0.0, width: w, height: h, config: serde_json::Value::Null });
-                self.active_source_id = Some(id);
+                let x = ((1920 - w) as f32) / 2.0;
+                let y = ((1080 - h) as f32) / 2.0;
+                let config = match t {
+                    SourceType::Camera => serde_json::to_value(CameraProps::default()).unwrap_or(serde_json::Value::Null),
+                    SourceType::Image => serde_json::to_value(ImageProps::default()).unwrap_or(serde_json::Value::Null),
+                    _ => serde_json::Value::Null,
+                };
+                sc.sources.push(PcpushSource { id: id.clone(), name, source_type: t, visible: true, locked: false, x, y, width: w, height: h, config });
+                self.active_source_id = Some(id.clone());
                 break;
             }
         }
         self.src_menu_open = false;
+        // 摄像头/图片创建后直接弹出源属性对话框
+        if matches!(t, SourceType::Camera | SourceType::Image) {
+            if let Some(id) = self.active_source_id.clone() {
+                let weak = cx.entity().downgrade();
+                open_source_props_window(cx, weak, id);
+            }
+        }
         cx.notify();
     }
     fn toggle_src_menu(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -352,7 +385,7 @@ impl Render for PcpushApp {
             .child(title_bar(self, cx))
             .child(div().flex_1().relative().flex().flex_row().overflow_hidden()
                 .child(div().flex_1().flex().flex_col().overflow_hidden()
-                    .child(preview_panel())
+                    .child(preview_panel(self, cx))
                     .child(divider(DragKind::Bottom, cx))
                     .child(bottom_bar(self, cx))
                     .child(status_bar(self)))
@@ -424,16 +457,73 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
                 .hover(|s| s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff)))))
 }
 
-fn preview_panel() -> impl IntoElement {
+fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
+    let sid = app.active_scene_id.clone();
+    let srcs: Vec<PcpushSource> = app.scenes.iter().filter(|s| s.id == sid).flat_map(|s| s.sources.iter()).cloned().collect();
+    let active_id = app.active_source_id.clone();
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
                 .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full()
                     .bg(rgb(0x000000))
                     .border_1().border_color(rgb(ACCENT))
-                    .rounded_sm().overflow_hidden()
-                    .flex().items_center().justify_center()
-                    .child(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...")))))
+                    .rounded_sm().overflow_hidden().relative()
+                    .children(build_source_stack(&srcs, &active_id)))))
+}
+
+/// 预览画布内的源栈：逆序渲染（index0 最后画=最上层），选中项叠加红框与四边间距线。
+fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>) -> Vec<AnyElement> {
+    let mut v: Vec<AnyElement> = Vec::new();
+    if srcs.is_empty() {
+        v.push(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...").into_any_element());
+        return v;
+    }
+    for s in srcs.iter().rev() {
+        if !s.visible { continue; }
+        let left = s.x / 1920.0;
+        let top = s.y / 1080.0;
+        let wpct = s.width as f32 / 1920.0;
+        let hpct = s.height as f32 / 1080.0;
+        let selected = active_id.as_ref().map_or(false, |a| a == &s.id);
+        let mut boxdiv = div().absolute()
+            .left(relative(left)).top(relative(top))
+            .w(relative(wpct)).h(relative(hpct));
+        if selected { boxdiv = boxdiv.border_1().border_color(rgb(0xe74c3c)); }
+        v.push(boxdiv.child(source_preview_content(s)).into_any_element());
+        if selected {
+            let cx_pct = (s.x + s.width as f32 / 2.0) / 1920.0;
+            let cy_pct = (s.y + s.height as f32 / 2.0) / 1080.0;
+            let bot_pct = (s.y + s.height as f32) / 1080.0;
+            let right_pct = (s.x + s.width as f32) / 1920.0;
+            let red = rgb(0xe74c3c);
+            v.push(div().absolute().left(relative(cx_pct)).top(relative(0.0)).w(px(1.0)).h(relative(top)).bg(red).into_any_element());
+            v.push(div().absolute().left(relative(cx_pct)).top(relative(bot_pct)).w(px(1.0)).h(relative(1.0 - bot_pct)).bg(red).into_any_element());
+            v.push(div().absolute().left(relative(0.0)).top(relative(cy_pct)).w(relative(left)).h(px(1.0)).bg(red).into_any_element());
+            v.push(div().absolute().left(relative(right_pct)).top(relative(cy_pct)).w(relative(1.0 - right_pct)).h(px(1.0)).bg(red).into_any_element());
+        }
+    }
+    v
+}
+
+fn source_preview_content(s: &PcpushSource) -> AnyElement {
+    let placeholder = |txt: &str| -> AnyElement {
+        div().w_full().h_full().flex().items_center().justify_center()
+            .text_color(rgb(TEXT_MUTED)).text_xs().child(txt.to_string()).into_any_element()
+    };
+    match s.source_type {
+        SourceType::Image => {
+            let path = serde_json::from_value::<ImageProps>(s.config.clone()).map(|p| p.path).unwrap_or_default();
+            if path.is_empty() {
+                placeholder("图片源（未选择文件）")
+            } else {
+                gpui::img(std::path::PathBuf::from(&path)).w_full().h_full().into_any_element()
+            }
+        }
+        SourceType::Color => div().w_full().h_full().bg(src_dot(&s.source_type)).into_any_element(),
+        SourceType::Camera => div().w_full().h_full().flex().items_center().justify_center()
+            .text_color(rgb(TEXT_MUTED)).text_xs().child(format!("{} · 摄像头预览", s.name)).into_any_element(),
+        _ => placeholder(&s.name),
+    }
 }
 
 // ════════════ DRAGGABLE DIVIDER ════════════
@@ -633,7 +723,7 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                 vec![div().flex().items_center().justify_center().text_color(rgb(TEXT_MUTED)).text_xs().child("无源").into_any_element()]
             } else {
                 srcs.iter().map(|s| {
-                    let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone();
+                    let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone(); let id_r = s.id.clone();
                     let nm = s.name.clone(); let vis = s.visible; let lk = s.locked;
                     let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
                     div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
@@ -641,6 +731,10 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                         .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_a.clone(), cx)))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |_a, _e, _w, cx| {
+                            let weak = cx.entity().downgrade();
+                            open_source_props_window(cx, weak, id_r.clone());
+                        }))
                         .child(src_type_icon(&s.source_type))
                         .child(div().flex_1().child(nm))
                         .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()

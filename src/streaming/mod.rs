@@ -3,15 +3,20 @@
 pub mod error;
 pub mod traits;
 pub mod capture;
+#[cfg(feature = "live")]
 pub mod encoder;
+#[cfg(feature = "live")]
 pub mod pusher;
 #[cfg(target_os = "windows")]
 pub mod desktop_audio;
+#[cfg(feature = "live")]
 pub mod preview;
 
 pub use error::StreamingError;
 
+#[cfg(feature = "live")]
 use crate::streaming::traits::{VideoSourceTrait, AudioGrabber};
+#[cfg(feature = "live")]
 use capture::{CameraCapture, ScreenCapture, MicCapture};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -115,6 +120,7 @@ pub struct StreamingEngine {
 }
 
 /// Initialize FFmpeg DLL with search paths
+#[cfg(feature = "live")]
 pub fn init_ffmpeg() -> Result<(), StreamingError> {
     // try system PATH first
     if ffmpeg_next::init().is_ok() {
@@ -164,6 +170,7 @@ fn extract_stream_key(url: &str) -> String {
     url.rsplit('/').next().unwrap_or("stream").to_string()
 }
 
+#[cfg(feature = "live")]
 impl StreamingEngine {
     pub fn start(config: StreamingConfig) -> Result<Self, StreamingError> {
         init_ffmpeg()?;

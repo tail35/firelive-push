@@ -30,12 +30,14 @@ pub enum StreamingError {
     Preview(String),
 }
 
+#[cfg(feature = "live")]
 impl From<ffmpeg_next::Error> for StreamingError {
     fn from(e: ffmpeg_next::Error) -> Self {
         StreamingError::Ffmpeg(e.to_string())
     }
 }
 
+#[cfg(feature = "live")]
 impl From<windows::core::Error> for StreamingError {
     fn from(e: windows::core::Error) -> Self {
         StreamingError::Preview(format!("Windows API: {}", e))

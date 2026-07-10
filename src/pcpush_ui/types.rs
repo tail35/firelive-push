@@ -133,6 +133,106 @@ pub struct PcpushSource {
     pub config: serde_json::Value,
 }
 
+/// 画面/变换公共属性（虚拟坐标 1920×1080 空间）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transform {
+    pub x: f32,
+    pub y: f32,
+    /// 缩放百分比，默认 100
+    pub scale: f32,
+    /// 旋转角度，默认 0
+    pub rotate: f32,
+    /// 对齐九宫格 0..8，默认 4（居中）
+    pub align: u8,
+    /// 不透明度百分比，默认 100
+    pub opacity: f32,
+    pub crop_left: u32,
+    pub crop_right: u32,
+    pub crop_top: u32,
+    pub crop_bottom: u32,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            x: 0.0, y: 0.0, scale: 100.0, rotate: 0.0, align: 4,
+            opacity: 100.0, crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0,
+        }
+    }
+}
+
+/// 摄像头源属性（对接 nokhwa 真实后端）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraProps {
+    /// 设备索引（对应 CameraInfo.index）
+    pub device_index: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub pixel_format: String,
+    pub transform: Transform,
+    /// 硬件控制项（亮度/对比度/…），name 取 nokhwa KnownCameraControl
+    pub controls: Vec<CameraControlValue>,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub deinterlace: bool,
+    /// 色彩范围：partial / full
+    pub color_range: String,
+    pub capture_mic: bool,
+    /// 音量百分比 0..100
+    pub volume: f32,
+}
+
+impl Default for CameraProps {
+    fn default() -> Self {
+        Self {
+            device_index: "0".into(), name: String::new(), width: 640, height: 480,
+            fps: 30, pixel_format: "NV12".into(), transform: Transform::default(),
+            controls: vec![], flip_h: false, flip_v: false, deinterlace: false,
+            color_range: "partial".into(), capture_mic: false, volume: 100.0,
+        }
+    }
+}
+
+/// 摄像头单个硬件控制项
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CameraControlValue {
+    pub name: String,
+    pub value: f64,
+}
+
+/// 图片源属性
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageProps {
+    pub path: String,
+    pub transform: Transform,
+    /// 适配方式：fit / fill / stretch / original
+    pub fit: String,
+    /// 圆角 px
+    pub radius: u32,
+    pub border_w: u32,
+    pub border_color: String,
+    /// 混合模式：normal / overlay / screen
+    pub blend: String,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl Default for ImageProps {
+    fn default() -> Self {
+        Self {
+            path: String::new(), transform: Transform::default(), fit: "fit".into(),
+            radius: 0, border_w: 0, border_color: "#000000".into(),
+            blend: "normal".into(), flip_h: false, flip_v: false,
+        }
+    }
+}
+
 /// 源类型
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
