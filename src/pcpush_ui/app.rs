@@ -418,9 +418,12 @@ fn panel_header(title: &str) -> impl IntoElement {
 }
 
 /// 统一的图标按钮外观（用于场景/源面板的添加/上移/下移/删除）。
+/// `id` 必须唯一且稳定：GPUI 的 hover 依赖持久 element_state，只有带稳定 id 的
+/// Stateful 元素才能在 hover 时正确注册并触发重绘（纯 div() 无 id 不会触发 hover）。
 /// `filled` = 强调色填充（添加）；`danger` = 危险操作（删除，hover 变红）。
-fn icon_button(icon: Icon, filled: bool, danger: bool) -> Div {
+fn icon_button(id: &'static str, icon: Icon, filled: bool, danger: bool) -> Stateful<Div> {
     div()
+        .id(id)
         .flex_none()
         .size(px(32.0))
         .flex()
@@ -431,7 +434,7 @@ fn icon_button(icon: Icon, filled: bool, danger: bool) -> Div {
         .border_color(if filled { rgb(ACCENT) } else { rgb(BORDER) })
         .when(filled, |d| d.bg(rgb(ACCENT)))
         .when(!filled && !danger, |d| d.hover(|h| h.bg(rgb(BG_HOVER))))
-        .when(!filled && danger, |d| d.hover(|h| h.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff))))
+        .when(!filled && danger, |d| d.text_color(rgb(TEXT_SECONDARY)).hover(|h| h.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff))))
         .child(icon)
 }
 
@@ -456,15 +459,15 @@ fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
             let del_dis = app.scenes.len() <= 1;
             div().flex().items_center().justify_center().gap(px(6.0)).px(px(8.0)).py(px(6.0))
                 .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
-                .child(icon_button(Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
+                .child(icon_button("scene-add", Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
                     .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_scene(cx))))
-                .child(icon_button(Icon::new(IconName::ArrowUp).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                .child(icon_button("scene-up", Icon::new(IconName::ArrowUp).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
                     .when(!up_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_scene_up(cx))))
                     .when(up_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
-                .child(icon_button(Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                .child(icon_button("scene-down", Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
                     .when(!down_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_scene_down(cx))))
                     .when(down_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
-                .child(icon_button(Icon::new(IconName::Close).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
+                .child(icon_button("scene-del", Icon::new(IconName::Close).size(px(16.0)), false, true)
                     .when(!del_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_scene(cx))))
                     .when(del_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
         })
@@ -515,15 +518,15 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
             };
             div().flex().items_center().justify_center().gap(px(6.0)).px(px(8.0)).py(px(6.0))
                 .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY)).rounded_b_sm()
-                .child(icon_button(Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
+                .child(icon_button("source-add", Icon::new(IconName::Plus).text_color(rgb(0xffffff)).size(px(16.0)), true, false)
                     .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.add_source(cx))))
-                .child(icon_button(Icon::new(IconName::ArrowUp).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                .child(icon_button("source-up", Icon::new(IconName::ArrowUp).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
                     .when(!up_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_source_up(cx))))
                     .when(up_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
-                .child(icon_button(Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
+                .child(icon_button("source-down", Icon::new(IconName::ArrowDown).text_color(rgb(ACCENT)).size(px(16.0)), false, false)
                     .when(!down_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.move_source_down(cx))))
                     .when(down_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
-                .child(icon_button(Icon::new(IconName::Close).text_color(rgb(TEXT_SECONDARY)).size(px(16.0)), false, true)
+                .child(icon_button("source-del", Icon::new(IconName::Close).size(px(16.0)), false, true)
                     .when(!del_dis, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.del_source(cx))))
                     .when(del_dis, |d| d.opacity(0.35).cursor(CursorStyle::Arrow)))
         })
