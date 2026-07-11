@@ -69,8 +69,16 @@ impl CameraCapture {
         let (tx, rx) = flume::bounded::<VideoFrame>(30);
         let running = Arc::new(AtomicBool::new(true));
         let r = running.clone();
+        // 用 Closest 而非 AbsoluteHighestResolution：避免相机出 4K/超大帧，
+        // 否则每帧上传大纹理 + 后台逐像素转换会把主线程重绘拖垮（界面卡死）。
+        let res = nokhwa::utils::Resolution::new(width, height);
+        let cam_fmt = nokhwa::utils::CameraFormat::new(
+            res,
+            nokhwa::utils::FrameFormat::MJPEG,
+            _fps.max(15),
+        );
         let format = nokhwa::utils::RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(
-            nokhwa::utils::RequestedFormatType::AbsoluteHighestResolution,
+            nokhwa::utils::RequestedFormatType::Closest(cam_fmt),
         );
         let start = std::time::Instant::now();
         let callback = move |buffer: nokhwa::Buffer| {

@@ -42,6 +42,8 @@ impl Render for DragOverlay {
 struct CamPreview {
     /// 后台线程写入的最新帧；主线程 lock+clone 读取（cheap）。
     latest: Arc<Mutex<Option<Arc<RenderImage>>>>,
+    /// 后台线程每成功更新一帧置 true；主线程 poll 时 swap(false) 探测，仅真有新帧才 notify。
+    updated: Arc<AtomicBool>,
     /// 停止标志（drop 时置 true，后台线程轮询后退出）。
     stop: Arc<AtomicBool>,
     /// 后台线程 handle（drop 时不再 join，靠 stop 标志让线程自行退出）。
@@ -62,6 +64,8 @@ impl CamPreview {
         let stop = Arc::new(AtomicBool::new(false));
         let latest_c = latest.clone();
         let stop_c = stop.clone();
+        let updated = Arc::new(AtomicBool::new(false));
+        let updated_c = updated.clone();
         let thread = std::thread::Builder::new()
             .name(format!("cam-cap-{}", dev))
             .spawn(move || {
@@ -86,6 +90,7 @@ impl CamPreview {
                     if let Some(vf) = latest_vf {
                         if let Some(r) = frame_to_render(vf) {
                             *latest_c.lock().unwrap() = Some(r);
+                            updated_c.store(true, AOrdering::Relaxed);
                         }
                     } else {
                         // 没新帧，短暂休眠避免空转（30fps ≈ 33ms/帧）
@@ -95,7 +100,7 @@ impl CamPreview {
                 log::info!("[CamPreview] capture thread exiting (dev={})", dev);
             })
             .ok();
-        CamPreview { latest, stop, _thread: thread }
+        CamPreview { latest, updated, stop, _thread: thread }
     }
 }
 
@@ -422,8 +427,14 @@ impl PcpushApp {
         // 3. 移除已不存在的源采集（drop CamPreview → stop 标志 → 后台线程自行退出）
         self.cam_previews.retain(|id, _| live_ids.contains(id));
 
-        // 4. 有摄像头源时持续 notify（视频预览需要持续刷新；后台线程异步更新 latest）
-        if !self.cam_previews.is_empty() { cx.notify(); }
+        // 4. 仅当后台线程真的更新了新帧才 notify。
+        //    相机打开失败/无新帧时 updated 永不变 → 零重绘 → 主线程绝不空转，
+        //    界面始终响应；有帧时每帧 notify 才是正常视频预览。
+        let mut dirty = false;
+        for cp in self.cam_previews.values() {
+            if cp.updated.swap(false, AOrdering::Relaxed) { dirty = true; }
+        }
+        if dirty { cx.notify(); }
     }
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
         for sc in &mut self.scenes {
