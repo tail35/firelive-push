@@ -11,7 +11,7 @@ use super::dialogs::*;
 use super::config::{load_session, save_session};
 use super::source_props::open_source_props_window;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
-use crate::streaming::capture::CameraCapture;
+use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use std::collections::HashMap;
@@ -108,8 +108,76 @@ impl CamPreview {
 fn frame_to_render(vf: VideoFrame) -> Option<Arc<RenderImage>> {
     let n = (vf.width as usize) * (vf.height as usize);
     if vf.data.len() < n * 4 { return None; }
-    let buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(vf.width, vf.height, vf.data)?;
+    let mut buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(vf.width, vf.height, vf.data)?;
+    // 强制不透明：windows-capture 的 D3D 映射帧 alpha 可能为 0，GPUI 会按透明合成，
+    // 黑色画布背景透出 → 屏幕采集黑屏。摄像头回调已置 A=255，这里统一兜底。
+    for px in buf.pixels_mut() {
+        px.0[3] = 255;
+    }
     Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buf)])))
+}
+
+/// 屏幕采集源预览状态：**后台线程**启动 GraphicsCaptureApiHandler + 采集，主线程只读 `latest`。
+///
+/// 与 CamPreview 同构；屏幕采集走 `windows-capture`，分辨率由所选显示器物理分辨率决定
+/// （ScreenCapture::new 内部用 Monitor::enumerate 取真实尺寸），请求的 w/h 仅作提示。
+struct ScreenPreview {
+    latest: Arc<Mutex<Option<Arc<RenderImage>>>>,
+    updated: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    _thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ScreenPreview {
+    fn drop(&mut self) {
+        self.stop.store(true, AOrdering::Relaxed);
+    }
+}
+
+impl ScreenPreview {
+    fn spawn(source_id: &str, screen_index: usize) -> ScreenPreview {
+        let latest: Arc<Mutex<Option<Arc<RenderImage>>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest_c = latest.clone();
+        let stop_c = stop.clone();
+        let updated = Arc::new(AtomicBool::new(false));
+        let updated_c = updated.clone();
+        let sid = source_id.to_string();
+        let thread = std::thread::Builder::new()
+            .name(format!("scr-cap-{}", sid))
+            .spawn(move || {
+                // screen_index 0 视为「默认/主显示器」→ None；其余视为枚举中的第 N 块屏。
+                let monitor_index = if screen_index == 0 { None } else { Some(screen_index) };
+                let mut cap = match ScreenCapture::new(monitor_index, 0, 0, 30) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log::error!(
+                            "[ScreenPreview] ScreenCapture::new failed (sid={} screen_index={}): {}",
+                            sid, screen_index, e
+                        );
+                        return;
+                    }
+                };
+                log::info!("[ScreenPreview] capture started (sid={} screen_index={})", sid, screen_index);
+                while !stop_c.load(AOrdering::Relaxed) {
+                    let mut latest_vf: Option<VideoFrame> = None;
+                    while let Ok(Some(vf)) = cap.grab() {
+                        latest_vf = Some(vf);
+                    }
+                    if let Some(vf) = latest_vf {
+                        if let Some(r) = frame_to_render(vf) {
+                            *latest_c.lock().unwrap() = Some(r);
+                            updated_c.store(true, AOrdering::Relaxed);
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                }
+                log::info!("[ScreenPreview] capture thread exiting (sid={})", sid);
+            })
+            .ok();
+        ScreenPreview { latest, updated, stop, _thread: thread }
+    }
 }
 
 /// 摄像头帧轮询：每帧 on_next_frame 调用，取最新帧并 notify 刷新。
@@ -306,6 +374,8 @@ pub struct PcpushApp {
     drag_state: Option<DragState>,
     /// 摄像头源预览：source_id → CamPreview（持有 CameraCapture + 最新帧）
     cam_previews: HashMap<String, CamPreview>,
+    /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
+    screen_previews: HashMap<String, ScreenPreview>,
     /// cam 轮询是否已 armed（render 首次触发）
     cam_armed: bool,
 }
@@ -366,6 +436,7 @@ impl PcpushApp {
             rename_ent: None,
             drag_state: None,
             cam_previews: HashMap::new(),
+            screen_previews: HashMap::new(),
             cam_armed: false,
         }
     }
@@ -418,21 +489,43 @@ impl PcpushApp {
             .unwrap_or_default();
         let live_ids: std::collections::HashSet<String> = cam_infos.iter().map(|(id, _, _, _, _)| id.clone()).collect();
 
+        // 收集当前活动场景的屏幕采集源信息（screen_index）
+        let screen_infos: Vec<(String, usize)> = self.scenes.iter()
+            .find(|sc| sc.id == self.active_scene_id)
+            .map(|sc| sc.sources.iter().filter_map(|s| {
+                if s.source_type == SourceType::Screen {
+                    let p: ScreenProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    Some((s.id.clone(), p.screen_index))
+                } else { None }
+            }).collect())
+            .unwrap_or_default();
+        let screen_live_ids: std::collections::HashSet<String> = screen_infos.iter().map(|(id, _)| id.clone()).collect();
+
         // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开）
         for (id, dev, w, h, fps) in &cam_infos {
             if !self.cam_previews.contains_key(id) {
                 self.cam_previews.insert(id.clone(), CamPreview::spawn(*dev, *w, *h, *fps));
             }
         }
-        // 3. 移除已不存在的源采集（drop CamPreview → stop 标志 → 后台线程自行退出）
+        // 2b. 为新屏幕采集源 spawn 后台采集（windows-capture 在后台线程运行，不阻塞 UI）
+        for (id, screen_index) in &screen_infos {
+            if !self.screen_previews.contains_key(id) {
+                self.screen_previews.insert(id.clone(), ScreenPreview::spawn(&id, *screen_index));
+            }
+        }
+        // 3. 移除已不存在的源采集（drop → stop 标志 → 后台线程自行退出）
         self.cam_previews.retain(|id, _| live_ids.contains(id));
+        self.screen_previews.retain(|id, _| screen_live_ids.contains(id));
 
         // 4. 仅当后台线程真的更新了新帧才 notify。
-        //    相机打开失败/无新帧时 updated 永不变 → 零重绘 → 主线程绝不空转，
+        //    相机/屏幕采集打开失败或暂时无新帧时 updated 永不变 → 零重绘 → 主线程绝不空转，
         //    界面始终响应；有帧时每帧 notify 才是正常视频预览。
         let mut dirty = false;
         for cp in self.cam_previews.values() {
             if cp.updated.swap(false, AOrdering::Relaxed) { dirty = true; }
+        }
+        for sp in self.screen_previews.values() {
+            if sp.updated.swap(false, AOrdering::Relaxed) { dirty = true; }
         }
         if dirty { cx.notify(); }
     }
@@ -667,6 +760,9 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
         .filter_map(|(id, cp)| {
             cp.latest.lock().ok().and_then(|g| g.clone().map(|f| (id.clone(), f)))
         })
+        .chain(app.screen_previews.iter().filter_map(|(id, sp)| {
+            sp.latest.lock().ok().and_then(|g| g.clone().map(|f| (id.clone(), f)))
+        }))
         .collect();
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
@@ -839,6 +935,14 @@ fn source_preview_content(s: &PcpushSource, frames: &HashMap<String, Arc<RenderI
             } else {
                 div().w_full().h_full().flex().items_center().justify_center()
                     .text_color(rgb(TEXT_MUTED)).text_xs().child(format!("{} · 等待摄像头...", s.name)).into_any_element()
+            }
+        }
+        SourceType::Screen => {
+            if let Some(frame) = frames.get(&s.id) {
+                gpui::img(frame.clone()).w_full().h_full().into_any_element()
+            } else {
+                div().w_full().h_full().flex().items_center().justify_center()
+                    .text_color(rgb(TEXT_MUTED)).text_xs().child(format!("{} · 等待屏幕采集...", s.name)).into_any_element()
             }
         }
         _ => placeholder(&s.name),

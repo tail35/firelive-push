@@ -54,6 +54,43 @@ pub fn list_microphones() -> Result<Vec<AudioDeviceInfo>, StreamingError> {
     Ok(list)
 }
 
+// ═══════ Frame helpers ═══════
+
+/// 把带「行填充(stride/row_pitch)」的 BGRA 缓冲逐行拷贝成「紧密 BGRA」。
+///
+/// D3D staging 纹理（windows-capture 的 FrameBuffer::as_raw_buffer）每行末尾常有
+/// 对齐填充，`row_pitch >= width*4`，整段长度 = `height * row_pitch`。
+/// 下游 `ImageBuffer::from_raw` 要求长度精确 = `width*height*4`，否则返回 None → 黑屏。
+/// 本函数按 row_pitch 逐行截取前 `width*4` 字节拼成紧密缓冲，保证长度精确匹配。
+///
+/// 行数据不足（越界）时跳过该行，返回的长度可能小于满帧（调用方据 width/height 校验）。
+pub fn strip_row_padding(raw: &[u8], width: usize, height: usize, row_pitch: usize) -> Vec<u8> {
+    let row_bytes = width * 4; // Bgra8
+    // 无填充快路径：直接切前 width*height*4 字节。
+    if row_pitch == row_bytes && raw.len() >= row_bytes * height {
+        return raw[..row_bytes * height].to_vec();
+    }
+    let mut tight = Vec::with_capacity(row_bytes * height);
+    for y in 0..height {
+        let start = y * row_pitch;
+        if start + row_bytes <= raw.len() {
+            tight.extend_from_slice(&raw[start..start + row_bytes]);
+        }
+    }
+    tight
+}
+
+/// 屏幕采集诊断：追加一行到 exe 目录下的 firepush_screen.log，便于无控制台时排查黑屏。
+#[allow(dead_code)]
+fn screen_diag(msg: impl AsRef<str>) {
+    use std::io::Write;
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("firepush_screen.log")
+        .and_then(|mut f| writeln!(f, "{}", msg.as_ref()));
+}
+
 // ═══════ Monitor Enumeration (multi-display) ═══════
 
 /// 一台物理显示器的描述，供屏幕采集对话框选择。
@@ -75,24 +112,32 @@ pub struct MonitorInfo {
 }
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-};
-#[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
-#[cfg(target_os = "windows")]
-const MONITORINFOF_PRIMARY: u32 = 1;
-
-#[cfg(target_os = "windows")]
 pub fn list_monitors() -> Vec<MonitorInfo> {
+    // 必须与 ScreenCapture::new 使用同一枚举源(windows_capture::monitor::Monitor::enumerate)，
+    // 否则下拉框 index 与真实采集的显示器对不上 → 可能采到关屏/错误显示器 → 黑屏。
+    use windows_capture::monitor::Monitor;
     let mut monitors: Vec<MonitorInfo> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            0 as HDC,
-            std::ptr::null(),
-            Some(monitor_enum_proc),
-            &mut monitors as *mut Vec<MonitorInfo> as LPARAM,
-        );
+    if let Ok(list) = Monitor::enumerate() {
+        for (index, m) in list.into_iter().enumerate() {
+            let name = m
+                .name()
+                .unwrap_or_else(|_| format!("\\\\.\\DISPLAY{}", index + 1));
+            let width = m.width().unwrap_or(1920);
+            let height = m.height().unwrap_or(1080);
+            // windows_capture 枚举首项即主显示器
+            let is_primary = index == 0;
+            let prefix = if is_primary { "主显示器 · " } else { "" };
+            monitors.push(MonitorInfo {
+                index,
+                name,
+                label: format!("{}显示器 {} ({}×{})", prefix, index + 1, width, height),
+                x: 0,
+                y: 0,
+                width,
+                height,
+                is_primary,
+            });
+        }
     }
     monitors
 }
@@ -100,42 +145,6 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
 #[cfg(not(target_os = "windows"))]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     vec![]
-}
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn monitor_enum_proc(
-    hmonitor: HMONITOR,
-    _hdc: HDC,
-    _lprc_clip: *mut RECT,
-    lparam: LPARAM,
-) -> BOOL {
-    let monitors = unsafe { &mut *(lparam as *mut Vec<MonitorInfo>) };
-    let index = monitors.len();
-    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
-    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-    unsafe {
-        if GetMonitorInfoW(hmonitor, &mut info as *mut _ as *mut MONITORINFO) != 0 {
-            let rc = info.monitorInfo.rcMonitor;
-            let width = (rc.right - rc.left) as u32;
-            let height = (rc.bottom - rc.top) as u32;
-            let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
-            let raw = info.szDevice;
-            let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-            let name = String::from_utf16_lossy(&raw[..len]);
-            let prefix = if is_primary { "主显示器 · " } else { "" };
-            monitors.push(MonitorInfo {
-                index,
-                name,
-                label: format!("{}显示器 {} ({}×{})", prefix, index + 1, width, height),
-                x: rc.left,
-                y: rc.top,
-                width,
-                height,
-                is_primary,
-            });
-        }
-    }
-    1
 }
 
 // ═══════ Camera Capture (nokhwa + flume) ═══════
@@ -423,20 +432,32 @@ pub mod screen_impl {
         _thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    struct Handler {
+    /// 经 Settings.flags 传入后台采集线程的初始化数据。
+    /// windows-capture 的 Handler 由内部 start() 调用 new(ctx) 构造，
+    /// 只能从 ctx.flags 拿初始化数据（发送端、停止标志）。
+    struct ScreenFlags {
         tx: flume::Sender<VideoFrame>,
-        width: u32,
-        height: u32,
-        start_time: std::time::Instant,
         stop: Arc<AtomicBool>,
     }
 
+    struct Handler {
+        tx: flume::Sender<VideoFrame>,
+        start_time: std::time::Instant,
+        stop: Arc<AtomicBool>,
+        diag_logged: std::sync::atomic::AtomicBool,
+    }
+
     impl GraphicsCaptureApiHandler for Handler {
-        type Flags = ();
+        type Flags = ScreenFlags;
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
-        fn new(_ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Err("use start()".into())
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            Ok(Self {
+                tx: ctx.flags.tx,
+                start_time: std::time::Instant::now(),
+                stop: ctx.flags.stop,
+                diag_logged: std::sync::atomic::AtomicBool::new(false),
+            })
         }
 
         fn on_frame_arrived(
@@ -449,10 +470,29 @@ pub mod screen_impl {
             }
             let ts = self.start_time.elapsed().as_millis() as u64;
             if let Ok(mut buf) = frame.buffer() {
+                // ⚠️ D3D staging 纹理的每行有对齐填充(padding)，raw_buffer 长度 =
+                //    height * row_pitch（> width*height*4）。必须按 row_pitch 逐行拷贝出
+                //    「紧密 BGRA」(width*height*4)，否则下游 ImageBuffer::from_raw 因长度不符
+                //    返回 None → 帧被丢弃 → 预览黑屏。
+                // 先取出标量（不可变借用），再取 raw buffer（可变借用），避免借用冲突。
+                let row_pitch = buf.row_pitch() as usize;
+                let w = buf.width() as usize;
+                let h = buf.height() as usize;
+                let raw = buf.as_raw_buffer();
+                let tight = super::strip_row_padding(raw, w, h, row_pitch);
+                // 首帧诊断：记录尺寸与非零像素比例，黑屏时据此判断是“采到黑帧”还是“未出帧”。
+                if !self.diag_logged.swap(true, Ordering::Relaxed) {
+                    let nz = tight.iter().filter(|&&b| b != 0).count();
+                    let ratio = nz as f64 / tight.len().max(1) as f64;
+                    super::screen_diag(format!(
+                        "first screen frame: {}x{} bytes={} non_zero_ratio={:.3} (1.0=正常内容, 0.0=全黑帧)",
+                        w, h, tight.len(), ratio
+                    ));
+                }
                 let _ = self.tx.send(VideoFrame {
-                    data: buf.as_raw_buffer().to_vec(),
-                    width: self.width,
-                    height: self.height,
+                    data: tight,
+                    width: w as u32,
+                    height: h as u32,
                     timestamp_ms: ts,
                 });
             }
@@ -476,17 +516,19 @@ pub mod screen_impl {
             let stop = Arc::new(AtomicBool::new(false));
             let stop2 = stop.clone();
 
-            let monitors = Monitor::enumerate()
-                .map_err(|e| StreamingError::Capture(format!("Enumerate monitors: {}", e)))?;
+            let monitors = Monitor::enumerate().map_err(|e| {
+                super::screen_diag(format!("Enumerate monitors failed: {}", e));
+                StreamingError::Capture(format!("Enumerate monitors: {}", e))
+            })?;
             let monitor = match monitor_index {
-                Some(i) => monitors
-                    .into_iter()
-                    .nth(i)
-                    .ok_or_else(|| StreamingError::Capture(format!("Monitor {} not found", i)))?,
-                None => monitors
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| StreamingError::Capture("No monitor found".to_string()))?,
+                Some(i) => monitors.into_iter().nth(i).ok_or_else(|| {
+                    super::screen_diag(format!("Monitor index {} not found", i));
+                    StreamingError::Capture(format!("Monitor {} not found", i))
+                })?,
+                None => monitors.into_iter().next().ok_or_else(|| {
+                    super::screen_diag("No monitor found".to_string());
+                    StreamingError::Capture("No monitor found".to_string())
+                })?,
             };
 
             let real_w = monitor.width().unwrap_or(1920) as u32;
@@ -500,35 +542,44 @@ pub mod screen_impl {
                 height
             );
 
+            // ⚠️ 关键: windows-capture 对非 Default 的可选设置会先跑系统能力检测，
+            // 不支持就直接返回 Unsupported(如 BorderConfigUnsupported) 导致 start() 失败 → 黑屏。
+            // 为兼容性最稳，光标/边框都用 Default(系统默认即含光标、无边框)，跳过能力检测。
             let settings = Settings::new(
                 monitor,
-                CursorCaptureSettings::WithCursor,
-                DrawBorderSettings::WithoutBorder,
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
                 SecondaryWindowSettings::Default,
                 MinimumUpdateIntervalSettings::Default,
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
-                (),
+                ScreenFlags {
+                    tx: tx.clone(),
+                    stop: stop2.clone(),
+                },
             );
 
-            let start_time = std::time::Instant::now();
-            let handler = Handler {
-                tx: tx.clone(),
-                width,
-                height,
-                start_time,
-                stop: stop2.clone(),
-            };
+            super::screen_diag(format!(
+                "ScreenCapture start: monitor={} {}x{} (requested {}x{})",
+                monitor.name().unwrap_or_else(|_| "?".to_string()),
+                real_w, real_h, width, height
+            ));
 
             let thread = std::thread::spawn(move || match Handler::start(settings) {
-                Ok(()) => log::info!("[ScreenCapture] Stopped"),
-                Err(e) => log::error!("[ScreenCapture] {:?}", e),
+                Ok(()) => {
+                    log::info!("[ScreenCapture] Stopped");
+                    super::screen_diag("ScreenCapture stopped normally");
+                }
+                Err(e) => {
+                    log::error!("[ScreenCapture] {:?}", e);
+                    super::screen_diag(format!("ScreenCapture error: {:?}", e));
+                }
             });
 
             Ok(Self {
                 frame_recv: rx,
-                width,
-                height,
+                width: real_w,
+                height: real_h,
                 stop,
                 _thread: Some(thread),
             })
@@ -668,3 +719,56 @@ impl AudioGrabber for MicCapture {
 }
 
 pub use crate::streaming::desktop_audio::DesktopAudioCapture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 有行填充：row_pitch(16) > width*4(8)。应去掉每行末尾 8 字节填充，
+    /// 得到紧密 BGRA，长度精确 = width*height*4，可被 ImageBuffer::from_raw 接受。
+    #[test]
+    fn strip_row_padding_removes_stride() {
+        let width = 2usize; // 每行有效 2px * 4 = 8 字节
+        let height = 3usize;
+        let row_pitch = 16usize; // 每行末尾多 8 字节填充
+        // 构造 3 行，每行前 8 字节为真实像素(值=行号+1)，后 8 字节为填充(0xFF)
+        let mut raw = Vec::new();
+        for y in 0..height {
+            for _ in 0..8 { raw.push((y as u8) + 1); }   // 有效像素
+            for _ in 0..8 { raw.push(0xFF); }             // 填充
+        }
+        let tight = strip_row_padding(&raw, width, height, row_pitch);
+        // 长度精确匹配紧密 BGRA
+        assert_eq!(tight.len(), width * height * 4);
+        // 每行内容应为对应行号值，且不含 0xFF 填充
+        assert_eq!(&tight[0..8], &[1u8; 8]);
+        assert_eq!(&tight[8..16], &[2u8; 8]);
+        assert_eq!(&tight[16..24], &[3u8; 8]);
+        assert!(!tight.contains(&0xFF), "填充字节不应残留");
+    }
+
+    /// 无填充快路径：row_pitch == width*4，应原样返回前 width*height*4 字节。
+    #[test]
+    fn strip_row_padding_no_padding_fastpath() {
+        let width = 4usize;
+        let height = 2usize;
+        let row_pitch = width * 4; // 16，无填充
+        let raw: Vec<u8> = (0..(row_pitch * height) as u8).collect();
+        let tight = strip_row_padding(&raw, width, height, row_pitch);
+        assert_eq!(tight.len(), width * height * 4);
+        assert_eq!(tight, raw);
+    }
+
+    /// 结果长度必须能被 image::ImageBuffer::from_raw 接受（这是黑屏 bug 的直接判据）。
+    #[test]
+    fn strip_row_padding_output_fits_image_buffer() {
+        use image::{ImageBuffer, Rgba};
+        let width = 5usize;
+        let height = 4usize;
+        let row_pitch = 24usize; // 5*4=20，末尾 4 字节填充
+        let raw = vec![7u8; row_pitch * height];
+        let tight = strip_row_padding(&raw, width, height, row_pitch);
+        let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width as u32, height as u32, tight);
+        assert!(buf.is_some(), "紧密 BGRA 长度应能被 ImageBuffer::from_raw 接受");
+    }
+}
