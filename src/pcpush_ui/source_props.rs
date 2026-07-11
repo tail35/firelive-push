@@ -8,7 +8,7 @@ use gpui_component::IndexPath;
 use crate::pcpush_ui::app::PcpushApp;
 use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY, BG_DANGER};
 use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, Transform as SrcTransform};
-use crate::streaming::capture::{list_cameras, list_microphones, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
+use crate::streaming::capture::{list_cameras, list_microphones, list_monitors, MonitorInfo, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
 use serde_json::Value;
 
 /// 打开源属性对话框（独立 GPUI 窗口），仿 open_settings_window + cx.defer 规避借用冲突。
@@ -73,6 +73,8 @@ struct SourcePropsWindow {
     blend_sel: Entity<SelectState<Vec<String>>>,
     // 屏幕采集
     capture_mode_sel: Entity<SelectState<Vec<String>>>,
+    monitors: Vec<MonitorInfo>,
+    screen_sel: Entity<SelectState<Vec<String>>>,
     region_x_ent: Entity<InputState>,
     region_y_ent: Entity<InputState>,
     region_w_ent: Entity<InputState>,
@@ -173,6 +175,20 @@ impl SourcePropsWindow {
             Some(IndexPath::new(if screen_props.fps >= 60 { 1 } else { 0 })), window, cx,
         ));
 
+        // 枚举显示器（多屏电脑选择采集对象）；默认选中已保存的 screen_index，
+        // 否则优先主显示器，再否则第 0 块。
+        let monitors = list_monitors();
+        let default_screen = if (screen_props.screen_index as usize) < monitors.len() {
+            screen_props.screen_index as usize
+        } else {
+            monitors.iter().position(|m| m.is_primary).unwrap_or(0)
+        };
+        let screen_sel = cx.new(|cx| SelectState::new(
+            monitors.iter().map(|m| m.label.clone()).collect::<Vec<_>>(),
+            Some(IndexPath::new(default_screen.min(monitors.len().saturating_sub(1)))),
+            window, cx,
+        ));
+
         Self {
             main_app, source_id, source_type: stype,
             name_ent, x_ent, y_ent, scale_ent, rotate_ent, opacity_ent,
@@ -182,7 +198,7 @@ impl SourcePropsWindow {
             capture_mic: camera_props.capture_mic, volume_ent,
             controls_meta, control_ents,
             path_ent, fit_sel, radius_ent, border_w_ent, border_color_ent, blend_sel,
-            capture_mode_sel, region_x_ent, region_y_ent, region_w_ent, region_h_ent,
+            capture_mode_sel, monitors, screen_sel, region_x_ent, region_y_ent, region_w_ent, region_h_ent,
             capture_cursor: screen_props.capture_cursor, screen_fps_sel,
         }
     }
@@ -237,6 +253,10 @@ impl SourcePropsWindow {
         let region_h = Self::read_u32(&self.region_h_ent, cx, 1080);
         let screen_fps = self.screen_fps_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "30 fps".into())
             .split_whitespace().next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(30);
+        let screen_label = self.screen_sel.read(cx).selected_value().cloned().unwrap_or_default();
+        let screen_index = self.monitors.iter().find(|m| m.label == screen_label)
+            .map(|m| m.index)
+            .unwrap_or(0);
 
         let controls: Vec<CameraControlValue> = self.controls_meta.iter().zip(self.control_ents.iter())
             .map(|(m, e)| CameraControlValue { name: m.name.clone(), value: Self::read_f64(e, cx, m.value) })
@@ -262,7 +282,7 @@ impl SourcePropsWindow {
             }
             SourceType::Screen => {
                 let p = ScreenProps {
-                    capture_mode, region_x, region_y, region_w, region_h,
+                    capture_mode, screen_index, region_x, region_y, region_w, region_h,
                     capture_cursor: self.capture_cursor, fps: screen_fps,
                     transform, flip_h: self.flip_h, flip_v: self.flip_v,
                 };
@@ -445,6 +465,11 @@ fn image_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) 
 fn screen_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> Vec<AnyElement> {
     let mut v: Vec<AnyElement> = Vec::new();
     let mode = win.capture_mode_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "全屏".into());
+    // 显示器（多屏电脑选择采集对象）
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("显示器"))
+        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("采集屏幕")).child(Select::new(&win.screen_sel)))
+        .into_any_element());
     // 捕获模式
     v.push(div().flex().flex_col().gap(px(4.0))
         .child(sec_title("捕获模式"))

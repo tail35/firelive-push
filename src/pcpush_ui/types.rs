@@ -237,6 +237,8 @@ impl Default for ImageProps {
 pub struct ScreenProps {
     /// 捕获模式：全屏 / 自定义区域
     pub capture_mode: String,
+    /// 选择的显示器索引（多屏电脑用，0 基；对应 System::EnumDisplayMonitors 顺序）
+    pub screen_index: usize,
     /// 自定义区域（虚拟坐标，对应预览坐标系 1920×1080）
     pub region_x: u32,
     pub region_y: u32,
@@ -255,6 +257,7 @@ impl Default for ScreenProps {
     fn default() -> Self {
         Self {
             capture_mode: "全屏".into(),
+            screen_index: 0,
             region_x: 0, region_y: 0, region_w: 1920, region_h: 1080,
             capture_cursor: true,
             fps: 30,

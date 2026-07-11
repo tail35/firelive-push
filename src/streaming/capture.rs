@@ -54,6 +54,90 @@ pub fn list_microphones() -> Result<Vec<AudioDeviceInfo>, StreamingError> {
     Ok(list)
 }
 
+// ═══════ Monitor Enumeration (multi-display) ═══════
+
+/// 一台物理显示器的描述，供屏幕采集对话框选择。
+#[derive(Debug, Clone)]
+pub struct MonitorInfo {
+    /// 枚举顺序索引（0 基），即 ScreenProps.screen_index / ScreenCapture::new 的 monitor_index
+    pub index: usize,
+    /// 设备名，如 `\\.\DISPLAY1`
+    pub name: String,
+    /// 给 UI 用的可读标签，例如 `主显示器 · 显示器 1 (2560×1440)`
+    pub label: String,
+    /// 虚拟屏幕坐标（左上角）
+    pub x: i32,
+    pub y: i32,
+    /// 物理分辨率
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+#[cfg(target_os = "windows")]
+const MONITORINFOF_PRIMARY: u32 = 1;
+
+#[cfg(target_os = "windows")]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            0 as HDC,
+            std::ptr::null(),
+            Some(monitor_enum_proc),
+            &mut monitors as *mut Vec<MonitorInfo> as LPARAM,
+        );
+    }
+    monitors
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    vec![]
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn monitor_enum_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _lprc_clip: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let monitors = unsafe { &mut *(lparam as *mut Vec<MonitorInfo>) };
+    let index = monitors.len();
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        if GetMonitorInfoW(hmonitor, &mut info as *mut _ as *mut MONITORINFO) != 0 {
+            let rc = info.monitorInfo.rcMonitor;
+            let width = (rc.right - rc.left) as u32;
+            let height = (rc.bottom - rc.top) as u32;
+            let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            let raw = info.szDevice;
+            let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            let name = String::from_utf16_lossy(&raw[..len]);
+            let prefix = if is_primary { "主显示器 · " } else { "" };
+            monitors.push(MonitorInfo {
+                index,
+                name,
+                label: format!("{}显示器 {} ({}×{})", prefix, index + 1, width, height),
+                x: rc.left,
+                y: rc.top,
+                width,
+                height,
+                is_primary,
+            });
+        }
+    }
+    1
+}
+
 // ═══════ Camera Capture (nokhwa + flume) ═══════
 
 pub struct CameraCapture {
