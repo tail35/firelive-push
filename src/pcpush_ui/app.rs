@@ -745,6 +745,9 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
                     start_mx: e.position.x.as_f32(), start_my: e.position.y.as_f32(),
                     orig_x: sx, orig_y: sy, orig_w: sw, orig_h: sh,
                 });
+                // 关键: GPUI 的 on_mouse_down 默认不阻止冒泡, 重叠源的底层 handler 也会触发
+                // 并覆盖 drag_state(冒泡顺序使底层后跑). 这里 stop 掉, 让最顶层(视觉在上)源独占点击.
+                cx.stop_propagation();
                 cx.notify();
             }))
             .on_drag(SourceDragMove { id: s.id.clone() }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
@@ -779,6 +782,8 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
                                 start_mx: e.position.x.as_f32(), start_my: e.position.y.as_f32(),
                                 orig_x: sx, orig_y: sy, orig_w: sw, orig_h: sh,
                             });
+                            // 同上: 点缩放手柄时阻止冒泡, 避免底层源 body 的 Move handler 也触发
+                            cx.stop_propagation();
                             cx.notify();
                         }))
                         .on_drag(SourceDragResize { id: s.id.clone(), handle }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
