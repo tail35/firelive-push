@@ -231,6 +231,39 @@ impl Default for ImageProps {
     }
 }
 
+/// 屏幕采集源属性（捕获模式 / 区域 / 光标 / 帧率）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenProps {
+    /// 捕获模式：全屏 / 自定义区域
+    pub capture_mode: String,
+    /// 自定义区域（虚拟坐标，对应预览坐标系 1920×1080）
+    pub region_x: u32,
+    pub region_y: u32,
+    pub region_w: u32,
+    pub region_h: u32,
+    /// 是否包含鼠标光标
+    pub capture_cursor: bool,
+    /// 帧率
+    pub fps: u32,
+    pub transform: Transform,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl Default for ScreenProps {
+    fn default() -> Self {
+        Self {
+            capture_mode: "全屏".into(),
+            region_x: 0, region_y: 0, region_w: 1920, region_h: 1080,
+            capture_cursor: true,
+            fps: 30,
+            transform: Transform::default(),
+            flip_h: false, flip_v: false,
+        }
+    }
+}
+
 /// 源类型
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

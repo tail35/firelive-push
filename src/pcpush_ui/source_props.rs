@@ -7,7 +7,7 @@ use gpui_component::select::*;
 use gpui_component::IndexPath;
 use crate::pcpush_ui::app::PcpushApp;
 use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY, BG_DANGER};
-use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, SourceType, Transform as SrcTransform};
+use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, Transform as SrcTransform};
 use crate::streaming::capture::{list_cameras, list_microphones, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
 use serde_json::Value;
 
@@ -71,6 +71,14 @@ struct SourcePropsWindow {
     border_w_ent: Entity<InputState>,
     border_color_ent: Entity<InputState>,
     blend_sel: Entity<SelectState<Vec<String>>>,
+    // 屏幕采集
+    capture_mode_sel: Entity<SelectState<Vec<String>>>,
+    region_x_ent: Entity<InputState>,
+    region_y_ent: Entity<InputState>,
+    region_w_ent: Entity<InputState>,
+    region_h_ent: Entity<InputState>,
+    capture_cursor: bool,
+    screen_fps_sel: Entity<SelectState<Vec<String>>>,
 }
 
 impl SourcePropsWindow {
@@ -85,6 +93,9 @@ impl SourcePropsWindow {
         let image_props: ImageProps = if stype == SourceType::Image {
             serde_json::from_value(config.clone()).unwrap_or_default()
         } else { ImageProps::default() };
+        let screen_props: ScreenProps = if stype == SourceType::Screen {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        } else { ScreenProps::default() };
 
         let cameras = list_cameras().unwrap_or_default();
         let mics = list_microphones().unwrap_or_default();
@@ -149,6 +160,18 @@ impl SourcePropsWindow {
             vec!["normal".into(), "overlay".into(), "screen".into()],
             Some(IndexPath::default()), window, cx,
         ));
+        let capture_mode_sel = cx.new(|cx| SelectState::new(
+            vec!["全屏".into(), "自定义区域".into()],
+            Some(IndexPath::new(if screen_props.capture_mode == "自定义区域" { 1 } else { 0 })), window, cx,
+        ));
+        let region_x_ent = Self::new_input(window, cx, "0", &screen_props.region_x.to_string());
+        let region_y_ent = Self::new_input(window, cx, "0", &screen_props.region_y.to_string());
+        let region_w_ent = Self::new_input(window, cx, "1920", &screen_props.region_w.to_string());
+        let region_h_ent = Self::new_input(window, cx, "1080", &screen_props.region_h.to_string());
+        let screen_fps_sel = cx.new(|cx| SelectState::new(
+            vec!["30 fps".into(), "60 fps".into()],
+            Some(IndexPath::new(if screen_props.fps >= 60 { 1 } else { 0 })), window, cx,
+        ));
 
         Self {
             main_app, source_id, source_type: stype,
@@ -159,6 +182,8 @@ impl SourcePropsWindow {
             capture_mic: camera_props.capture_mic, volume_ent,
             controls_meta, control_ents,
             path_ent, fit_sel, radius_ent, border_w_ent, border_color_ent, blend_sel,
+            capture_mode_sel, region_x_ent, region_y_ent, region_w_ent, region_h_ent,
+            capture_cursor: screen_props.capture_cursor, screen_fps_sel,
         }
     }
 
@@ -205,6 +230,13 @@ impl SourcePropsWindow {
         let color_range = self.cr_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "partial".into());
         let fit = self.fit_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "fit".into());
         let blend = self.blend_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "normal".into());
+        let capture_mode = self.capture_mode_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "全屏".into());
+        let region_x = Self::read_u32(&self.region_x_ent, cx, 0);
+        let region_y = Self::read_u32(&self.region_y_ent, cx, 0);
+        let region_w = Self::read_u32(&self.region_w_ent, cx, 1920);
+        let region_h = Self::read_u32(&self.region_h_ent, cx, 1080);
+        let screen_fps = self.screen_fps_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "30 fps".into())
+            .split_whitespace().next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(30);
 
         let controls: Vec<CameraControlValue> = self.controls_meta.iter().zip(self.control_ents.iter())
             .map(|(m, e)| CameraControlValue { name: m.name.clone(), value: Self::read_f64(e, cx, m.value) })
@@ -212,19 +244,31 @@ impl SourcePropsWindow {
 
         let transform = SrcTransform { scale, rotate, align: 4, opacity, crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0 };
 
-        let config = if self.source_type == SourceType::Camera {
-            let p = CameraProps {
-                device_index, name: name.clone(), width, height, fps, pixel_format, transform, controls,
-                flip_h: self.flip_h, flip_v: self.flip_v, deinterlace: self.deinterlace,
-                color_range, capture_mic: self.capture_mic, volume,
-            };
-            serde_json::to_value(p).unwrap_or(Value::Null)
-        } else {
-            let p = ImageProps {
-                path, transform, fit, radius, border_w, border_color, blend,
-                flip_h: self.flip_h, flip_v: self.flip_v,
-            };
-            serde_json::to_value(p).unwrap_or(Value::Null)
+        let config = match self.source_type {
+            SourceType::Camera => {
+                let p = CameraProps {
+                    device_index, name: name.clone(), width, height, fps, pixel_format, transform, controls,
+                    flip_h: self.flip_h, flip_v: self.flip_v, deinterlace: self.deinterlace,
+                    color_range, capture_mic: self.capture_mic, volume,
+                };
+                serde_json::to_value(p).unwrap_or(Value::Null)
+            }
+            SourceType::Image => {
+                let p = ImageProps {
+                    path, transform, fit, radius, border_w, border_color, blend,
+                    flip_h: self.flip_h, flip_v: self.flip_v,
+                };
+                serde_json::to_value(p).unwrap_or(Value::Null)
+            }
+            SourceType::Screen => {
+                let p = ScreenProps {
+                    capture_mode, region_x, region_y, region_w, region_h,
+                    capture_cursor: self.capture_cursor, fps: screen_fps,
+                    transform, flip_h: self.flip_h, flip_v: self.flip_v,
+                };
+                serde_json::to_value(p).unwrap_or(Value::Null)
+            }
+            _ => Value::Null,
         };
 
         if let Some(app) = self.main_app.upgrade() {
@@ -266,10 +310,10 @@ fn props_titlebar(name_disp: &str, type_name: &str) -> AnyElement {
 
 impl Render for SourcePropsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_cam = self.source_type == SourceType::Camera;
         let type_name = match self.source_type {
             SourceType::Camera => "视频设备".to_string(),
             SourceType::Image => "本地图片".to_string(),
+            SourceType::Screen => "屏幕采集".to_string(),
             other => format!("{:?}", other),
         };
         let name_disp = self.name_ent.read(cx).value().to_string();
@@ -281,8 +325,9 @@ impl Render for SourcePropsWindow {
                     .child(div().flex().flex_col().gap(px(4.0))
                         .child(opt_label("源名称"))
                         .child(Input::new(&self.name_ent)))
-                    .when(is_cam, |w| w.children(camera_sections(self, cx)))
-                    .when(!is_cam, |w| w.children(image_sections(self, cx)))
+                    .when(self.source_type == SourceType::Camera, |w| w.children(camera_sections(self, cx)))
+                    .when(self.source_type == SourceType::Image, |w| w.children(image_sections(self, cx)))
+                    .when(self.source_type == SourceType::Screen, |w| w.children(screen_sections(self, cx)))
             )
             .child(
                 div().flex().items_center().justify_end().gap(px(8.0)).px(px(16.0)).py(px(10.0)).border_t_1().border_color(rgb(BORDER))
@@ -389,6 +434,50 @@ fn image_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) 
             .child(field("边框宽 px", &win.border_w_ent)))
         .child(field("边框颜色", &win.border_color_ent))
         .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("混合模式")).child(Select::new(&win.blend_sel)))
+        .child(div().flex().gap(px(16.0)).pt(px(4.0))
+            .child(check_row("水平翻转", win.flip_h, cx, |v| v.flip_h = !v.flip_h))
+            .child(check_row("垂直翻转", win.flip_v, cx, |v| v.flip_v = !v.flip_v)))
+        .into_any_element());
+    v
+}
+
+// ── 屏幕采集分组 ──
+fn screen_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> Vec<AnyElement> {
+    let mut v: Vec<AnyElement> = Vec::new();
+    let mode = win.capture_mode_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "全屏".into());
+    // 捕获模式
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("捕获模式"))
+        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("模式")).child(Select::new(&win.capture_mode_sel)))
+        .into_any_element());
+    // 自定义区域
+    if mode == "自定义区域" {
+        v.push(div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("捕获区域（预览坐标 1920×1080）"))
+            .child(div().flex().flex_row().gap(px(12.0))
+                .child(field("X", &win.region_x_ent))
+                .child(field("Y", &win.region_y_ent)))
+            .child(div().flex().flex_row().gap(px(12.0))
+                .child(field("宽", &win.region_w_ent))
+                .child(field("高", &win.region_h_ent)))
+            .into_any_element());
+    }
+    // 光标与帧率
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("光标与帧率"))
+        .child(check_row("包含鼠标光标", win.capture_cursor, cx, |v| v.capture_cursor = !v.capture_cursor))
+        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("帧率")).child(Select::new(&win.screen_fps_sel)))
+        .into_any_element());
+    // 画面与变换
+    v.push(div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("画面与变换"))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(field("位置 X", &win.x_ent))
+            .child(field("位置 Y", &win.y_ent)))
+        .child(div().flex().flex_row().gap(px(12.0))
+            .child(field("缩放 %", &win.scale_ent))
+            .child(field("旋转 °", &win.rotate_ent)))
+        .child(field("不透明度 %", &win.opacity_ent))
         .child(div().flex().gap(px(16.0)).pt(px(4.0))
             .child(check_row("水平翻转", win.flip_h, cx, |v| v.flip_h = !v.flip_h))
             .child(check_row("垂直翻转", win.flip_v, cx, |v| v.flip_v = !v.flip_v)))
