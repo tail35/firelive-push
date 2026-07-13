@@ -331,7 +331,7 @@ fn props_titlebar(name_disp: &str, type_name: &str) -> AnyElement {
 impl Render for SourcePropsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let type_name = match self.source_type {
-            SourceType::Camera => "视频设备".to_string(),
+            SourceType::Camera => "摄像头".to_string(),
             SourceType::Image => "本地图片".to_string(),
             SourceType::Screen => "屏幕采集".to_string(),
             other => format!("{:?}", other),

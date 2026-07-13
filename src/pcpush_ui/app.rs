@@ -1095,7 +1095,7 @@ fn icon_button(id: &'static str, icon: Icon, filled: bool, danger: bool) -> Stat
 // ════════════ 源添加菜单 ════════════
 struct SrcMenuItem { id: &'static str, label: &'static str, typ: SourceType }
 const SRC_MENU_VISUAL: &[SrcMenuItem] = &[
-    SrcMenuItem { id: "mi-camera",  label: "视频设备采集", typ: SourceType::Camera },
+    SrcMenuItem { id: "mi-camera",  label: "摄像头", typ: SourceType::Camera },
     SrcMenuItem { id: "mi-screen",  label: "屏幕采集",     typ: SourceType::Screen },
     SrcMenuItem { id: "mi-window",  label: "窗口采集",     typ: SourceType::Window },
     SrcMenuItem { id: "mi-game",    label: "游戏采集",     typ: SourceType::Game },
