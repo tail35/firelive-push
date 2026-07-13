@@ -293,8 +293,8 @@ fn src_dot(t: &SourceType) -> Rgba {
 }
 
 /// 源类型左侧图标：摄像头/屏幕采集用语义图标（随类型色着色），其余类型保留彩色圆点兜底。
-fn src_type_icon(t: &SourceType) -> AnyElement {
-    let c = src_dot(t);
+fn src_type_icon(t: &SourceType, muted: bool) -> AnyElement {
+    let c = if muted { rgb(TEXT_MUTED) } else { src_dot(t) };
         match t {
             SourceType::Camera => Icon::empty().path("icons/camera.svg").text_color(c).size(px(15.0)).into_any_element(),
             SourceType::Screen => Icon::empty().path("icons/monitor.svg").text_color(c).size(px(15.0)).into_any_element(),
@@ -543,6 +543,7 @@ impl PcpushApp {
         let mut infos: Vec<(String, AudioKind, String)> = Vec::new();
         if let Some(sc) = self.scenes.iter().find(|s| s.id == self.active_scene_id) {
             for s in &sc.sources {
+                if !s.visible { continue; }
                 if let Some(kind) = kind_of_source_type(s.source_type) {
                     let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
                     infos.push((s.id.clone(), kind, p.device));
@@ -1260,7 +1261,6 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                 let rename_ent = app.rename_ent.clone();
                 srcs.iter().map(|s| {
                     let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone(); let id_r = s.id.clone();
-                    let id_g = s.id.clone();
                     let nm = s.name.clone(); let vis = s.visible; let lk = s.locked;
                     let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
                     let renaming = app.renaming_source_id.as_deref() == Some(s.id.as_str());
@@ -1276,8 +1276,8 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                             a.active_source_id = Some(id_r.clone());
                             cx.notify();
                         }))
-                        .child(src_type_icon(&s.source_type))
-                        .when(is_audio, |w| w.child(mini_audio_meter(lvl)))
+                        .child(src_type_icon(&s.source_type, !vis))
+                        .when(is_audio, |w| w.child(mini_audio_meter(if vis { lvl } else { None })))
                         .child(div().flex_1().child(
                             if renaming {
                                 Input::new(rename_ent.as_ref().unwrap()).into_any_element()
@@ -1299,15 +1299,13 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                 .child(Icon::new(if vis { IconName::Eye } else { IconName::EyeOff }).text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
+                        )
+                        .when(!is_audio, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                 .child(Icon::empty().path(if lk { "icons/lock.svg" } else { "icons/unlock.svg" }).text_color(rgb(if lk { ACCENT } else { TEXT_MUTED })).size(px(14.0)))
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_lock(&id_l, cx))))
-                            .when(is_audio, |w| w.child(
-                                div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                                    .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_MUTED)).size(px(14.0)))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |_a, _e, _w, cx| { let weak = cx.entity().downgrade(); open_audio_props_window(cx, weak, id_g.clone()); }))
-                            )))
+                        )
                         .into_any_element()
                 }).collect()
             }))
