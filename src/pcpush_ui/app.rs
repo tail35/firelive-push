@@ -1298,7 +1298,11 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                         .when(!renaming, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                                .child(Icon::new(if vis { IconName::Eye } else { IconName::EyeOff }).text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
+                                .child(if is_audio {
+                                    Icon::empty().path(if vis { "icons/ear.svg" } else { "icons/ear-off.svg" })
+                                } else {
+                                    Icon::new(if vis { IconName::Eye } else { IconName::EyeOff })
+                                }.text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
                         )
                         .when(!is_audio, |w| w
