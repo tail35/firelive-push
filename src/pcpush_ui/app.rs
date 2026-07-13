@@ -1277,14 +1277,15 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                             cx.notify();
                         }))
                         .child(src_type_icon(&s.source_type, !vis))
-                        .when(is_audio, |w| w.child(mini_audio_meter(if vis { lvl } else { None })))
-                        .child(div().flex_1().child(
+                        .child(div().child(
                             if renaming {
                                 Input::new(rename_ent.as_ref().unwrap()).into_any_element()
                             } else {
                                 div().child(nm).into_any_element()
                             }
                         ))
+                        .when(is_audio, |w| w.child(mini_audio_meter(if vis { lvl } else { None })))
+                        .child(div().flex_1())
                         .when(renaming, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
                                 .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
