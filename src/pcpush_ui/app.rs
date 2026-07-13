@@ -1299,7 +1299,7 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                 .child(if is_audio {
-                                    Icon::empty().path(if vis { "icons/ear.svg" } else { "icons/ear-off.svg" })
+                                    Icon::empty().path(if vis { "icons/audio-on.svg" } else { "icons/audio-off.svg" })
                                 } else {
                                     Icon::new(if vis { IconName::Eye } else { IconName::EyeOff })
                                 }.text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))

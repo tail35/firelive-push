@@ -25,9 +25,9 @@ const VOLUME2_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" 
 const LAYERS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>"#;
 // 窗口采集图标（gpui-component 自带图标集无 window）。currentColor 随主题着色。
 const WINDOW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M3 9h18"/><path d="M7 6.5h.01"/><path d="M9.5 6.5h.01"/></svg>"#;
-// 音频源可见性图标：耳朵 = 在监听，耳朵+斜杠 = 停止监听（替代画布源的 Eye/EyeOff 隐喻）。
-const EAR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 1.6-.3 2.6-1 3.5-.7.9-1.5 1.5-2 2.5-1 1.7-1 3-1 4.5a2 2 0 1 1-4 0"/><path d="M15 8.5a3.5 3.5 0 1 1-7 0"/></svg>"#;
-const EAR_OFF_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 1.6-.3 2.6-1 3.5-.7.9-1.5 1.5-2 2.5-1 1.7-1 3-1 4.5a2 2 0 1 1-4 0"/><path d="M15 8.5a3.5 3.5 0 1 1-7 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg>"#;
+// 音频源可见性图标：声波 = 在发声，声波+斜杠 = 静音（替代画布源的 Eye/EyeOff 隐喻）。
+const AUDIO_ON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M9 8a4 4 0 0 1 0 8"/><path d="M12.5 5.5a8 8 0 0 1 0 13"/></svg>"#;
+const AUDIO_OFF_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M9 8a4 4 0 0 1 0 8"/><path d="M12.5 5.5a8 8 0 0 1 0 13"/><line x1="3" y1="3" x2="20" y2="20"/></svg>"#;
 
 /// 包装 gpui-component 的资产源，额外提供 lock / unlock / camera / monitor / 音频源耳朵 及菜单用图标（不修改 git 依赖）。
 struct FirepushAssets;
@@ -47,8 +47,8 @@ impl AssetSource for FirepushAssets {
             "icons/volume-2.svg" => Ok(Some(Cow::Borrowed(VOLUME2_SVG.as_bytes()))),
             "icons/layers.svg" => Ok(Some(Cow::Borrowed(LAYERS_SVG.as_bytes()))),
             "icons/window.svg" => Ok(Some(Cow::Borrowed(WINDOW_SVG.as_bytes()))),
-            "icons/ear.svg" => Ok(Some(Cow::Borrowed(EAR_SVG.as_bytes()))),
-            "icons/ear-off.svg" => Ok(Some(Cow::Borrowed(EAR_OFF_SVG.as_bytes()))),
+            "icons/audio-on.svg" => Ok(Some(Cow::Borrowed(AUDIO_ON_SVG.as_bytes()))),
+            "icons/audio-off.svg" => Ok(Some(Cow::Borrowed(AUDIO_OFF_SVG.as_bytes()))),
             _ => BaseAssets.load(path),
         }
     }
