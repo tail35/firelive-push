@@ -267,6 +267,28 @@ impl Default for ScreenProps {
     }
 }
 
+/// 音频源属性（麦克风 / 系统声音共用）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioProps {
+    /// 设备名，空字符串表示「系统默认设备」
+    pub device: String,
+    /// 音量百分比 0..100
+    pub volume: f32,
+    /// 是否开启降噪
+    pub denoise: bool,
+}
+
+impl Default for AudioProps {
+    fn default() -> Self {
+        Self {
+            device: String::new(),
+            volume: 100.0,
+            denoise: true,
+        }
+    }
+}
+
 /// 源类型
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

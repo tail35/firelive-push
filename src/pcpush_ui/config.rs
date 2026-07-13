@@ -12,7 +12,6 @@ fn def_right_width() -> f32 { 300.0 }
 fn def_bottom_height() -> f32 { 180.0 }
 fn def_scene_w() -> f32 { 180.0 }
 fn def_source_w() -> f32 { 200.0 }
-fn def_mixer_w() -> f32 { 160.0 }
 fn def_control_w() -> f32 { 140.0 }
 
 /// 登录会话（持久化到 appdata/firepush/config/login.json）
@@ -30,7 +29,6 @@ pub struct Session {
     #[serde(default = "def_bottom_height")] pub bottom_height: f32,
     #[serde(default = "def_scene_w")] pub scene_w: f32,
     #[serde(default = "def_source_w")] pub source_w: f32,
-    #[serde(default = "def_mixer_w")] pub mixer_w: f32,
     #[serde(default = "def_control_w")] pub control_w: f32,
 }
 
@@ -48,7 +46,6 @@ impl Default for Session {
             bottom_height: def_bottom_height(),
             scene_w: def_scene_w(),
             source_w: def_source_w(),
-            mixer_w: def_mixer_w(),
             control_w: def_control_w(),
         }
     }

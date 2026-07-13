@@ -19,7 +19,6 @@ fn save_session_keep_layout(mut s: super::config::Session) {
         s.bottom_height = old.bottom_height;
         s.scene_w = old.scene_w;
         s.source_w = old.source_w;
-        s.mixer_w = old.mixer_w;
         s.control_w = old.control_w;
     }
     super::config::save_session(&s);

@@ -3,6 +3,8 @@
 pub mod error;
 pub mod traits;
 pub mod capture;
+/// 实时音频电平监控（源面板迷你条 + 设置弹窗全量程电平表的数据源；仅采集不编码）
+pub mod audio_level;
 #[cfg(feature = "live")]
 pub mod encoder;
 #[cfg(feature = "live")]

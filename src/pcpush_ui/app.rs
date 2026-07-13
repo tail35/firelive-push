@@ -10,6 +10,8 @@ use super::types::*;
 use super::dialogs::*;
 use super::config::{load_session, save_session};
 use super::source_props::open_source_props_window;
+use super::audio_props::open_audio_props_window;
+use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
 use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
@@ -20,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
 #[derive(Clone, Copy, PartialEq)]
-enum DragKind { Chat, Bottom, Scene, Source, Mixer, Control }
+enum DragKind { Chat, Bottom, Scene, Source, Control }
 
 /// 预览区源拖动值（on_drag 携带）
 #[derive(Clone)]
@@ -184,7 +186,7 @@ impl ScreenPreview {
 fn arm_cam_poll(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
     window.on_next_frame(move |window, mcx| {
         if let Some(app) = weak.upgrade() {
-            app.update(mcx, |app, cx| { app.poll_cameras(cx); });
+            app.update(mcx, |app, cx| { app.poll_cameras(cx); app.poll_audio(cx); });
             arm_cam_poll(window, weak.clone());
         }
     });
@@ -213,7 +215,6 @@ fn arm_drag(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
                         DragKind::Bottom => (start_size - delta).clamp(140.0, 400.0),
                         DragKind::Scene => (start_size + delta).clamp(120.0, 360.0),
                         DragKind::Source => (start_size + delta).clamp(140.0, 480.0),
-                        DragKind::Mixer => (start_size + delta).clamp(120.0, 300.0),
                         DragKind::Control => (start_size + delta).clamp(100.0, 280.0),
                     };
                     match kk {
@@ -221,7 +222,6 @@ fn arm_drag(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
                         DragKind::Bottom => app.bottom_height = next,
                         DragKind::Scene => app.scene_w = next,
                         DragKind::Source => app.source_w = next,
-                        DragKind::Mixer => app.mixer_w = next,
                         DragKind::Control => app.control_w = next,
                     }
                     cx.notify();
@@ -295,11 +295,13 @@ fn src_dot(t: &SourceType) -> Rgba {
 /// 源类型左侧图标：摄像头/屏幕采集用语义图标（随类型色着色），其余类型保留彩色圆点兜底。
 fn src_type_icon(t: &SourceType) -> AnyElement {
     let c = src_dot(t);
-    match t {
-        SourceType::Camera => Icon::empty().path("icons/camera.svg").text_color(c).size(px(15.0)).into_any_element(),
-        SourceType::Screen => Icon::empty().path("icons/monitor.svg").text_color(c).size(px(15.0)).into_any_element(),
-        _ => div().w(px(10.0)).h(px(10.0)).rounded_sm().bg(c).flex_shrink_0().into_any_element(),
-    }
+        match t {
+            SourceType::Camera => Icon::empty().path("icons/camera.svg").text_color(c).size(px(15.0)).into_any_element(),
+            SourceType::Screen => Icon::empty().path("icons/monitor.svg").text_color(c).size(px(15.0)).into_any_element(),
+            SourceType::Mic => Icon::empty().path("icons/mic.svg").text_color(c).size(px(15.0)).into_any_element(),
+            SourceType::SystemAudio => Icon::empty().path("icons/volume-2.svg").text_color(c).size(px(15.0)).into_any_element(),
+            _ => div().w(px(10.0)).h(px(10.0)).rounded_sm().bg(c).flex_shrink_0().into_any_element(),
+        }
 }
 
 /// 菜单里每个源类型对应的图标（全部用语义图标，含 gpui-component 自带与补充 SVG）。
@@ -347,7 +349,7 @@ fn default_src(t: &SourceType, n: usize) -> (String, u32, u32) {
 // ════════════ STATE ════════════
 pub struct PcpushApp {
     right_width: f32, bottom_height: f32,
-    scene_w: f32, source_w: f32, mixer_w: f32, control_w: f32,
+    scene_w: f32, source_w: f32, control_w: f32,
     drag: Option<(DragKind, f32, f32)>,
     pub is_streaming: bool, pub is_recording: bool,
     pub is_logged_in: bool, pub user_name: String,
@@ -376,6 +378,8 @@ pub struct PcpushApp {
     cam_previews: HashMap<String, CamPreview>,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
+    /// 音频源实时监控：source_id → AudioMonitor（cpal 后台流，持续写入电平）
+    audio_monitors: HashMap<String, AudioMonitor>,
     /// cam 轮询是否已 armed（render 首次触发）
     cam_armed: bool,
 }
@@ -389,8 +393,8 @@ impl PcpushApp {
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
         let session = load_session();
         let layout = session.as_ref().map(|s| {
-            (s.right_width, s.bottom_height, s.scene_w, s.source_w, s.mixer_w, s.control_w)
-        }).unwrap_or((RIGHT_W, BOTTOMBAR_H, 180.0, 200.0, 160.0, 140.0));
+            (s.right_width, s.bottom_height, s.scene_w, s.source_w, s.control_w)
+        }).unwrap_or((RIGHT_W, BOTTOMBAR_H, 180.0, 200.0, 140.0));
         let (is_logged_in, user_name, account, token, active_room, push_urls, push_env) = match &session {
             Some(s) => (
                 s.status,
@@ -405,7 +409,7 @@ impl PcpushApp {
         };
         Self {
             right_width: layout.0, bottom_height: layout.1,
-            scene_w: layout.2, source_w: layout.3, mixer_w: layout.4, control_w: layout.5,
+            scene_w: layout.2, source_w: layout.3, control_w: layout.4,
             drag: None,
             is_streaming: false, is_recording: false,
             is_logged_in, user_name,
@@ -415,8 +419,10 @@ impl PcpushApp {
             scenes: vec![
                 PcpushScene { id: "s1".into(), name: "场景 1".into(), sources: vec![
                     PcpushSource { id: "src1".into(), name: "摄像头".into(), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null },
-                    PcpushSource { id: "src2".into(), name: "屏幕采集".into(), source_type: SourceType::Screen, visible: true, locked: true, x: 0.0, y: 0.0, width: 1920, height: 1080, config: serde_json::Value::Null },
-                ]},
+                PcpushSource { id: "src2".into(), name: "屏幕采集".into(), source_type: SourceType::Screen, visible: true, locked: true, x: 0.0, y: 0.0, width: 1920, height: 1080, config: serde_json::Value::Null },
+                PcpushSource { id: "src3".into(), name: "麦克风".into(), source_type: SourceType::Mic, visible: true, locked: false, x: 0.0, y: 0.0, width: 320, height: 80, config: serde_json::to_value(AudioProps::default()).unwrap_or(serde_json::Value::Null) },
+                PcpushSource { id: "src4".into(), name: "系统声音".into(), source_type: SourceType::SystemAudio, visible: true, locked: false, x: 0.0, y: 0.0, width: 320, height: 80, config: serde_json::to_value(AudioProps::default()).unwrap_or(serde_json::Value::Null) },
+            ]},
                 PcpushScene { id: "s2".into(), name: "场景 2".into(), sources: vec![] },
             ],
             active_scene_id: "s1".into(), active_source_id: Some("src1".into()),
@@ -437,6 +443,7 @@ impl PcpushApp {
             drag_state: None,
             cam_previews: HashMap::new(),
             screen_previews: HashMap::new(),
+            audio_monitors: HashMap::new(),
             cam_armed: false,
         }
     }
@@ -529,6 +536,64 @@ impl PcpushApp {
         }
         if dirty { cx.notify(); }
     }
+
+    /// 轮询活动场景的音频源：为 Mic/SystemAudio 源 spawn/retain 后台电平监控，移除已删源。
+    /// 只要有监控在跑就持续 notify，让源面板迷你条与设置弹窗电平表保持「一闪一闪」。
+    fn poll_audio(&mut self, cx: &mut Context<Self>) {
+        let mut infos: Vec<(String, AudioKind, String)> = Vec::new();
+        if let Some(sc) = self.scenes.iter().find(|s| s.id == self.active_scene_id) {
+            for s in &sc.sources {
+                if let Some(kind) = kind_of_source_type(s.source_type) {
+                    let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    infos.push((s.id.clone(), kind, p.device));
+                }
+            }
+        }
+        let live: std::collections::HashSet<String> = infos.iter().map(|(id, _, _)| id.clone()).collect();
+        for (id, kind, dev) in &infos {
+            if !self.audio_monitors.contains_key(id) {
+                self.restart_audio_monitor(id, *kind, dev);
+            }
+        }
+        self.audio_monitors.retain(|id, _| live.contains(id));
+        if !self.audio_monitors.is_empty() {
+            cx.notify();
+        }
+    }
+
+    /// 停止旧的、启动一路新的音频监控（换设备时调用）。
+    fn restart_audio_monitor(&mut self, id: &str, kind: AudioKind, device: &str) {
+        self.audio_monitors.remove(id);
+        match AudioMonitor::start(kind, device) {
+            Some(m) => { self.audio_monitors.insert(id.to_string(), m); }
+            None => log::warn!("[audio] 无法启动监控 id={id} kind={kind:?} device={device:?}"),
+        }
+    }
+
+    /// 读取某音频源的实时电平快照（无监控时返回 None）。
+    pub fn audio_level_of(&self, id: &str) -> Option<AudioLevel> {
+        self.audio_monitors.get(id).map(|m| m.level())
+    }
+
+    /// 写回音频源属性（名称 + AudioProps）并据设备变化重启监控。
+    pub fn apply_audio_props(&mut self, id: &str, name: String, props: AudioProps) {
+        for sc in &mut self.scenes {
+            for s in &mut sc.sources {
+                if s.id == id {
+                    s.name = name.clone();
+                    s.config = serde_json::to_value(&props).unwrap_or(serde_json::Value::Null);
+                }
+            }
+        }
+        if let Some(sc) = self.scenes.iter().find(|s| s.id == self.active_scene_id) {
+            if let Some(s) = sc.sources.iter().find(|s| s.id == id) {
+                if let Some(kind) = kind_of_source_type(s.source_type) {
+                    self.restart_audio_monitor(id, kind, &props.device);
+                }
+            }
+        }
+    }
+
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
         for sc in &mut self.scenes {
             if sc.id == self.active_scene_id {
@@ -540,6 +605,7 @@ impl PcpushApp {
                 let config = match t {
                     SourceType::Camera => serde_json::to_value(CameraProps::default()).unwrap_or(serde_json::Value::Null),
                     SourceType::Image => serde_json::to_value(ImageProps::default()).unwrap_or(serde_json::Value::Null),
+                    SourceType::Mic | SourceType::SystemAudio => serde_json::to_value(AudioProps::default()).unwrap_or(serde_json::Value::Null),
                     _ => serde_json::Value::Null,
                 };
                 sc.sources.push(PcpushSource { id: id.clone(), name, source_type: t, visible: true, locked: false, x, y, width: w, height: h, config });
@@ -661,7 +727,6 @@ impl PcpushApp {
         s.bottom_height = self.bottom_height;
         s.scene_w = self.scene_w;
         s.source_w = self.source_w;
-        s.mixer_w = self.mixer_w;
         s.control_w = self.control_w;
         save_session(&s);
     }
@@ -958,7 +1023,6 @@ fn divider(kind: DragKind, cx: &mut Context<PcpushApp>) -> impl IntoElement {
         DragKind::Bottom => "div-bottom",
         DragKind::Scene => "div-scene",
         DragKind::Source => "div-source",
-        DragKind::Mixer => "div-mixer",
         DragKind::Control => "div-control",
     };
     let row = kind == DragKind::Bottom;
@@ -977,7 +1041,6 @@ fn divider(kind: DragKind, cx: &mut Context<PcpushApp>) -> impl IntoElement {
                 DragKind::Bottom => a.bottom_height,
                 DragKind::Scene => a.scene_w,
                 DragKind::Source => a.source_w,
-                DragKind::Mixer => a.mixer_w,
                 DragKind::Control => a.control_w,
             };
             a.drag = Some((kind, sc, size));
@@ -997,8 +1060,6 @@ fn bottom_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElem
         .child(divider(DragKind::Scene, cx))
         .child(source_panel(app, cx))
         .child(divider(DragKind::Source, cx))
-        .child(mixer_panel(app, cx))
-        .child(divider(DragKind::Mixer, cx))
         .child(control_panel(app, cx))
         .child(divider(DragKind::Control, cx))
 }
@@ -1098,9 +1159,19 @@ fn ctx_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElemen
                         .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
                         .child(div().text_xs().child("设置"))
                         .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, w, cx| {
-                            let id = app.ctx_menu.as_ref().map(|c| c.source_id.clone());
+                            let (id, is_audio) = match app.ctx_menu.as_ref() {
+                                Some(c) => {
+                                    let t = app.read_source(&c.source_id).map(|r| r.0);
+                                    (Some(c.source_id.clone()), t.map_or(false, |t| kind_of_source_type(t).is_some()))
+                                }
+                                None => (None, false),
+                            };
                             app.ctx_menu = None;
-                            if let Some(id) = id { let weak = cx.entity().downgrade(); open_source_props_window(cx, weak, id); }
+                            if let Some(id) = id {
+                                let weak = cx.entity().downgrade();
+                                if is_audio { open_audio_props_window(cx, weak, id); }
+                                else { open_source_props_window(cx, weak, id); }
+                            }
                             cx.notify();
                         })))
                     .child(div().h(px(1.0)).my(px(2.0)).mx(px(4.0)).bg(rgb(BORDER)))
@@ -1189,9 +1260,12 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                 let rename_ent = app.rename_ent.clone();
                 srcs.iter().map(|s| {
                     let id_v = s.id.clone(); let id_l = s.id.clone(); let id_a = s.id.clone(); let id_r = s.id.clone();
+                    let id_g = s.id.clone();
                     let nm = s.name.clone(); let vis = s.visible; let lk = s.locked;
                     let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
                     let renaming = app.renaming_source_id.as_deref() == Some(s.id.as_str());
+                    let is_audio = kind_of_source_type(s.source_type).is_some();
+                    let lvl = app.audio_level_of(&s.id);
                     div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
                         .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
                         .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
@@ -1203,6 +1277,7 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                             cx.notify();
                         }))
                         .child(src_type_icon(&s.source_type))
+                        .when(is_audio, |w| w.child(mini_audio_meter(lvl)))
                         .child(div().flex_1().child(
                             if renaming {
                                 Input::new(rename_ent.as_ref().unwrap()).into_any_element()
@@ -1227,7 +1302,12 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                 .child(Icon::empty().path(if lk { "icons/lock.svg" } else { "icons/unlock.svg" }).text_color(rgb(if lk { ACCENT } else { TEXT_MUTED })).size(px(14.0)))
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_lock(&id_l, cx)))))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_lock(&id_l, cx))))
+                            .when(is_audio, |w| w.child(
+                                div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                    .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_MUTED)).size(px(14.0)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |_a, _e, _w, cx| { let weak = cx.entity().downgrade(); open_audio_props_window(cx, weak, id_g.clone()); }))
+                            )))
                         .into_any_element()
                 }).collect()
             }))
@@ -1264,21 +1344,20 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
         })
 }
 
-fn mixer_panel(app: &mut PcpushApp, _cx: &mut Context<PcpushApp>) -> impl IntoElement {
-    div().w(px(app.mixer_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
-        .child(panel_header("混音器"))
-        .child(div().flex_1().flex().flex_row().gap(px(12.0)).p(px(12.0)).items_end()
-            .child(mixer_chan("🎤", 65.0)).child(mixer_chan("🔊", 45.0)))
-}
-fn mixer_chan(label: &str, lv: f32) -> impl IntoElement {
-    let cc = if lv > 80.0 { rgb(BG_DANGER) } else if lv > 60.0 { rgb(BG_WARNING) } else { rgb(BG_SUCCESS) };
-    div().flex().flex_col().items_center().gap(px(4.0)).flex_1()
-        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(label.to_string()))
-        .child(div().w(px(20.0)).h(px(60.0)).bg(rgb(BG_ACTIVE)).rounded_sm().overflow_hidden().flex().flex_col().justify_end()
-            .child(div().w_full().h(px(lv * 0.6)).bg(cc).rounded_sm()))
-        .child(div().w(px(26.0)).h(px(26.0)).flex().items_center().justify_center().rounded_sm()
-            .bg(rgb(BG_INPUT)).border_1().border_color(rgb(BORDER)).text_color(rgb(TEXT_SECONDARY))
-            .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_SECONDARY)).size(px(14.0))))
+/// 源面板音频行旁的迷你电平条：按峰值 dB 填充，颜色随电平变化（绿→黄→红），常驻感知「在采/采多响」。
+fn mini_audio_meter(level: Option<AudioLevel>) -> AnyElement {
+    let peak = level.map(|l| l.peak_norm()).unwrap_or(0.0);
+    let peak_db = level.map(|l| l.peak_db).unwrap_or(-60.0);
+    let col = if peak_db >= 0.0 {
+        rgb(BG_DANGER)
+    } else if peak_db >= -12.0 {
+        rgb(BG_WARNING)
+    } else {
+        rgb(BG_SUCCESS)
+    };
+    div().w(px(46.0)).h(px(10.0)).rounded_sm().bg(rgb(BG_ACTIVE)).overflow_hidden().flex().items_center()
+        .child(div().h_full().w(relative(peak)).bg(col))
+        .into_any_element()
 }
 
 fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
