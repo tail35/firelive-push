@@ -6,7 +6,7 @@
 //! 只要常驻一条输入流，音频引擎高频 signal 就频繁抢占主线程，在本机/声卡驱动组合下
 //! 表现为「双核占满、UI 分隔线拖不动」。无论常驻还是脉冲式（反复 build 流）都治不了。
 //!
-//! **改用原生 WASAPI 共享模式轮询 + 普通优先级线程**：捕获线程无数据时 `sleep(5ms)`，
+//! **改用原生 WASAPI 共享模式轮询 + 普通优先级线程**：捕获线程无数据时 `sleep(10ms)`，
 //! 有数据才计算 RMS/Peak；普通优先级不抢主线程 → CPU 占用趋近于 0（与 OBS 一致），
 //! 电平条照常跳动，老师推流前可自检麦克风/扬声器。系统声音用
 //! `AUDCLNT_STREAMFLAGS_LOOPBACK` 抓默认渲染端点（原生支持，无需 Stereo Mix）。
@@ -103,7 +103,7 @@ mod imp {
             let mix: *mut WAVEFORMATEX = client.GetMixFormat().ok()?;
             let (channels, bytes_per_sample, is_float) = parse_format(mix);
             // 采用标准「共享模式轮询」捕获（不依赖 EVENTCALLBACK / 自建事件），
-            // 捕获线程在无数据时 sleep 5ms，CPU 趋近 0，电平条照常跳动。
+            // 捕获线程在无数据时 sleep 10ms，CPU 趋近 0，电平条照常跳动。
             let mut flags: u32 = 0;
             if loopback {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
@@ -197,8 +197,8 @@ mod imp {
                 }
                 capture.0.ReleaseBuffer(frames).ok();
             } else {
-                // 无数据时空等待，避免忙轮询占满 CPU（≈200 次/秒唤醒，开销可忽略）
-                thread::sleep(Duration::from_millis(5));
+                // 无数据时空等待，避免忙轮询占满 CPU（≈100 次/秒唤醒，开销可忽略）
+                thread::sleep(Duration::from_millis(10));
             }
             // 每 ~30ms 刷新一次共享电平，避免过于频繁锁 Mutex
             if last_flush.elapsed() >= Duration::from_millis(30) {

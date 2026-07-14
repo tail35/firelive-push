@@ -13,6 +13,7 @@ use super::config::{load_session, save_session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
+use crate::pcpush_ui::audio_meter::AudioMeterView;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
@@ -20,6 +21,7 @@ use crate::streaming::VideoFrame;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
+use std::time::Duration;
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
 #[derive(Clone, Copy, PartialEq)]
@@ -183,14 +185,40 @@ impl ScreenPreview {
     }
 }
 
-/// 摄像头帧轮询：每帧 on_next_frame 调用，取最新帧并 notify 刷新。
-fn arm_cam_poll(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
-    window.on_next_frame(move |window, mcx| {
-        if let Some(app) = weak.upgrade() {
-            app.update(mcx, |app, cx| { app.poll_cameras(cx); app.poll_audio(cx); });
-            arm_cam_poll(window, weak.clone());
+/// 单一低频后台心跳（~30fps 定时器，由 `PcpushApp::new` 启动一次）：
+/// - 摄像头 / 屏幕采集：仅当存在活跃采集源时才轮询取帧（有新帧才 notify 重绘）；
+/// - 音频监控生命周期编排：4Hz 足矣，且**绝不对根 app 调 notify**（电平表由各自独立实体自驱）；
+/// - 实时 CPU 采样：1Hz 才 notify 一次刷新左上角读数。
+///
+/// 关键：不使用 `on_next_frame` 永续帧循环（那会强制整窗以刷新率 60fps 永不停、每帧做一遍轮询工作），
+/// 改用 `smol::Timer` 低速定时器。无摄像头、电平静默时，除 1Hz 一次极轻的整窗重绘外，主线程近乎空闲，
+/// 这是把 CPU 从 10%+ 压到 5% 内的核心改动（对齐 OBS：电平/预览持续跳动但整机占用 < 5%）。
+fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
+    let weak = cx.entity().downgrade();
+    cx.spawn(async move |_this, cx| {
+        let mut tick: u32 = 0;
+        loop {
+            smol::Timer::after(Duration::from_millis(33)).await;
+            let Some(app) = weak.upgrade() else { break };
+            tick += 1;
+            let _ = app.update(cx, |app, cx| {
+                // 摄像头 / 屏幕预览：仅活跃时轮询；无新帧不 notify（不重绘）。
+                if !app.cam_previews.is_empty() || !app.screen_previews.is_empty() {
+                    app.poll_cameras(cx);
+                }
+                // 音频监控启停 / 音量同步：低频足够，不触发整窗重绘。
+                if tick % 8 == 0 {
+                    app.poll_audio(cx);
+                    app.sample_cpu();
+                    // 1Hz 刷新左上角 CPU 读数（整窗重绘一次，开销可忽略）。
+                    if tick % 30 == 0 {
+                        cx.notify();
+                    }
+                }
+            });
         }
-    });
+    })
+    .detach();
 }
 
 /// 拖拽监听的“单一真相”注册点。
@@ -392,14 +420,12 @@ pub struct PcpushApp {
     audio_sliders: HashMap<String, Entity<SliderState>>,
     /// 混音器通道三点菜单浮层（重命名 / 滤镜 / 设置）。
     audio_menu: Option<CtxMenuState>,
-    /// 每路电平表上一帧的「指纹」，用于判断是否需要重绘（避免空闲时每帧 notify 卡死拖拽）。
-    audio_meter_sig: HashMap<String, u64>,
-    /// 上次因电平变化 notify 的时刻；用于时间闸门，把重绘频率压到 ≤25fps。
-    audio_meter_t0: std::time::Instant,
+    /// 每路通道的电平表独立实体（自驱刷新，只重绘自身，不触发整窗重绘）。
+    audio_meter_views: HashMap<String, Entity<AudioMeterView>>,
+    /// CPU 采样状态（仅用于左上角实时 CPU% 显示，方便核对功耗优化效果）。
+    cpu_last: Option<(i64, std::time::Instant)>,
     /// 混音器面板宽度（固定，不随 divider 拖动 / 不持久化）。
     mixer_w: f32,
-    /// cam 轮询是否已 armed（render 首次触发）
-    cam_armed: bool,
 }
 
 impl PcpushApp {
@@ -408,7 +434,7 @@ impl PcpushApp {
         self.chat_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder("输入弹幕...").submit_on_enter(true)));
     }
 
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = load_session();
         let layout = session.as_ref().map(|s| {
             (s.right_width, s.bottom_height, s.scene_w, s.source_w, s.control_w)
@@ -425,7 +451,7 @@ impl PcpushApp {
             ),
             None => (false, String::new(), String::new(), String::new(), None, PushUrls::default(), "production".into()),
         };
-        Self {
+        let app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
             scene_w: layout.2, source_w: layout.3, control_w: layout.4,
             drag: None,
@@ -467,11 +493,15 @@ impl PcpushApp {
             ],
             audio_sliders: HashMap::new(),
             audio_menu: None,
-            audio_meter_sig: HashMap::new(),
-            audio_meter_t0: std::time::Instant::now(),
+            audio_meter_views: HashMap::new(),
+            cpu_last: None,
             mixer_w: 240.0,
-            cam_armed: false,
-        }
+        };
+
+        // 启动单一低频后台心跳（摄像头取帧 + 音频监控编排 + CPU 采样）。
+        spawn_background_tick(cx);
+
+        app_self
     }
 
     fn toggle_stream(&mut self, _cx: &mut Context<Self>) { self.is_streaming = !self.is_streaming; _cx.notify(); }
@@ -611,35 +641,17 @@ impl PcpushApp {
         for (id, v) in vols {
             self.set_audio_volume(&id, v);
         }
-        // 电平表刷新：受控 notify（关键，避免拖拽卡死）
-        // ───────────────────────────────────────────────────────────────
-        // 1) 量化到 20 段 + 迟滞 2 段：背景噪声的微小抖动不算「变化」；
-        // 2) 时间闸门：距上次重绘 ≥40ms（≤25fps）才允许 notify；
-        // 3) 拖拽中（drag.is_some）彻底冻结电平表重绘，把主线程让给分隔线拖拽。
-        // 效果：空闲（电平恒定）→ 0 重绘、CPU 空闲、分隔线可拖；
-        //       有声音 → ≤25fps 重绘（与摄像头同量级，HEAD 下可拖），电平条照常跳动。
-        let mut changed = false;
-        let mut sigs: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-        let quant = |v: f32| (v.clamp(0.0, 1.0) * 20.0).round() as u32;
+        // 电平表刷新：不再由根 app 每帧 notify 重绘整窗。改为把共享电平句柄注入各通道的
+        // 独立 AudioMeterView 实体，由实体内部低速定时器自驱刷新（仅重绘自身那一小块）。
+        // 因此这里完全不调用 cx.notify()——主线程/整窗可在无交互时彻底空闲。
         for id in &live {
-            let muted = self.audio_is_muted(id);
-            let lvl = if muted { None } else { self.audio_level_of(id) };
-            let peak = lvl.map(|l| l.peak_norm()).unwrap_or(0.0);
-            let hold = lvl.map(|l| l.peak_hold_norm()).unwrap_or(0.0);
-            let cur = (quant(peak) as u64) | ((quant(hold) as u64) << 32);
-            let last = self.audio_meter_sig.get(id).copied().unwrap_or(cur);
-            if (cur != last) && ((cur as i64 - last as i64).abs() >= 2) {
-                changed = true;
+            if let (Some(m), Some(e)) = (self.audio_monitors.get(id), self.audio_meter_views.get(id)) {
+                let arc = m.level_arc();
+                e.update(cx, |v, _| v.set_level(arc));
             }
-            sigs.insert(id.clone(), cur);
         }
-        // 始终记录最新指纹（用于下一帧比较）；仅满足条件才真正 notify。
-        self.audio_meter_sig = sigs;
-        let elapsed = self.audio_meter_t0.elapsed().as_millis() as u64;
-        if changed && self.drag.is_none() && elapsed >= 40 {
-            self.audio_meter_t0 = std::time::Instant::now();
-            cx.notify();
-        }
+        // 清理已删除通道的电平表实体；drop 后其自驱任务会因 weak 升级失败而自动退出。
+        self.audio_meter_views.retain(|id, _| live.contains(id));
     }
 
     /// 混音器：将某通道音量写回数据模型（兼容全局通道与场景音频源）。
@@ -679,6 +691,10 @@ impl PcpushApp {
     fn audio_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
             c.muted = !c.muted;
+            if let Some(e) = self.audio_meter_views.get(id) {
+                let m = c.muted;
+                e.update(cx, |v, _| v.set_muted(m));
+            }
             cx.notify();
             return;
         }
@@ -688,11 +704,45 @@ impl PcpushApp {
                     let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
                     p.muted = !p.muted;
                     s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                    if let Some(e) = self.audio_meter_views.get(id) {
+                        let m = p.muted;
+                        e.update(cx, |v, _| v.set_muted(m));
+                    }
                 }
             }
         }
         cx.notify();
     }
+
+    /// 采样本进程 CPU 占用率（%）写入 `self.cpu`，供左上角实时显示，便于核对功耗优化效果。
+    #[cfg(target_os = "windows")]
+    fn sample_cpu(&mut self) {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut _c = FILETIME::default();
+        let mut _e = FILETIME::default();
+        let mut k = FILETIME::default();
+        let mut u = FILETIME::default();
+        unsafe {
+            if GetProcessTimes(GetCurrentProcess(), &mut _c, &mut _e, &mut k, &mut u).is_ok() {
+                let kt = ((k.dwHighDateTime as i64) << 32) | k.dwLowDateTime as i64;
+                let ut = ((u.dwHighDateTime as i64) << 32) | u.dwLowDateTime as i64;
+                let now_cpu = kt + ut; // 单位 100ns
+                let now = std::time::Instant::now();
+                if let Some((prev_cpu, prev_t)) = self.cpu_last {
+                    let dt_cpu = (now_cpu - prev_cpu) as f64 / 10_000_000.0;
+                    let dt_wall = now.saturating_duration_since(prev_t).as_secs_f64();
+                    if dt_wall > 0.05 {
+                        self.cpu = (dt_cpu / dt_wall * 100.0).clamp(0.0, 100.0);
+                    }
+                }
+                self.cpu_last = Some((now_cpu, now));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn sample_cpu(&mut self) {}
 
     /// 混音器/设置对话框：读取某音频通道的 (名称, 种类, 设备)。
     pub fn audio_meta(&self, id: &str) -> Option<(String, AudioKind, String)> {
@@ -926,10 +976,6 @@ impl PcpushApp {
 impl Render for PcpushApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
-        if !self.cam_armed {
-            self.cam_armed = true;
-            arm_cam_poll(window, cx.weak_entity());
-        }
         let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
         let am_overlay = self.audio_menu.as_ref().map(|cm| audio_menu_overlay(cm, cx));
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
@@ -1563,11 +1609,21 @@ fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
         .child(panel_header("混音器"))
         .child(div().flex_1().overflow_hidden().p(px(6.0)).flex().flex_col().gap(px(6.0))
             .children(rows.into_iter().map(|(id, name, st, muted, _is_global)| {
-                let lvl = app.audio_level_of(&id);
                 let slider = app.audio_sliders.get(&id).cloned();
                 let active = active_id.as_deref() == Some(id.as_str());
                 let renaming = renaming_id.as_deref() == Some(id.as_str());
-                mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), lvl, slider, cx)
+                // 确保该通道的电平表独立实体存在（自驱刷新，只重绘自身，不重绘整窗）
+                if !app.audio_meter_views.contains_key(&id) {
+                    let level_arc = app.audio_monitors.get(&id).map(|m| m.level_arc());
+                    let ent = cx.new(move |cx| {
+                        let v = AudioMeterView::new(level_arc, muted);
+                        AudioMeterView::start(cx);
+                        v
+                    });
+                    app.audio_meter_views.insert(id.clone(), ent);
+                }
+                let meter = app.audio_meter_views.get(&id).cloned().unwrap();
+                mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), meter, slider, cx)
             })))
 }
 
@@ -1582,7 +1638,7 @@ fn mixer_channel(
     active: bool,
     renaming: bool,
     rename_ent: Option<Entity<InputState>>,
-    level: Option<AudioLevel>,
+    meter: Entity<AudioMeterView>,
     slider: Option<Entity<SliderState>>,
     cx: &mut Context<PcpushApp>,
 ) -> AnyElement {
@@ -1613,8 +1669,8 @@ fn mixer_channel(
                     div().overflow_hidden().child(name.to_string()).into_any_element()
                 }))
             .child(dots_button("mixmenu-top", id_menu1, cx)))
-        // ② 分贝电平条
-        .child(mixer_db_meter(if muted { None } else { level }))
+        // ② 分贝电平条（独立实体，自驱刷新，只重绘自身）
+        .child(meter)
         // ③ 静音图标 + 音量滑块 + 三点菜单
         .child(div().flex().items_center().gap(px(6.0))
             .child(div().id(SharedString::from(format!("mixmute-{}", id_mute)))
@@ -1623,26 +1679,6 @@ fn mixer_channel(
                 .child(Icon::empty().path(mute_icon_path).text_color(rgb(mute_col)).size(px(15.0)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.audio_toggle_mute(&id_mute, cx))))
             .child(div().flex_1().min_w(px(0.0)).when_some(slider, |d, s| d.child(Slider::new(&s).horizontal()))))
-        .into_any_element()
-}
-
-/// 混音器通道条的分贝电平条（横向，绿→黄→红分段 + 白色峰值保持线）。
-fn mixer_db_meter(level: Option<AudioLevel>) -> AnyElement {
-    let n: usize = 20;
-    let peak = level.map(|l| l.peak_norm()).unwrap_or(0.0);
-    let peak_hold = level.map(|l| l.peak_hold_norm()).unwrap_or(0.0);
-    let seg = 1.0f32 / n as f32;
-    let segs: Vec<AnyElement> = (0..n).map(|i| {
-        let f = ((i as f32) + 0.5) * seg;
-        let lit = peak >= f;
-        let db_at = -60.0 + f * 60.0;
-        let col = if db_at >= 0.0 { rgb(BG_DANGER) } else if db_at >= -12.0 { rgb(BG_WARNING) } else { rgb(BG_SUCCESS) };
-        div().flex_1().h_full().bg(if lit { col } else { rgb(BG_ACTIVE) }).into_any_element()
-    }).collect();
-    div().relative().w_full().h(px(10.0)).rounded_sm().overflow_hidden().flex().gap(px(1.0)).bg(rgb(BG_PRIMARY))
-        .children(segs)
-        .child(div().absolute().top(px(0.0)).bottom(px(0.0)).left(relative(peak_hold)).w(px(2.0)).bg(rgb(0xffffff))
-            .opacity(if peak_hold > 0.02 { 0.85 } else { 0.0 }))
         .into_any_element()
 }
 
