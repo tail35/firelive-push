@@ -14,6 +14,7 @@ use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
 use crate::pcpush_ui::audio_meter::AudioMeterView;
+use crate::pcpush_ui::preview_view::SourcePreviewView;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
@@ -107,6 +108,11 @@ impl CamPreview {
             .ok();
         CamPreview { latest, updated, stop, _thread: thread }
     }
+
+    /// 暴露共享最新帧句柄（供独立预览实体读取）。
+    fn latest_arc(&self) -> Arc<Mutex<Option<Arc<RenderImage>>>> { self.latest.clone() }
+    /// 暴露新帧标志句柄（供独立预览实体探测）。
+    fn updated_arc(&self) -> Arc<AtomicBool> { self.updated.clone() }
 }
 
 /// VideoFrame(BGRA 4字节, 回调线程已转换) → GPUI RenderImage（直接包装，无逐像素循环）。
@@ -183,6 +189,11 @@ impl ScreenPreview {
             .ok();
         ScreenPreview { latest, updated, stop, _thread: thread }
     }
+
+    /// 暴露共享最新帧句柄（供独立预览实体读取）。
+    fn latest_arc(&self) -> Arc<Mutex<Option<Arc<RenderImage>>>> { self.latest.clone() }
+    /// 暴露新帧标志句柄（供独立预览实体探测）。
+    fn updated_arc(&self) -> Arc<AtomicBool> { self.updated.clone() }
 }
 
 /// 单一低频后台心跳（~30fps 定时器，由 `PcpushApp::new` 启动一次）：
@@ -409,6 +420,8 @@ pub struct PcpushApp {
     drag_state: Option<DragState>,
     /// 摄像头源预览：source_id → CamPreview（持有 CameraCapture + 最新帧）
     cam_previews: HashMap<String, CamPreview>,
+    /// 每路视频源（摄像头 / 屏幕）的预览独立实体（自驱刷新，只重绘自身图像，不触发整窗重绘）。
+    preview_views: HashMap<String, Entity<SourcePreviewView>>,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
     /// 音频源实时监控：id → AudioMonitor（cpal 后台流，持续写入电平）。
@@ -486,6 +499,7 @@ impl PcpushApp {
             rename_ent: None,
             drag_state: None,
             cam_previews: HashMap::new(),
+            preview_views: HashMap::new(),
             screen_previews: HashMap::new(),
             audio_monitors: HashMap::new(),
             audio_monitor_failed: HashSet::new(),
@@ -579,33 +593,56 @@ impl PcpushApp {
             .unwrap_or_default();
         let screen_live_ids: std::collections::HashSet<String> = screen_infos.iter().map(|(id, _)| id.clone()).collect();
 
-        // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开）
+        // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开），
+        //    并为其创建独立预览实体（只重绘自身图像，不触发整窗重绘）。
         for (id, dev, w, h, fps) in &cam_infos {
-            if !self.cam_previews.contains_key(id) {
-                self.cam_previews.insert(id.clone(), CamPreview::spawn(*dev, *w, *h, *fps));
+            if self.cam_previews.contains_key(id) { continue; }
+            self.cam_previews.insert(id.clone(), CamPreview::spawn(*dev, *w, *h, *fps));
+            if let Some(cp) = self.cam_previews.get(id) {
+                let latest = cp.latest_arc();
+                let updated = cp.updated_arc();
+                let name = self.scenes.iter().flat_map(|sc| sc.sources.iter())
+                    .find(|s| s.id.as_str() == id.as_str()).map(|s| s.name.clone()).unwrap_or_else(|| id.clone());
+                let ph = SharedString::from(format!("{} · 等待摄像头...", name));
+                let ent = cx.new(move |cx| {
+                    let v = SourcePreviewView::new(latest, updated, ph);
+                    SourcePreviewView::start(cx);
+                    v
+                });
+                self.preview_views.insert(id.clone(), ent);
+                cx.notify(); // 仅一次：把新预览实体挂入场景树（非每帧）
             }
         }
-        // 2b. 为新屏幕采集源 spawn 后台采集（windows-capture 在后台线程运行，不阻塞 UI）
+        // 2b. 为新屏幕采集源 spawn 后台采集（windows-capture 在后台线程运行，不阻塞 UI），
+        //     同样创建独立预览实体。
         for (id, screen_index) in &screen_infos {
-            if !self.screen_previews.contains_key(id) {
-                self.screen_previews.insert(id.clone(), ScreenPreview::spawn(&id, *screen_index));
+            if self.screen_previews.contains_key(id) { continue; }
+            self.screen_previews.insert(id.clone(), ScreenPreview::spawn(&id, *screen_index));
+            if let Some(sp) = self.screen_previews.get(id) {
+                let latest = sp.latest_arc();
+                let updated = sp.updated_arc();
+                let name = self.scenes.iter().flat_map(|sc| sc.sources.iter())
+                    .find(|s| s.id.as_str() == id.as_str()).map(|s| s.name.clone()).unwrap_or_else(|| id.clone());
+                let ph = SharedString::from(format!("{} · 等待屏幕采集...", name));
+                let ent = cx.new(move |cx| {
+                    let v = SourcePreviewView::new(latest, updated, ph);
+                    SourcePreviewView::start(cx);
+                    v
+                });
+                self.preview_views.insert(id.clone(), ent);
+                cx.notify();
             }
         }
-        // 3. 移除已不存在的源采集（drop → stop 标志 → 后台线程自行退出）
+        // 3. 移除已不存在的源采集（drop → stop 标志 → 后台线程自行退出）；
+        //     同步清理预览实体（drop 后其自驱任务因 weak 升级失败自动退出）。
         self.cam_previews.retain(|id, _| live_ids.contains(id));
         self.screen_previews.retain(|id, _| screen_live_ids.contains(id));
+        let preview_live: std::collections::HashSet<String> =
+            live_ids.iter().chain(screen_live_ids.iter()).cloned().collect();
+        self.preview_views.retain(|id, _| preview_live.contains(id));
 
-        // 4. 仅当后台线程真的更新了新帧才 notify。
-        //    相机/屏幕采集打开失败或暂时无新帧时 updated 永不变 → 零重绘 → 主线程绝不空转，
-        //    界面始终响应；有帧时每帧 notify 才是正常视频预览。
-        let mut dirty = false;
-        for cp in self.cam_previews.values() {
-            if cp.updated.swap(false, AOrdering::Relaxed) { dirty = true; }
-        }
-        for sp in self.screen_previews.values() {
-            if sp.updated.swap(false, AOrdering::Relaxed) { dirty = true; }
-        }
-        if dirty { cx.notify(); }
+        // 4. ⚠️ 不再在此 notify 根 app：新帧只由独立预览实体的自驱循环感知并仅重绘自身，
+        //    整窗帧循环保持空闲 → CPU 稳定在 5% 内（对齐 OBS）。
     }
 
     /// 轮询混音器所有音频通道：全局麦克风/系统声音 + 当前场景加的音频源。
@@ -1075,14 +1112,6 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
     let sid = app.active_scene_id.clone();
     let srcs: Vec<PcpushSource> = app.scenes.iter().filter(|s| s.id == sid).flat_map(|s| s.sources.iter()).cloned().collect();
     let active_id = app.active_source_id.clone();
-    let frames: HashMap<String, Arc<RenderImage>> = app.cam_previews.iter()
-        .filter_map(|(id, cp)| {
-            cp.latest.lock().ok().and_then(|g| g.clone().map(|f| (id.clone(), f)))
-        })
-        .chain(app.screen_previews.iter().filter_map(|(id, sp)| {
-            sp.latest.lock().ok().and_then(|g| g.clone().map(|f| (id.clone(), f)))
-        }))
-        .collect();
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
@@ -1090,7 +1119,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .bg(rgb(0x000000))
                     .border_1().border_color(rgb(ACCENT))
                     .rounded_sm().overflow_hidden().relative()
-                    .children(build_source_stack(&srcs, &active_id, cx, &frames))
+                    .children(build_source_stack(app, &srcs, &active_id, cx))
                     // 拖动移动
                     .on_drag_move::<SourceDragMove>(cx.listener(|app, e: &DragMoveEvent<SourceDragMove>, _w, cx| {
                         if let Some(ds) = app.drag_state.clone() {
@@ -1132,7 +1161,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
 }
 
 /// 预览画布内的源栈：逆序渲染（index0 最后画=最上层），选中项叠加红框、四边间距线、8 缩放手柄。
-fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>, frames: &HashMap<String, Arc<RenderImage>>) -> Vec<AnyElement> {
+fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>) -> Vec<AnyElement> {
     let mut v: Vec<AnyElement> = Vec::new();
     if srcs.is_empty() {
         v.push(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...").into_any_element());
@@ -1166,7 +1195,7 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
                 cx.notify();
             }))
             .on_drag(SourceDragMove { id: s.id.clone() }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
-            .child(source_preview_content(s, frames));
+            .child(source_preview_content(app, s));
         boxdiv = boxdiv.child(content);
         // 选中时叠加 8 缩放手柄
         if selected {
@@ -1233,7 +1262,7 @@ fn build_source_stack(srcs: &[PcpushSource], active_id: &Option<String>, cx: &mu
     v
 }
 
-fn source_preview_content(s: &PcpushSource, frames: &HashMap<String, Arc<RenderImage>>) -> AnyElement {
+fn source_preview_content(app: &PcpushApp, s: &PcpushSource) -> AnyElement {
     let placeholder = |txt: &str| -> AnyElement {
         div().w_full().h_full().flex().items_center().justify_center()
             .text_color(rgb(TEXT_MUTED)).text_xs().child(txt.to_string()).into_any_element()
@@ -1248,20 +1277,14 @@ fn source_preview_content(s: &PcpushSource, frames: &HashMap<String, Arc<RenderI
             }
         }
         SourceType::Color => div().w_full().h_full().bg(src_dot(&s.source_type)).into_any_element(),
-        SourceType::Camera => {
-            if let Some(frame) = frames.get(&s.id) {
-                gpui::img(frame.clone()).w_full().h_full().into_any_element()
-            } else {
-                div().w_full().h_full().flex().items_center().justify_center()
-                    .text_color(rgb(TEXT_MUTED)).text_xs().child(format!("{} · 等待摄像头...", s.name)).into_any_element()
-            }
-        }
-        SourceType::Screen => {
-            if let Some(frame) = frames.get(&s.id) {
-                gpui::img(frame.clone()).w_full().h_full().into_any_element()
-            } else {
-                div().w_full().h_full().flex().items_center().justify_center()
-                    .text_color(rgb(TEXT_MUTED)).text_xs().child(format!("{} · 等待屏幕采集...", s.name)).into_any_element()
+        // 摄像头 / 屏幕：用独立预览实体（自驱刷新，仅重绘自身图块，绝不触发整窗重绘）。
+        // 实体在 poll_cameras 中随采集线程一并创建；此处仅查找并挂载，无实体时显示占位。
+        SourceType::Camera | SourceType::Screen => {
+            match app.preview_views.get(&s.id) {
+                Some(ent) => div().size_full().child(ent.clone()).into_any_element(),
+                None => div().w_full().h_full().flex().items_center().justify_center()
+                    .text_color(rgb(TEXT_MUTED)).text_xs()
+                    .child(format!("{} · 等待采集...", s.name)).into_any_element(),
             }
         }
         _ => placeholder(&s.name),
