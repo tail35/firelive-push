@@ -202,8 +202,10 @@ fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
             let Some(app) = weak.upgrade() else { break };
             tick += 1;
             let _ = app.update(cx, |app, cx| {
-                // 摄像头 / 屏幕预览：仅活跃时轮询；无新帧不 notify（不重绘）。
-                if !app.cam_previews.is_empty() || !app.screen_previews.is_empty() {
+                // 摄像头 / 屏幕预览：当前场景含视频源时才轮询（用于 spawn 预览 + 取帧）。
+                // 注意：判定依据是「场景里有没有 Camera/Screen 源」，而非「有没有预览」，
+                // 否则预览永远无从创建（spawn 就在 poll_cameras 内部）。无新帧时不 notify（不重绘）。
+                if app.active_scene_has_video() {
                     app.poll_cameras(cx);
                 }
                 // 音频监控启停 / 音量同步：低频足够，不触发整窗重绘。
@@ -539,6 +541,19 @@ impl PcpushApp {
 
     /// 轮询所有摄像头源：为新增源 spawn 后台采集，移除已删源，有源时持续 notify 刷新画面。
     /// **主线程绝不触碰 CameraCapture**（相机设备打开/取流都在后台线程），避免阻塞 UI。
+    /// 当前活动场景是否包含摄像头 / 屏幕采集源（决定是否启动相机轮询）。
+    fn active_scene_has_video(&self) -> bool {
+        self.scenes
+            .iter()
+            .find(|sc| sc.id == self.active_scene_id)
+            .map(|sc| {
+                sc.sources
+                    .iter()
+                    .any(|s| s.source_type == SourceType::Camera || s.source_type == SourceType::Screen)
+            })
+            .unwrap_or(false)
+    }
+
     fn poll_cameras(&mut self, cx: &mut Context<Self>) {
         // 1. 收集当前活动场景的摄像头源信息
         let cam_infos: Vec<(String, u32, u32, u32, u32)> = self.scenes.iter()
