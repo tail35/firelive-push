@@ -45,8 +45,8 @@ impl SourcePreviewView {
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
             loop {
-                // ~100Hz 轮询足够顺滑且开销可忽略；新帧到达才真正重绘。
-                smol::Timer::after(Duration::from_millis(10)).await;
+                // ~30Hz 轮询（标志位粘滞，不会漏帧）；仅在新帧到达时真正重绘自身。
+                smol::Timer::after(Duration::from_millis(33)).await;
                 let Some(ent) = weak.upgrade() else {
                     // 实体已被移除 → 任务自动退出，不泄露。
                     break;
