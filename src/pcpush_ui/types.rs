@@ -277,16 +277,36 @@ pub struct AudioProps {
     pub volume: f32,
     /// 是否开启降噪
     pub denoise: bool,
+    /// 是否静音（源面板加的音频源在混音器里的静音态）
+    pub muted: bool,
 }
 
 impl Default for AudioProps {
     fn default() -> Self {
         Self {
             device: String::new(),
-            volume: 100.0,
+            volume: 50.0,
             denoise: true,
+            muted: false,
         }
     }
+}
+
+/// 全局混音器通道：麦克风 / 系统声音常驻，切换场景不中断采集。
+/// 与源面板加的音频源（PcpushSource）一起在底部混音器渲染为通道条。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioChannel {
+    pub id: String,
+    pub name: String,
+    /// 仅 Mic / SystemAudio 两种
+    #[serde(rename = "type")]
+    pub source_type: SourceType,
+    /// 设备名，空=系统默认
+    pub device: String,
+    /// 音量百分比 0..100
+    pub volume: f32,
+    /// 静音开关
+    pub muted: bool,
 }
 
 /// 源类型

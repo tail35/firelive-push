@@ -6,6 +6,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputState};
 use gpui_component::{Icon, IconName};
 use gpui_component::StyledExt as _;
+use gpui_component::slider::{Slider, SliderState};
 use super::types::*;
 use super::dialogs::*;
 use super::config::{load_session, save_session};
@@ -16,13 +17,13 @@ use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
 #[derive(Clone, Copy, PartialEq)]
-enum DragKind { Chat, Bottom, Scene, Source, Control }
+enum DragKind { Chat, Bottom, Scene, Source, Control, Mixer }
 
 /// 预览区源拖动值（on_drag 携带）
 #[derive(Clone)]
@@ -216,6 +217,7 @@ fn arm_drag(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
                         DragKind::Scene => (start_size + delta).clamp(120.0, 360.0),
                         DragKind::Source => (start_size + delta).clamp(140.0, 480.0),
                         DragKind::Control => (start_size + delta).clamp(100.0, 280.0),
+                        DragKind::Mixer => (start_size + delta).clamp(160.0, 400.0),
                     };
                     match kk {
                         DragKind::Chat => app.right_width = next,
@@ -223,6 +225,7 @@ fn arm_drag(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
                         DragKind::Scene => app.scene_w = next,
                         DragKind::Source => app.source_w = next,
                         DragKind::Control => app.control_w = next,
+                        DragKind::Mixer => app.mixer_w = next,
                     }
                     cx.notify();
                 }
@@ -378,8 +381,23 @@ pub struct PcpushApp {
     cam_previews: HashMap<String, CamPreview>,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
-    /// 音频源实时监控：source_id → AudioMonitor（cpal 后台流，持续写入电平）
+    /// 音频源实时监控：id → AudioMonitor（cpal 后台流，持续写入电平）。
+    /// key 兼容「全局混音通道 id」与「源面板音频源 id」。
     audio_monitors: HashMap<String, AudioMonitor>,
+    /// 启动失败的音频监控 id（设备不存在 / 无回环设备等），避免每帧重试枚举设备浪费 CPU。
+    audio_monitor_failed: HashSet<String>,
+    /// 全局混音器通道（麦克风 / 系统声音常驻，切场景不中断）。
+    audio_channels: Vec<AudioChannel>,
+    /// 混音器每通道的音量滑块状态：id → SliderState。
+    audio_sliders: HashMap<String, Entity<SliderState>>,
+    /// 混音器通道三点菜单浮层（重命名 / 滤镜 / 设置）。
+    audio_menu: Option<CtxMenuState>,
+    /// 每路电平表上一帧的「指纹」，用于判断是否需要重绘（避免空闲时每帧 notify 卡死拖拽）。
+    audio_meter_sig: HashMap<String, u64>,
+    /// 上次因电平变化 notify 的时刻；用于时间闸门，把重绘频率压到 ≤25fps。
+    audio_meter_t0: std::time::Instant,
+    /// 混音器面板宽度（固定，不随 divider 拖动 / 不持久化）。
+    mixer_w: f32,
     /// cam 轮询是否已 armed（render 首次触发）
     cam_armed: bool,
 }
@@ -420,8 +438,6 @@ impl PcpushApp {
                 PcpushScene { id: "s1".into(), name: "场景 1".into(), sources: vec![
                     PcpushSource { id: "src1".into(), name: "摄像头".into(), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null },
                 PcpushSource { id: "src2".into(), name: "屏幕采集".into(), source_type: SourceType::Screen, visible: true, locked: true, x: 0.0, y: 0.0, width: 1920, height: 1080, config: serde_json::Value::Null },
-                PcpushSource { id: "src3".into(), name: "麦克风".into(), source_type: SourceType::Mic, visible: true, locked: false, x: 0.0, y: 0.0, width: 320, height: 80, config: serde_json::to_value(AudioProps::default()).unwrap_or(serde_json::Value::Null) },
-                PcpushSource { id: "src4".into(), name: "系统声音".into(), source_type: SourceType::SystemAudio, visible: true, locked: false, x: 0.0, y: 0.0, width: 320, height: 80, config: serde_json::to_value(AudioProps::default()).unwrap_or(serde_json::Value::Null) },
             ]},
                 PcpushScene { id: "s2".into(), name: "场景 2".into(), sources: vec![] },
             ],
@@ -444,6 +460,16 @@ impl PcpushApp {
             cam_previews: HashMap::new(),
             screen_previews: HashMap::new(),
             audio_monitors: HashMap::new(),
+            audio_monitor_failed: HashSet::new(),
+            audio_channels: vec![
+                AudioChannel { id: "gmic".into(), name: "麦克风".into(), source_type: SourceType::Mic, device: String::new(), volume: 50.0, muted: false },
+                AudioChannel { id: "gsys".into(), name: "系统声音".into(), source_type: SourceType::SystemAudio, device: String::new(), volume: 50.0, muted: false },
+            ],
+            audio_sliders: HashMap::new(),
+            audio_menu: None,
+            audio_meter_sig: HashMap::new(),
+            audio_meter_t0: std::time::Instant::now(),
+            mixer_w: 240.0,
             cam_armed: false,
         }
     }
@@ -537,37 +563,195 @@ impl PcpushApp {
         if dirty { cx.notify(); }
     }
 
-    /// 轮询活动场景的音频源：为 Mic/SystemAudio 源 spawn/retain 后台电平监控，移除已删源。
-    /// 只要有监控在跑就持续 notify，让源面板迷你条与设置弹窗电平表保持「一闪一闪」。
+    /// 轮询混音器所有音频通道：全局麦克风/系统声音 + 当前场景加的音频源。
+    /// 为每路 spawn/retain 后台电平监控与音量滑块，移除已删项。
+    /// 电平表动画靠 notify 刷新；但改为「仅在电平可见变化且当前无拖拽时」才 notify，
+    /// 否则空闲（电平恒定）时整树每帧重绘会占满主线程、卡死分隔线拖拽。
     fn poll_audio(&mut self, cx: &mut Context<Self>) {
-        let mut infos: Vec<(String, AudioKind, String)> = Vec::new();
+        // (id, kind, device, volume)
+        let mut infos: Vec<(String, AudioKind, String, f32)> = Vec::new();
+        for c in &self.audio_channels {
+            if let Some(kind) = kind_of_source_type(c.source_type) {
+                infos.push((c.id.clone(), kind, c.device.clone(), c.volume));
+            }
+        }
         if let Some(sc) = self.scenes.iter().find(|s| s.id == self.active_scene_id) {
             for s in &sc.sources {
-                if !s.visible { continue; }
                 if let Some(kind) = kind_of_source_type(s.source_type) {
                     let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                    infos.push((s.id.clone(), kind, p.device));
+                    infos.push((s.id.clone(), kind, p.device, p.volume));
                 }
             }
         }
-        let live: std::collections::HashSet<String> = infos.iter().map(|(id, _, _)| id.clone()).collect();
-        for (id, kind, dev) in &infos {
-            if !self.audio_monitors.contains_key(id) {
+        let live: std::collections::HashSet<String> = infos.iter().map(|(id, ..)| id.clone()).collect();
+        // 为每路通道起/retain 后台电平监控（cpal 事件驱动流，回调极轻；默认构建也运行，
+        // 保证不推流时电平条照常跳动——老师推流前可自检麦克风/扬声器，对齐 OBS 行为）。
+        for (id, kind, dev, _) in &infos {
+            if !self.audio_monitors.contains_key(id) && !self.audio_monitor_failed.contains(id) {
                 self.restart_audio_monitor(id, *kind, dev);
             }
         }
         self.audio_monitors.retain(|id, _| live.contains(id));
-        if !self.audio_monitors.is_empty() {
+        self.audio_monitor_failed.retain(|id| live.contains(id));
+        // 为每路通道确保一个音量滑块
+        for (id, _, _, vol) in &infos {
+            if !self.audio_sliders.contains_key(id) {
+                let v = *vol;
+                let ent = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(v));
+                self.audio_sliders.insert(id.clone(), ent);
+            }
+        }
+        self.audio_sliders.retain(|id, _| live.contains(id));
+        // 将滑块当前值同步回通道音量（用户拖动后持久化到 AudioChannel / AudioProps）
+        let vols: Vec<(String, f32)> = self
+            .audio_sliders
+            .iter()
+            .map(|(id, ent)| (id.clone(), ent.read(cx).value().start()))
+            .collect();
+        for (id, v) in vols {
+            self.set_audio_volume(&id, v);
+        }
+        // 电平表刷新：受控 notify（关键，避免拖拽卡死）
+        // ───────────────────────────────────────────────────────────────
+        // 1) 量化到 20 段 + 迟滞 2 段：背景噪声的微小抖动不算「变化」；
+        // 2) 时间闸门：距上次重绘 ≥40ms（≤25fps）才允许 notify；
+        // 3) 拖拽中（drag.is_some）彻底冻结电平表重绘，把主线程让给分隔线拖拽。
+        // 效果：空闲（电平恒定）→ 0 重绘、CPU 空闲、分隔线可拖；
+        //       有声音 → ≤25fps 重绘（与摄像头同量级，HEAD 下可拖），电平条照常跳动。
+        let mut changed = false;
+        let mut sigs: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let quant = |v: f32| (v.clamp(0.0, 1.0) * 20.0).round() as u32;
+        for id in &live {
+            let muted = self.audio_is_muted(id);
+            let lvl = if muted { None } else { self.audio_level_of(id) };
+            let peak = lvl.map(|l| l.peak_norm()).unwrap_or(0.0);
+            let hold = lvl.map(|l| l.peak_hold_norm()).unwrap_or(0.0);
+            let cur = (quant(peak) as u64) | ((quant(hold) as u64) << 32);
+            let last = self.audio_meter_sig.get(id).copied().unwrap_or(cur);
+            if (cur != last) && ((cur as i64 - last as i64).abs() >= 2) {
+                changed = true;
+            }
+            sigs.insert(id.clone(), cur);
+        }
+        // 始终记录最新指纹（用于下一帧比较）；仅满足条件才真正 notify。
+        self.audio_meter_sig = sigs;
+        let elapsed = self.audio_meter_t0.elapsed().as_millis() as u64;
+        if changed && self.drag.is_none() && elapsed >= 40 {
+            self.audio_meter_t0 = std::time::Instant::now();
             cx.notify();
         }
     }
 
+    /// 混音器：将某通道音量写回数据模型（兼容全局通道与场景音频源）。
+    fn set_audio_volume(&mut self, id: &str, volume: f32) {
+        if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
+            c.volume = volume;
+            return;
+        }
+        for sc in &mut self.scenes {
+            for s in &mut sc.sources {
+                if s.id == id && kind_of_source_type(s.source_type).is_some() {
+                    let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    if (p.volume - volume).abs() > f32::EPSILON {
+                        p.volume = volume;
+                        s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 混音器：某通道当前是否静音（兼容全局通道与场景音频源）。
+    fn audio_is_muted(&self, id: &str) -> bool {
+        if let Some(c) = self.audio_channels.iter().find(|c| c.id == id) {
+            return c.muted;
+        }
+        for sc in &self.scenes {
+            if let Some(s) = sc.sources.iter().find(|s| s.id == id) {
+                let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                return p.muted;
+            }
+        }
+        false
+    }
+
+    /// 混音器：切换某通道静音。
+    fn audio_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
+            c.muted = !c.muted;
+            cx.notify();
+            return;
+        }
+        for sc in &mut self.scenes {
+            for s in &mut sc.sources {
+                if s.id == id {
+                    let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    p.muted = !p.muted;
+                    s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 混音器/设置对话框：读取某音频通道的 (名称, 种类, 设备)。
+    pub fn audio_meta(&self, id: &str) -> Option<(String, AudioKind, String)> {
+        if let Some(c) = self.audio_channels.iter().find(|c| c.id == id) {
+            return kind_of_source_type(c.source_type).map(|k| (c.name.clone(), k, c.device.clone()));
+        }
+        for sc in &self.scenes {
+            if let Some(s) = sc.sources.iter().find(|s| s.id == id) {
+                let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                return kind_of_source_type(s.source_type).map(|k| (s.name.clone(), k, p.device));
+            }
+        }
+        None
+    }
+
+    /// 设置对话框写回：更新设备并据变化重启监控。
+    pub fn set_audio_device(&mut self, id: &str, device: String) {
+        let mut kind = None;
+        if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
+            c.device = device.clone();
+            kind = kind_of_source_type(c.source_type);
+        } else {
+            for sc in &mut self.scenes {
+                for s in &mut sc.sources {
+                    if s.id == id {
+                        let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                        p.device = device.clone();
+                        s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                        kind = kind_of_source_type(s.source_type);
+                    }
+                }
+            }
+        }
+        if let Some(k) = kind {
+            self.restart_audio_monitor(id, k, &device);
+        }
+    }
+
+    /// 打开某音频通道的三点菜单浮层（重命名 / 滤镜 / 设置）。
+    fn open_audio_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.audio_menu = Some(CtxMenuState { source_id: id.clone(), x, y });
+        self.active_source_id = Some(id);
+        cx.notify();
+    }
+
     /// 停止旧的、启动一路新的音频监控（换设备时调用）。
     fn restart_audio_monitor(&mut self, id: &str, kind: AudioKind, device: &str) {
+        // 运行时开关：FIREPUSH_AUDIO=off 完全禁用音频监控（电平条不动），
+        // 用于排查 cpal 占用问题或低性能机器回退。默认开启。
+        if std::env::var("FIREPUSH_AUDIO").map(|v| v.eq_ignore_ascii_case("off")).unwrap_or(false) {
+            return;
+        }
         self.audio_monitors.remove(id);
         match AudioMonitor::start(kind, device) {
             Some(m) => { self.audio_monitors.insert(id.to_string(), m); }
-            None => log::warn!("[audio] 无法启动监控 id={id} kind={kind:?} device={device:?}"),
+            None => {
+                log::warn!("[audio] 无法启动监控 id={id} kind={kind:?} device={device:?}");
+                self.audio_monitor_failed.insert(id.to_string());
+            }
         }
     }
 
@@ -677,7 +861,9 @@ impl PcpushApp {
     }
     /// 开始重命名：创建 InputState 并填入当前源名。
     fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let cur = self.read_source(&id).map(|(_, n, _, _, _, _, _)| n).unwrap_or_default();
+        let cur = self.audio_channels.iter().find(|c| c.id == id).map(|c| c.name.clone())
+            .or_else(|| self.read_source(&id).map(|(_, n, _, _, _, _, _)| n))
+            .unwrap_or_default();
         let ent = cx.new(|cx| InputState::new(window, cx).placeholder("源名称"));
         ent.update(cx, |st, c| { st.set_value(cur, window, c); });
         self.renaming_source_id = Some(id);
@@ -689,9 +875,13 @@ impl PcpushApp {
         if let (Some(id), Some(ent)) = (self.renaming_source_id.clone(), self.rename_ent.clone()) {
             let v = ent.read(cx).value().to_string();
             if !v.is_empty() {
-                for sc in &mut self.scenes {
-                    for s in &mut sc.sources {
-                        if s.id == id { s.name = v.clone(); }
+                if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
+                    c.name = v.clone();
+                } else {
+                    for sc in &mut self.scenes {
+                        for s in &mut sc.sources {
+                            if s.id == id { s.name = v.clone(); }
+                        }
                     }
                 }
             }
@@ -741,6 +931,7 @@ impl Render for PcpushApp {
             arm_cam_poll(window, cx.weak_entity());
         }
         let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
+        let am_overlay = self.audio_menu.as_ref().map(|cm| audio_menu_overlay(cm, cx));
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
             .child(title_bar(self, cx))
             .child(div().flex_1().relative().flex().flex_row().overflow_hidden()
@@ -752,6 +943,7 @@ impl Render for PcpushApp {
                 .child(divider(DragKind::Chat, cx))
                 .child(chat_panel(self, cx)))
             .when_some(cm_overlay, |w, el| w.child(el))
+            .when_some(am_overlay, |w, el| w.child(el))
     }
 }
 
@@ -1025,6 +1217,7 @@ fn divider(kind: DragKind, cx: &mut Context<PcpushApp>) -> impl IntoElement {
         DragKind::Scene => "div-scene",
         DragKind::Source => "div-source",
         DragKind::Control => "div-control",
+        DragKind::Mixer => "div-mixer",
     };
     let row = kind == DragKind::Bottom;
     // 外层保留 5px 命中区便于抓取；内层只画 1.5px 可见细线（视觉 1.5px，拖拽手感不变）
@@ -1043,6 +1236,7 @@ fn divider(kind: DragKind, cx: &mut Context<PcpushApp>) -> impl IntoElement {
                 DragKind::Scene => a.scene_w,
                 DragKind::Source => a.source_w,
                 DragKind::Control => a.control_w,
+                DragKind::Mixer => a.mixer_w,
             };
             a.drag = Some((kind, sc, size));
             arm_drag(w, cx.weak_entity());
@@ -1061,6 +1255,8 @@ fn bottom_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElem
         .child(divider(DragKind::Scene, cx))
         .child(source_panel(app, cx))
         .child(divider(DragKind::Source, cx))
+        .child(mixer_panel(app, cx))
+        .child(divider(DragKind::Mixer, cx))
         .child(control_panel(app, cx))
         .child(divider(DragKind::Control, cx))
 }
@@ -1265,7 +1461,6 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                     let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
                     let renaming = app.renaming_source_id.as_deref() == Some(s.id.as_str());
                     let is_audio = kind_of_source_type(s.source_type).is_some();
-                    let lvl = app.audio_level_of(&s.id);
                     div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
                         .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
                         .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
@@ -1284,7 +1479,6 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                                 div().child(nm).into_any_element()
                             }
                         ))
-                        .when(is_audio, |w| w.child(mini_audio_meter(if vis { lvl } else { None })))
                         .child(div().flex_1())
                         .when(renaming, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
@@ -1295,14 +1489,11 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                                 .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                 .child(Icon::new(IconName::Close).text_color(rgb(TEXT_MUTED)).size(px(14.0)))
                                 .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.cancel_rename(cx)))))
-                        .when(!renaming, |w| w
+                        .when(!renaming && !is_audio, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                                .child(if is_audio {
-                                    Icon::empty().path(if vis { "icons/audio-on.svg" } else { "icons/audio-off.svg" })
-                                } else {
-                                    Icon::new(if vis { IconName::Eye } else { IconName::EyeOff })
-                                }.text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
+                                .child(Icon::new(if vis { IconName::Eye } else { IconName::EyeOff })
+                                    .text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
                         )
                         .when(!is_audio, |w| w
@@ -1347,20 +1538,168 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
         })
 }
 
-/// 源面板音频行旁的迷你电平条：按峰值 dB 填充，颜色随电平变化（绿→黄→红），常驻感知「在采/采多响」。
-fn mini_audio_meter(level: Option<AudioLevel>) -> AnyElement {
-    let peak = level.map(|l| l.peak_norm()).unwrap_or(0.0);
-    let peak_db = level.map(|l| l.peak_db).unwrap_or(-60.0);
-    let col = if peak_db >= 0.0 {
-        rgb(BG_DANGER)
-    } else if peak_db >= -12.0 {
-        rgb(BG_WARNING)
-    } else {
-        rgb(BG_SUCCESS)
+// ════════════ 混音器（OBS 通道条）════════════
+
+/// 混音器面板：全局麦克风/系统声音 + 当前场景加的音频源，各渲染为一条 OBS 式通道条。
+fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
+    // 汇总通道：(id, name, source_type, muted, is_global)
+    let mut rows: Vec<(String, String, SourceType, bool, bool)> = Vec::new();
+    for c in &app.audio_channels {
+        rows.push((c.id.clone(), c.name.clone(), c.source_type, c.muted, true));
+    }
+    if let Some(sc) = app.scenes.iter().find(|s| s.id == app.active_scene_id) {
+        for s in &sc.sources {
+            if kind_of_source_type(s.source_type).is_some() {
+                let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                rows.push((s.id.clone(), s.name.clone(), s.source_type, p.muted, false));
+            }
+        }
+    }
+    let active_id = app.active_source_id.clone();
+    let renaming_id = app.renaming_source_id.clone();
+    let rename_ent = app.rename_ent.clone();
+
+    div().w(px(app.mixer_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
+        .child(panel_header("混音器"))
+        .child(div().flex_1().overflow_hidden().p(px(6.0)).flex().flex_col().gap(px(6.0))
+            .children(rows.into_iter().map(|(id, name, st, muted, _is_global)| {
+                let lvl = app.audio_level_of(&id);
+                let slider = app.audio_sliders.get(&id).cloned();
+                let active = active_id.as_deref() == Some(id.as_str());
+                let renaming = renaming_id.as_deref() == Some(id.as_str());
+                mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), lvl, slider, cx)
+            })))
+}
+
+/// 单条 OBS 式通道条（纵向三行）：
+/// ① 名称 + 三点菜单；② 分贝电平条；③ 静音图标 + 音量滑块 + 三点菜单。
+#[allow(clippy::too_many_arguments)]
+fn mixer_channel(
+    id: &str,
+    name: &str,
+    st: SourceType,
+    muted: bool,
+    active: bool,
+    renaming: bool,
+    rename_ent: Option<Entity<InputState>>,
+    level: Option<AudioLevel>,
+    slider: Option<Entity<SliderState>>,
+    cx: &mut Context<PcpushApp>,
+) -> AnyElement {
+    let id_menu1 = id.to_string();
+    let id_mute = id.to_string();
+    let id_sel = id.to_string();
+    // 静音开关图标（mic/speaker，静音时用带斜杠版 + 灰）
+    let mute_icon_path = match st {
+        SourceType::SystemAudio => if muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" },
+        _ => if muted { "icons/mic-off.svg" } else { "icons/mic.svg" },
     };
-    div().w(px(46.0)).h(px(10.0)).rounded_sm().bg(rgb(BG_ACTIVE)).overflow_hidden().flex().items_center()
-        .child(div().h_full().w(relative(peak)).bg(col))
+    let mute_col = if muted { BG_DANGER } else { ACCENT };
+
+    div().flex().flex_col().gap(px(4.0)).px(px(8.0)).py(px(6.0)).rounded_sm()
+        .bg(rgb(BG_SECONDARY))
+        .border_1().border_color(rgb(if active { ACCENT } else { BORDER }))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_sel.clone(), cx)))
+        // ① 名称 + 三点菜单
+        .child(div().flex().items_center().gap(px(6.0))
+            .child(div().flex_1().min_w(px(0.0)).text_xs()
+                .text_color(rgb(if muted { TEXT_MUTED } else { TEXT_PRIMARY }))
+                .child(if renaming {
+                    match rename_ent.as_ref() {
+                        Some(e) => Input::new(e).into_any_element(),
+                        None => div().child(name.to_string()).into_any_element(),
+                    }
+                } else {
+                    div().overflow_hidden().child(name.to_string()).into_any_element()
+                }))
+            .child(dots_button("mixmenu-top", id_menu1, cx)))
+        // ② 分贝电平条
+        .child(mixer_db_meter(if muted { None } else { level }))
+        // ③ 静音图标 + 音量滑块 + 三点菜单
+        .child(div().flex().items_center().gap(px(6.0))
+            .child(div().id(SharedString::from(format!("mixmute-{}", id_mute)))
+                .w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
+                .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                .child(Icon::empty().path(mute_icon_path).text_color(rgb(mute_col)).size(px(15.0)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.audio_toggle_mute(&id_mute, cx))))
+            .child(div().flex_1().min_w(px(0.0)).when_some(slider, |d, s| d.child(Slider::new(&s).horizontal()))))
         .into_any_element()
+}
+
+/// 混音器通道条的分贝电平条（横向，绿→黄→红分段 + 白色峰值保持线）。
+fn mixer_db_meter(level: Option<AudioLevel>) -> AnyElement {
+    let n: usize = 20;
+    let peak = level.map(|l| l.peak_norm()).unwrap_or(0.0);
+    let peak_hold = level.map(|l| l.peak_hold_norm()).unwrap_or(0.0);
+    let seg = 1.0f32 / n as f32;
+    let segs: Vec<AnyElement> = (0..n).map(|i| {
+        let f = ((i as f32) + 0.5) * seg;
+        let lit = peak >= f;
+        let db_at = -60.0 + f * 60.0;
+        let col = if db_at >= 0.0 { rgb(BG_DANGER) } else if db_at >= -12.0 { rgb(BG_WARNING) } else { rgb(BG_SUCCESS) };
+        div().flex_1().h_full().bg(if lit { col } else { rgb(BG_ACTIVE) }).into_any_element()
+    }).collect();
+    div().relative().w_full().h(px(10.0)).rounded_sm().overflow_hidden().flex().gap(px(1.0)).bg(rgb(BG_PRIMARY))
+        .children(segs)
+        .child(div().absolute().top(px(0.0)).bottom(px(0.0)).left(relative(peak_hold)).w(px(2.0)).bg(rgb(0xffffff))
+            .opacity(if peak_hold > 0.02 { 0.85 } else { 0.0 }))
+        .into_any_element()
+}
+
+/// 三点菜单按钮（⋮）：点击在点击处打开通道菜单。
+fn dots_button(prefix: &'static str, id: String, cx: &mut Context<PcpushApp>) -> Stateful<Div> {
+    let id_open = id.clone();
+    div().id(SharedString::from(format!("{}-{}", prefix, id)))
+        .w(px(20.0)).h(px(20.0)).flex().items_center().justify_center().rounded_sm()
+        .cursor_pointer().text_color(rgb(TEXT_MUTED)).hover(|h| h.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_SECONDARY)))
+        .child(div().text_sm().child("⋮"))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |a, e: &MouseDownEvent, _w, cx| {
+            a.open_audio_menu(id_open.clone(), e.position.x.as_f32(), e.position.y.as_f32(), cx);
+        }))
+}
+
+/// 混音器通道三点菜单浮层：重命名 / 滤镜 / 设置。
+fn audio_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElement {
+    let pos = Point::new(px(cm.x), px(cm.y));
+    deferred(
+        anchored().position(pos).snap_to_window_with_margin(px(8.)).anchor(Anchor::TopLeft)
+            .child(
+                div().id("audio-ctx-menu").occlude()
+                    .on_mouse_down_out(cx.listener(|app, _e, _w, cx| { app.audio_menu = None; cx.notify(); }))
+                    .min_w(px(140.0)).popover_style(cx).p_1().rounded_sm().text_color(rgb(TEXT_SECONDARY))
+                    // 重命名
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(Icon::empty().path("icons/type.svg").text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
+                        .child(div().text_xs().child("重命名"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, w, cx| {
+                            let id = app.audio_menu.as_ref().map(|c| c.source_id.clone());
+                            app.audio_menu = None;
+                            if let Some(id) = id { app.start_rename(id, w, cx); } else { cx.notify(); }
+                        })))
+                    // 滤镜（留位）
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(Icon::empty().path("icons/layers.svg").text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
+                        .child(div().text_xs().child("滤镜"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| { app.audio_menu = None; cx.notify(); })))
+                    .child(div().h(px(1.0)).my(px(2.0)).mx(px(4.0)).bg(rgb(BORDER)))
+                    // 设置（设备）
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
+                        .child(div().text_xs().child("设置"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
+                            let id = app.audio_menu.as_ref().map(|c| c.source_id.clone());
+                            app.audio_menu = None;
+                            if let Some(id) = id {
+                                let weak = cx.entity().downgrade();
+                                open_audio_props_window(cx, weak, id);
+                            }
+                            cx.notify();
+                        })))
+            )
+    ).with_priority(1).into_any_element()
 }
 
 fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {

@@ -28,6 +28,9 @@ const WINDOW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" h
 // 音频源可见性图标：声波 = 在发声，声波+斜杠 = 静音（替代画布源的 Eye/EyeOff 隐喻）。
 const AUDIO_ON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M9 8a4 4 0 0 1 0 8"/><path d="M12.5 5.5a8 8 0 0 1 0 13"/></svg>"#;
 const AUDIO_OFF_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M9 8a4 4 0 0 1 0 8"/><path d="M12.5 5.5a8 8 0 0 1 0 13"/><line x1="3" y1="3" x2="20" y2="20"/></svg>"#;
+// 混音器静音态图标：麦克风 + 斜杠 / 喇叭 + ✕（静音）。currentColor 随主题着色。
+const MIC_OFF_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>"#;
+const VOLUME_X_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>"#;
 
 /// 包装 gpui-component 的资产源，额外提供 lock / unlock / camera / monitor / 音频源耳朵 及菜单用图标（不修改 git 依赖）。
 struct FirepushAssets;
@@ -44,7 +47,9 @@ impl AssetSource for FirepushAssets {
             "icons/film.svg" => Ok(Some(Cow::Borrowed(FILM_SVG.as_bytes()))),
             "icons/type.svg" => Ok(Some(Cow::Borrowed(TYPE_SVG.as_bytes()))),
             "icons/mic.svg" => Ok(Some(Cow::Borrowed(MIC_SVG.as_bytes()))),
+            "icons/mic-off.svg" => Ok(Some(Cow::Borrowed(MIC_OFF_SVG.as_bytes()))),
             "icons/volume-2.svg" => Ok(Some(Cow::Borrowed(VOLUME2_SVG.as_bytes()))),
+            "icons/volume-x.svg" => Ok(Some(Cow::Borrowed(VOLUME_X_SVG.as_bytes()))),
             "icons/layers.svg" => Ok(Some(Cow::Borrowed(LAYERS_SVG.as_bytes()))),
             "icons/window.svg" => Ok(Some(Cow::Borrowed(WINDOW_SVG.as_bytes()))),
             "icons/audio-on.svg" => Ok(Some(Cow::Borrowed(AUDIO_ON_SVG.as_bytes()))),
