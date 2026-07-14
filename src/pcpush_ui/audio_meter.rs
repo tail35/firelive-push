@@ -55,8 +55,8 @@ impl AudioMeterView {
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
             loop {
-                // ~30fps：对人眼足够顺滑，且远低于整窗 60fps 重绘的成本。
-                smol::Timer::after(Duration::from_millis(33)).await;
+                // ~10fps：电平条为监控指示，10fps 已足够顺滑；进一步压低重绘频率以省 CPU。
+                smol::Timer::after(Duration::from_millis(100)).await;
                 let Some(ent) = weak.upgrade() else {
                     // 实体已被移除 → 任务自动退出，不泄露。
                     break;

@@ -87,8 +87,11 @@ impl CamPreview {
                     }
                 };
                 log::info!("[CamPreview] capture started (dev={} {}x{}@{})", dev, w, h, fps);
-                // 预览节流：监控级预览 15fps 足够顺滑，把每帧「缩放 + 上传 GPU」成本砍约 4 倍。
-                // 采集线程仍按原生帧率取最新帧，仅降频上传；丢中间帧不丢画面。
+                // 预览节流：监控级预览 10fps 足够顺滑，把每帧「缩放 + 上传 GPU」成本再砍。
+                // 采集线程仍按原生帧率取最新帧，仅按固定间隔上传；丢中间帧不丢画面。
+                // 关键：节流未到的分支必须 sleep，否则会在「有帧但还没到上传窗口」时空转忙等
+                // （此前 13% 的隐藏浪费点之一）。
+                const UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
                 let mut last_upload = std::time::Instant::now();
                 while !stop_c.load(AOrdering::Relaxed) {
                     // drain 到最新一帧（grab 是 try_recv 非阻塞）
@@ -98,15 +101,19 @@ impl CamPreview {
                     }
                     if let Some(vf) = latest_vf {
                         let now = std::time::Instant::now();
-                        if now.duration_since(last_upload) >= std::time::Duration::from_millis(66) {
+                        let elapsed = now.duration_since(last_upload);
+                        if elapsed >= UPLOAD_INTERVAL {
                             if let Some(r) = frame_to_render(vf) {
                                 *latest_c.lock().unwrap() = Some(r);
                                 updated_c.store(true, AOrdering::Relaxed);
                             }
                             last_upload = now;
+                        } else {
+                            // 节流未到：休眠到下一上传窗口，避免忙等空转。
+                            std::thread::sleep(UPLOAD_INTERVAL - elapsed);
                         }
                     } else {
-                        // 没新帧，短暂休眠避免空转（30fps ≈ 33ms/帧）
+                        // 没新帧，短暂休眠避免空转。
                         std::thread::sleep(std::time::Duration::from_millis(8));
                     }
                 }
@@ -124,15 +131,15 @@ impl CamPreview {
 
 /// VideoFrame(BGRA 4字节) → GPUI RenderImage（预览用，CPU 侧一次性缩放 + 不透明化）。
 ///
-/// CPU 优化关键（配合采集线程 15fps 节流，每路预览 CPU <1%）：
-/// - **只缩到预览上限（长边 ≤640）**：上传 GPU 的数据量降约 8~9 倍。
+/// CPU 优化关键（配合采集线程 10fps 节流，每路预览 CPU <1%）：
+/// - **只缩到预览上限（长边 ≤480）**：上传 GPU 的数据量较原分辨率降约 12~16 倍。
 /// - **单次紧凑循环同时完成最近邻下采样与 alpha=255**：避免「先 image 库通用重采样、
 ///   再逐像素大图循环置 alpha」的两次遍历，且比 image::imageops::resize 的开销更小。
 fn frame_to_render(vf: VideoFrame) -> Option<Arc<RenderImage>> {
     let w = vf.width as usize;
     let h = vf.height as usize;
     if vf.data.len() < w * h * 4 { return None; }
-    const PREVIEW_MAX: u32 = 640;
+    const PREVIEW_MAX: u32 = 480;
     let (ow, oh) = if vf.width > PREVIEW_MAX || vf.height > PREVIEW_MAX {
         let scale = PREVIEW_MAX as f32 / (vf.width.max(vf.height)) as f32;
         ((vf.width as f32 * scale).max(1.0) as usize,
@@ -141,7 +148,7 @@ fn frame_to_render(vf: VideoFrame) -> Option<Arc<RenderImage>> {
         (w, h)
     };
     // 手动最近邻下采样 + 强制不透明（windows-capture D3D 帧 alpha 可能为 0 → 黑屏）。
-    // 单次遍历：仅对缩小后的小图逐像素，1080p→640 仅 ~23 万次迭代，开销可忽略。
+    // 单次遍历：仅对缩小后的小图逐像素，1080p→480 仅 ~13 万次迭代，开销可忽略。
     let mut out = Vec::with_capacity(ow * oh * 4);
     let sx = w as f32 / ow as f32;
     let sy = h as f32 / oh as f32;
@@ -203,7 +210,8 @@ impl ScreenPreview {
                     }
                 };
                 log::info!("[ScreenPreview] capture started (sid={} screen_index={})", sid, screen_index);
-                // 预览节流：同 CamPreview，监控级预览 15fps，把每帧「缩放 + 上传 GPU」成本砍约 4 倍。
+                // 预览节流：同 CamPreview，监控级预览 10fps，进一步降低上传频率与唤醒次数。
+                const UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
                 let mut last_upload = std::time::Instant::now();
                 while !stop_c.load(AOrdering::Relaxed) {
                     let mut latest_vf: Option<VideoFrame> = None;
@@ -212,12 +220,16 @@ impl ScreenPreview {
                     }
                     if let Some(vf) = latest_vf {
                         let now = std::time::Instant::now();
-                        if now.duration_since(last_upload) >= std::time::Duration::from_millis(66) {
+                        let elapsed = now.duration_since(last_upload);
+                        if elapsed >= UPLOAD_INTERVAL {
                             if let Some(r) = frame_to_render(vf) {
                                 *latest_c.lock().unwrap() = Some(r);
                                 updated_c.store(true, AOrdering::Relaxed);
                             }
                             last_upload = now;
+                        } else {
+                            // 节流未到：休眠到下一上传窗口，避免忙等空转。
+                            std::thread::sleep(UPLOAD_INTERVAL - elapsed);
                         }
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(8));
