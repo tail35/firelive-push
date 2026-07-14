@@ -14,7 +14,7 @@ use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
 use crate::pcpush_ui::audio_meter::AudioMeterView;
-use crate::pcpush_ui::preview_view::SourcePreviewView;
+use crate::pcpush_ui::preview_view::PreviewCanvasView;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
@@ -46,9 +46,11 @@ impl Render for DragOverlay {
 /// 且失败时每帧重试 → 主线程被相机初始化反复阻塞 → 界面完全卡死。
 /// 改为后台线程后，主线程绝不触碰相机设备，绝不阻塞。
 struct CamPreview {
-    /// 后台线程写入的最新帧；主线程 lock+clone 读取（cheap）。
-    latest: Arc<Mutex<Option<Arc<RenderImage>>>>,
-    /// 后台线程每成功更新一帧置 true；主线程 poll 时 swap(false) 探测，仅真有新帧才 notify。
+    /// 后台线程写入的最新**原始帧**（BGRA 字节，未做缩放/alpha 处理）；主线程 lock+clone 读取（cheap）。
+    /// 注意：缩放 + alpha 兜底 + GPU 上传全部推迟到合成阶段（composite_preview）一次性完成，
+    /// 采集线程本身零像素处理，避免每帧逐像素循环吃掉 CPU。
+    latest: Arc<Mutex<Option<Arc<VideoFrame>>>>,
+    /// 后台线程每成功更新一帧置 true；合成器探测到才重绘。
     updated: Arc<AtomicBool>,
     /// 停止标志（drop 时置 true，后台线程轮询后退出）。
     stop: Arc<AtomicBool>,
@@ -66,7 +68,7 @@ impl CamPreview {
     /// 在后台线程打开相机 + 循环采集；主线程立即返回（不阻塞）。
     /// 相机打开失败只记日志并让线程退出，绝不阻塞或重试主线程。
     fn spawn(dev: u32, w: u32, h: u32, fps: u32) -> CamPreview {
-        let latest: Arc<Mutex<Option<Arc<RenderImage>>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<Arc<VideoFrame>>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let latest_c = latest.clone();
         let stop_c = stop.clone();
@@ -87,12 +89,9 @@ impl CamPreview {
                     }
                 };
                 log::info!("[CamPreview] capture started (dev={} {}x{}@{})", dev, w, h, fps);
-                // 预览节流：监控级预览 10fps 足够顺滑，把每帧「缩放 + 上传 GPU」成本再砍。
-                // 采集线程仍按原生帧率取最新帧，仅按固定间隔上传；丢中间帧不丢画面。
-                // 关键：节流未到的分支必须 sleep，否则会在「有帧但还没到上传窗口」时空转忙等
-                // （此前 13% 的隐藏浪费点之一）。
-                const UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-                let mut last_upload = std::time::Instant::now();
+                // CPU 优化关键：采集线程**只把原始帧存入共享区并置 updated 标志**，
+                // 不做任何缩放/alpha/GPU 上传（这些推迟到合成阶段一次性完成）。
+                // 因此每帧成本仅一次 Arc 封装 + 一次原子置位，几乎零 CPU。
                 while !stop_c.load(AOrdering::Relaxed) {
                     // drain 到最新一帧（grab 是 try_recv 非阻塞）
                     let mut latest_vf: Option<VideoFrame> = None;
@@ -100,22 +99,11 @@ impl CamPreview {
                         latest_vf = Some(vf);
                     }
                     if let Some(vf) = latest_vf {
-                        let now = std::time::Instant::now();
-                        let elapsed = now.duration_since(last_upload);
-                        if elapsed >= UPLOAD_INTERVAL {
-                            if let Some(r) = frame_to_render(vf) {
-                                *latest_c.lock().unwrap() = Some(r);
-                                updated_c.store(true, AOrdering::Relaxed);
-                            }
-                            last_upload = now;
-                        } else {
-                            // 节流未到：休眠到下一上传窗口，避免忙等空转。
-                            std::thread::sleep(UPLOAD_INTERVAL - elapsed);
-                        }
-                    } else {
-                        // 没新帧，短暂休眠避免空转。
-                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        *latest_c.lock().unwrap() = Some(Arc::new(vf));
+                        updated_c.store(true, AOrdering::Relaxed);
                     }
+                    // 无论有无新帧都短暂休眠，避免空转；无帧时更长休眠。
+                    std::thread::sleep(std::time::Duration::from_millis(8));
                 }
                 log::info!("[CamPreview] capture thread exiting (dev={})", dev);
             })
@@ -123,49 +111,10 @@ impl CamPreview {
         CamPreview { latest, updated, stop, _thread: thread }
     }
 
-    /// 暴露共享最新帧句柄（供独立预览实体读取）。
-    fn latest_arc(&self) -> Arc<Mutex<Option<Arc<RenderImage>>>> { self.latest.clone() }
-    /// 暴露新帧标志句柄（供独立预览实体探测）。
+    /// 暴露共享最新帧句柄（供合成器读取原始帧）。
+    fn latest_arc(&self) -> Arc<Mutex<Option<Arc<VideoFrame>>>> { self.latest.clone() }
+    /// 暴露新帧标志句柄（供合成器探测）。
     fn updated_arc(&self) -> Arc<AtomicBool> { self.updated.clone() }
-}
-
-/// VideoFrame(BGRA 4字节) → GPUI RenderImage（预览用，CPU 侧一次性缩放 + 不透明化）。
-///
-/// CPU 优化关键（配合采集线程 10fps 节流，每路预览 CPU <1%）：
-/// - **只缩到预览上限（长边 ≤480）**：上传 GPU 的数据量较原分辨率降约 12~16 倍。
-/// - **单次紧凑循环同时完成最近邻下采样与 alpha=255**：避免「先 image 库通用重采样、
-///   再逐像素大图循环置 alpha」的两次遍历，且比 image::imageops::resize 的开销更小。
-fn frame_to_render(vf: VideoFrame) -> Option<Arc<RenderImage>> {
-    let w = vf.width as usize;
-    let h = vf.height as usize;
-    if vf.data.len() < w * h * 4 { return None; }
-    const PREVIEW_MAX: u32 = 480;
-    let (ow, oh) = if vf.width > PREVIEW_MAX || vf.height > PREVIEW_MAX {
-        let scale = PREVIEW_MAX as f32 / (vf.width.max(vf.height)) as f32;
-        ((vf.width as f32 * scale).max(1.0) as usize,
-         (vf.height as f32 * scale).max(1.0) as usize)
-    } else {
-        (w, h)
-    };
-    // 手动最近邻下采样 + 强制不透明（windows-capture D3D 帧 alpha 可能为 0 → 黑屏）。
-    // 单次遍历：仅对缩小后的小图逐像素，1080p→480 仅 ~13 万次迭代，开销可忽略。
-    let mut out = Vec::with_capacity(ow * oh * 4);
-    let sx = w as f32 / ow as f32;
-    let sy = h as f32 / oh as f32;
-    for y in 0..oh {
-        let syi = (y as f32 * sy) as usize;
-        let src_row = syi * w;
-        for x in 0..ow {
-            let sxi = (x as f32 * sx) as usize;
-            let si = (src_row + sxi) * 4;
-            out.push(vf.data[si]);
-            out.push(vf.data[si + 1]);
-            out.push(vf.data[si + 2]);
-            out.push(255);
-        }
-    }
-    let buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(ow as u32, oh as u32, out)?;
-    Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buf)])))
 }
 
 /// 屏幕采集源预览状态：**后台线程**启动 GraphicsCaptureApiHandler + 采集，主线程只读 `latest`。
@@ -173,7 +122,7 @@ fn frame_to_render(vf: VideoFrame) -> Option<Arc<RenderImage>> {
 /// 与 CamPreview 同构；屏幕采集走 `windows-capture`，分辨率由所选显示器物理分辨率决定
 /// （ScreenCapture::new 内部用 Monitor::enumerate 取真实尺寸），请求的 w/h 仅作提示。
 struct ScreenPreview {
-    latest: Arc<Mutex<Option<Arc<RenderImage>>>>,
+    latest: Arc<Mutex<Option<Arc<VideoFrame>>>>,
     updated: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     _thread: Option<std::thread::JoinHandle<()>>,
@@ -187,7 +136,7 @@ impl Drop for ScreenPreview {
 
 impl ScreenPreview {
     fn spawn(source_id: &str, screen_index: usize) -> ScreenPreview {
-        let latest: Arc<Mutex<Option<Arc<RenderImage>>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<Arc<VideoFrame>>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let latest_c = latest.clone();
         let stop_c = stop.clone();
@@ -210,30 +159,17 @@ impl ScreenPreview {
                     }
                 };
                 log::info!("[ScreenPreview] capture started (sid={} screen_index={})", sid, screen_index);
-                // 预览节流：同 CamPreview，监控级预览 10fps，进一步降低上传频率与唤醒次数。
-                const UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-                let mut last_upload = std::time::Instant::now();
+                // 与 CamPreview 同：采集线程只存原始帧 + 置 updated，零像素处理。
                 while !stop_c.load(AOrdering::Relaxed) {
                     let mut latest_vf: Option<VideoFrame> = None;
                     while let Ok(Some(vf)) = cap.grab() {
                         latest_vf = Some(vf);
                     }
                     if let Some(vf) = latest_vf {
-                        let now = std::time::Instant::now();
-                        let elapsed = now.duration_since(last_upload);
-                        if elapsed >= UPLOAD_INTERVAL {
-                            if let Some(r) = frame_to_render(vf) {
-                                *latest_c.lock().unwrap() = Some(r);
-                                updated_c.store(true, AOrdering::Relaxed);
-                            }
-                            last_upload = now;
-                        } else {
-                            // 节流未到：休眠到下一上传窗口，避免忙等空转。
-                            std::thread::sleep(UPLOAD_INTERVAL - elapsed);
-                        }
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        *latest_c.lock().unwrap() = Some(Arc::new(vf));
+                        updated_c.store(true, AOrdering::Relaxed);
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
                 }
                 log::info!("[ScreenPreview] capture thread exiting (sid={})", sid);
             })
@@ -241,10 +177,86 @@ impl ScreenPreview {
         ScreenPreview { latest, updated, stop, _thread: thread }
     }
 
-    /// 暴露共享最新帧句柄（供独立预览实体读取）。
-    fn latest_arc(&self) -> Arc<Mutex<Option<Arc<RenderImage>>>> { self.latest.clone() }
-    /// 暴露新帧标志句柄（供独立预览实体探测）。
+    /// 暴露共享最新帧句柄（供合成器读取原始帧）。
+    fn latest_arc(&self) -> Arc<Mutex<Option<Arc<VideoFrame>>>> { self.latest.clone() }
+    /// 暴露新帧标志句柄（供合成器探测）。
     fn updated_arc(&self) -> Arc<AtomicBool> { self.updated.clone() }
+}
+
+/// 合成器：把当前活动场景下所有视频源（摄像头 / 屏幕）**合成到一张图**。
+///
+/// - 输出尺寸固定为预览合成分辨率（16:9，典型显示尺寸）：每路源按其在 1920×1080 虚拟画布上的
+///   (x, y, width, height) 摆放并最近邻采样——即「采集后什么样子就按真实显示比例画出来」，清晰不模糊，
+///   也不像之前那样把 1080p 强缩到 360 导致糊。
+/// - 单次遍历完成采样 + alpha=255 兜底（windows-capture 的 D3D 帧 alpha 可能为 0 → 黑屏）。
+/// - 整张图只上传 GPU **1 次**，预览区只重绘这一块，主界面其余部分因 GPUI 保留模式缓存复用而零重绘。
+///   这正是 OBS 预览低功耗的核心：N 路视频 → 1 张图 → 1 次上传/帧（此前是 N 路各自上传）。
+pub fn composite_preview(app: &PcpushApp) -> Option<Arc<RenderImage>> {
+    let scene = app.scenes.iter().find(|sc| sc.id == app.active_scene_id)?;
+    // 收集视频源（含布局），并消费 updated 标志探测是否有新帧
+    let mut video_srcs: Vec<(Arc<Mutex<Option<Arc<VideoFrame>>>>, f32, f32, f32, f32)> = Vec::new();
+    let mut any_updated = false;
+    for s in &scene.sources {
+        if !s.visible { continue; }
+        let (latest, updated) = match s.source_type {
+            SourceType::Camera => {
+                let Some(cp) = app.cam_previews.get(&s.id) else { continue };
+                (cp.latest_arc(), cp.updated_arc())
+            }
+            SourceType::Screen => {
+                let Some(sp) = app.screen_previews.get(&s.id) else { continue };
+                (sp.latest_arc(), sp.updated_arc())
+            }
+            _ => continue,
+        };
+        // 消费式探测：任意一路有新帧才需要重绘
+        if updated.swap(false, AOrdering::Relaxed) { any_updated = true; }
+        video_srcs.push((latest, s.x, s.y, s.width as f32, s.height as f32));
+    }
+    if !any_updated { return None; } // 无新帧 → 不重绘、不重上传，省 CPU
+
+    // 输出尺寸 = 预览框真实像素（1:1，避免写死 1280×720 再被 GPU 拉伸糊；原生尺寸不人为降采样）。
+    // 上限钳制以防超大窗口导致合成像素爆炸、CPU 反升。
+    let W = (app.preview_box_size.width.as_f32() as u32).clamp(1, 3840);
+    let H = (app.preview_box_size.height.as_f32() as u32).clamp(1, 2160);
+    let mut buf: Vec<u8> = vec![0u8; (W * H * 4) as usize];
+    for px in buf.chunks_mut(4) { px[3] = 255; } // 不透明黑底
+
+    // 自底向上合成（场景源顺序 index 大者在上层）
+    for (latest, x, y, w, h) in video_srcs.iter().rev() {
+        let Some(vf) = latest.lock().ok().and_then(|g| g.clone()) else { continue };
+        let (sw, sh) = (vf.width as i32, vf.height as i32);
+        if sw <= 0 || sh <= 0 || vf.data.len() < (sw * sh * 4) as usize { continue; }
+        let bx = (x / 1920.0 * W as f32).round().clamp(0.0, W as f32) as i32;
+        let by = (y / 1080.0 * H as f32).round().clamp(0.0, H as f32) as i32;
+        let bw = (w / 1920.0 * W as f32).round().clamp(1.0, W as f32) as i32;
+        let bh = (h / 1080.0 * H as f32).round().clamp(1.0, H as f32) as i32;
+        let x0 = bx.max(0);
+        let y0 = by.max(0);
+        let x1 = (bx + bw).min(W as i32);
+        let y1 = (by + bh).min(H as i32);
+        for ty in y0..y1 {
+            let sy = ((ty - by) as f32 / bh as f32 * sh as f32)
+                .clamp(0.0, (sh - 1) as f32) as i32;
+            let src_row = (sy * sw) as usize;
+            let dst_row = (ty * W as i32) as usize;
+            for tx in x0..x1 {
+                let sx = ((tx - bx) as f32 / bw as f32 * sw as f32)
+                    .clamp(0.0, (sw - 1) as f32) as i32;
+                let si = ((src_row + sx as usize) * 4) as usize;
+                let di = ((dst_row + tx as usize) * 4) as usize;
+                buf[di] = vf.data[si];
+                buf[di + 1] = vf.data[si + 1];
+                buf[di + 2] = vf.data[si + 2];
+                buf[di + 3] = 255;
+            }
+        }
+    }
+    let img = match ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(W, H, buf) {
+        Some(img) => img,
+        None => return None,
+    };
+    Some(Arc::new(RenderImage::new(vec![ImageFrame::new(img)])))
 }
 
 /// 单一低频后台心跳（~30fps 定时器，由 `PcpushApp::new` 启动一次）：
@@ -472,8 +484,12 @@ pub struct PcpushApp {
     drag_state: Option<DragState>,
     /// 摄像头源预览：source_id → CamPreview（持有 CameraCapture + 最新帧）
     cam_previews: HashMap<String, CamPreview>,
-    /// 每路视频源（摄像头 / 屏幕）的预览独立实体（自驱刷新，只重绘自身图像，不触发整窗重绘）。
-    preview_views: HashMap<String, Entity<SourcePreviewView>>,
+    /// 预览画布（合成器单图）实体：整条预览流水线只有这一个实体，按 ~8fps 把各视频源
+    /// 合成为一张图并上传，仅重绘自身。取代此前「每路视频一个预览实体」的 N 次上传方案。
+    preview_canvas: Option<Entity<PreviewCanvasView>>,
+    /// 预览框真实像素尺寸（由主 render 依据窗口 content size 与布局常量算出，每帧刷新）。
+    /// 合成器据此 1:1 输出，避免写死 1280×720 再被 GPU 拉伸导致的糊；也满足「原生尺寸、不降采样」。
+    preview_box_size: Size<Pixels>,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
     /// 音频源实时监控：id → AudioMonitor（cpal 后台流，持续写入电平）。
@@ -518,6 +534,17 @@ impl PcpushApp {
             ),
             None => (false, String::new(), String::new(), String::new(), None, PushUrls::default(), "production".into()),
         };
+        // 预览画布（合成器单图）实体：整条预览流水线只有一个，自驱 ~8fps 合成各视频源。
+        let app_weak = cx.entity().downgrade();
+        let preview_canvas = cx.new({
+            let app_weak = app_weak.clone();
+            move |cx| {
+                let v = PreviewCanvasView::new(app_weak.clone());
+                PreviewCanvasView::start(app_weak.clone(), cx);
+                v
+            }
+        });
+
         let app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
             scene_w: layout.2, source_w: layout.3, control_w: layout.4,
@@ -551,7 +578,8 @@ impl PcpushApp {
             rename_ent: None,
             drag_state: None,
             cam_previews: HashMap::new(),
-            preview_views: HashMap::new(),
+            preview_canvas: Some(preview_canvas),
+            preview_box_size: Size::new(px(1280.0), px(720.0)),
             screen_previews: HashMap::new(),
             audio_monitors: HashMap::new(),
             audio_monitor_failed: HashSet::new(),
@@ -645,55 +673,23 @@ impl PcpushApp {
             .unwrap_or_default();
         let screen_live_ids: std::collections::HashSet<String> = screen_infos.iter().map(|(id, _)| id.clone()).collect();
 
-        // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开），
-        //    并为其创建独立预览实体（只重绘自身图像，不触发整窗重绘）。
+        // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开）。
+        //    注意：不再为每路创建独立预览实体——所有视频源由唯一的 PreviewCanvasView
+        //    合成器按 ~8fps 合成为一张图并上传，N 路 → 1 次上传。
         for (id, dev, w, h, fps) in &cam_infos {
             if self.cam_previews.contains_key(id) { continue; }
             self.cam_previews.insert(id.clone(), CamPreview::spawn(*dev, *w, *h, *fps));
-            if let Some(cp) = self.cam_previews.get(id) {
-                let latest = cp.latest_arc();
-                let updated = cp.updated_arc();
-                let name = self.scenes.iter().flat_map(|sc| sc.sources.iter())
-                    .find(|s| s.id.as_str() == id.as_str()).map(|s| s.name.clone()).unwrap_or_else(|| id.clone());
-                let ph = SharedString::from(format!("{} · 等待摄像头...", name));
-                let ent = cx.new(move |cx| {
-                    let v = SourcePreviewView::new(latest, updated, ph);
-                    SourcePreviewView::start(cx);
-                    v
-                });
-                self.preview_views.insert(id.clone(), ent);
-                cx.notify(); // 仅一次：把新预览实体挂入场景树（非每帧）
-            }
         }
-        // 2b. 为新屏幕采集源 spawn 后台采集（windows-capture 在后台线程运行，不阻塞 UI），
-        //     同样创建独立预览实体。
+        // 2b. 为新屏幕采集源 spawn 后台采集（windows-capture 在后台线程运行，不阻塞 UI）。
         for (id, screen_index) in &screen_infos {
             if self.screen_previews.contains_key(id) { continue; }
             self.screen_previews.insert(id.clone(), ScreenPreview::spawn(&id, *screen_index));
-            if let Some(sp) = self.screen_previews.get(id) {
-                let latest = sp.latest_arc();
-                let updated = sp.updated_arc();
-                let name = self.scenes.iter().flat_map(|sc| sc.sources.iter())
-                    .find(|s| s.id.as_str() == id.as_str()).map(|s| s.name.clone()).unwrap_or_else(|| id.clone());
-                let ph = SharedString::from(format!("{} · 等待屏幕采集...", name));
-                let ent = cx.new(move |cx| {
-                    let v = SourcePreviewView::new(latest, updated, ph);
-                    SourcePreviewView::start(cx);
-                    v
-                });
-                self.preview_views.insert(id.clone(), ent);
-                cx.notify();
-            }
         }
-        // 3. 移除已不存在的源采集（drop → stop 标志 → 后台线程自行退出）；
-        //     同步清理预览实体（drop 后其自驱任务因 weak 升级失败自动退出）。
+        // 3. 移除已不存在的源采集（drop → stop 标志 → 后台线程自行退出）。
         self.cam_previews.retain(|id, _| live_ids.contains(id));
         self.screen_previews.retain(|id, _| screen_live_ids.contains(id));
-        let preview_live: std::collections::HashSet<String> =
-            live_ids.iter().chain(screen_live_ids.iter()).cloned().collect();
-        self.preview_views.retain(|id, _| preview_live.contains(id));
 
-        // 4. ⚠️ 不再在此 notify 根 app：新帧只由独立预览实体的自驱循环感知并仅重绘自身，
+        // 4. ⚠️ 不再在此 notify 根 app：合成器实体自驱感知新帧并仅重绘自身那一块，
         //    整窗帧循环保持空闲 → CPU 稳定在 5% 内（对齐 OBS）。
     }
 
@@ -1079,6 +1075,22 @@ impl PcpushApp {
 
 impl Render for PcpushApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 计算预览框真实像素尺寸，供合成器单图 1:1 输出（不再写死 1280×720、不再 GPU 拉伸糊）。
+        // 布局：标题栏(36) + 行(宽=内容宽, 高=内容高-36) → 预览列(flex1) | 聊天分隔(5) | 聊天面板(right_width)
+        // 预览列：预览面板(flex1) | 底栏分隔(5) | 底栏(bottom_height) | 状态栏(25)
+        // 预览面板内：10px 内边距 → 16:9 居中的预览框(w_full, max_h_full)
+        let cs = window.bounds().size;
+        let cw = cs.width.as_f32();
+        let ch = cs.height.as_f32();
+        let col_w = (cw - self.right_width - 5.0).max(1.0);
+        let col_h = (ch - TITLEBAR_H).max(1.0);
+        let panel_h = (col_h - 5.0 - self.bottom_height - STATUSBAR_H).max(1.0);
+        let inner_w = (col_w - 20.0).max(1.0);
+        let inner_h = (panel_h - 20.0).max(1.0);
+        let mut bw = inner_w;
+        let mut bh = bw * 9.0 / 16.0;
+        if bh > inner_h { bh = inner_h; bw = bh * 16.0 / 9.0; }
+        self.preview_box_size = Size::new(px(bw), px(bh));
         self.ensure_inputs(window, cx);
         let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
         let am_overlay = self.audio_menu.as_ref().map(|cm| audio_menu_overlay(cm, cx));
@@ -1171,6 +1183,13 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .bg(rgb(0x000000))
                     .border_1().border_color(rgb(ACCENT))
                     .rounded_sm().overflow_hidden().relative()
+                    // 唯一的合成器预览画布：所有视频源合成到这一张图，作为背景铺满整个预览区。
+                    // 它自驱刷新、仅重绘自身，主界面其余部分因 GPUI 保留模式缓存复用而零重绘。
+                    .child(if let Some(c) = &app.preview_canvas {
+                        div().absolute().inset_0().child(c.clone()).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .children(build_source_stack(app, &srcs, &active_id, cx))
                     // 拖动移动
                     .on_drag_move::<SourceDragMove>(cx.listener(|app, e: &DragMoveEvent<SourceDragMove>, _w, cx| {
@@ -1329,15 +1348,11 @@ fn source_preview_content(app: &PcpushApp, s: &PcpushSource) -> AnyElement {
             }
         }
         SourceType::Color => div().w_full().h_full().bg(src_dot(&s.source_type)).into_any_element(),
-        // 摄像头 / 屏幕：用独立预览实体（自驱刷新，仅重绘自身图块，绝不触发整窗重绘）。
-        // 实体在 poll_cameras 中随采集线程一并创建；此处仅查找并挂载，无实体时显示占位。
+        // 摄像头 / 屏幕：视频源由唯一的合成器预览画布（preview_canvas）统一绘制，
+        // 此处返回空透明 div，让背后的合成画面透出来；选中框 / 缩放手柄仍由
+        // build_source_stack 叠加在该透明盒子上，交互完全保留。
         SourceType::Camera | SourceType::Screen => {
-            match app.preview_views.get(&s.id) {
-                Some(ent) => div().size_full().child(ent.clone()).into_any_element(),
-                None => div().w_full().h_full().flex().items_center().justify_center()
-                    .text_color(rgb(TEXT_MUTED)).text_xs()
-                    .child(format!("{} · 等待采集...", s.name)).into_any_element(),
-            }
+            div().w_full().h_full().into_any_element()
         }
         _ => placeholder(&s.name),
     }

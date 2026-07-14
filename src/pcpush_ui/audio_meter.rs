@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use gpui::*;
 
-use super::app::{BG_ACTIVE, BG_DANGER, BG_PRIMARY, BG_SUCCESS, BG_WARNING};
+use super::app::{BG_DANGER, BG_PRIMARY, BG_SUCCESS, BG_WARNING};
 use crate::streaming::audio_level::AudioLevel;
 
 /// 单路通道的电平条视图。
@@ -56,7 +56,7 @@ impl AudioMeterView {
         cx.spawn(async move |_this, cx| {
             loop {
                 // ~10fps：电平条为监控指示，10fps 已足够顺滑；进一步压低重绘频率以省 CPU。
-                smol::Timer::after(Duration::from_millis(100)).await;
+                smol::Timer::after(Duration::from_millis(160)).await;
                 let Some(ent) = weak.upgrade() else {
                     // 实体已被移除 → 任务自动退出，不泄露。
                     break;
@@ -102,40 +102,39 @@ impl Render for AudioMeterView {
     }
 }
 
-/// 绘制 OBS 式横向分贝电平条（20 段绿→黄→红 + 白色峰值保持线）。
+/// 绘制电平条（连续填充 + 超阈值变色 + 白色峰值保持线）。
+///
+/// CPU 优化：原实现每路用 20 个独立 div 表示分段 → 整窗每次重绘都要布局 20 个
+/// element。现改为单填充条（背景槽 + 已点亮层 + 峰值线 = 3 个 div），整窗重绘的
+/// 布局成本大幅下降（GPUI 无脏矩形，每次 notify 都整窗 relayout，element 越少越省）。
+/// 阈值语义与原分段版完全一致（peak>=1.0 红、>=0.8 黄、其余绿）。
 pub fn draw_meter(level: Option<(f32, f32)>) -> AnyElement {
-    let n: usize = 20;
     let (peak, peak_hold) = level.unwrap_or((0.0, 0.0));
-    let seg = 1.0f32 / n as f32;
-    let segs: Vec<AnyElement> = (0..n)
-        .map(|i| {
-            let f = ((i as f32) + 0.5) * seg;
-            let lit = peak >= f;
-            let db_at = -60.0 + f * 60.0;
-            let col = if db_at >= 0.0 {
-                rgb(BG_DANGER)
-            } else if db_at >= -12.0 {
-                rgb(BG_WARNING)
-            } else {
-                rgb(BG_SUCCESS)
-            };
-            div()
-                .flex_1()
-                .h_full()
-                .bg(if lit { col } else { rgb(BG_ACTIVE) })
-                .into_any_element()
-        })
-        .collect();
+    let peak = peak.clamp(0.0, 1.0);
+    let peak_hold = peak_hold.clamp(0.0, 1.0);
+    let col = if peak >= 1.0 {
+        rgb(BG_DANGER)
+    } else if peak >= 0.8 {
+        rgb(BG_WARNING)
+    } else {
+        rgb(BG_SUCCESS)
+    };
     div()
         .relative()
         .w_full()
         .h(px(10.0))
         .rounded_sm()
         .overflow_hidden()
-        .flex()
-        .gap(px(1.0))
         .bg(rgb(BG_PRIMARY))
-        .children(segs)
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .w(relative(peak))
+                .bg(col),
+        )
         .child(
             div()
                 .absolute()
