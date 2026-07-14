@@ -115,13 +115,29 @@ impl CamPreview {
     fn updated_arc(&self) -> Arc<AtomicBool> { self.updated.clone() }
 }
 
-/// VideoFrame(BGRA 4字节, 回调线程已转换) → GPUI RenderImage（直接包装，无逐像素循环）。
+/// VideoFrame(BGRA 4字节) → GPUI RenderImage。
+///
+/// ⚠️ CPU 优化关键：预览只需缩略图级分辨率。先把帧**缩放到预览上限**（长边 ≤640）再上传 GPU，
+/// 上传数据量降约 8~9 倍；逐像素 alpha 兜底也只作用在缩小后的小图上（开销可忽略）。
+/// 这正是与 OBS 对齐的点——OBS 预览也是独立低分辨率 surface，绝不按采集原分辨率每帧全量上传。
 fn frame_to_render(vf: VideoFrame) -> Option<Arc<RenderImage>> {
     let n = (vf.width as usize) * (vf.height as usize);
     if vf.data.len() < n * 4 { return None; }
-    let mut buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(vf.width, vf.height, vf.data)?;
-    // 强制不透明：windows-capture 的 D3D 映射帧 alpha 可能为 0，GPUI 会按透明合成，
-    // 黑色画布背景透出 → 屏幕采集黑屏。摄像头回调已置 A=255，这里统一兜底。
+    let buf = ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(vf.width, vf.height, vf.data)?;
+    // 缩放到预览上限（长边 ≤ PREVIEW_MAX），避免 1080p 全尺寸每帧上传 GPU 的巨额开销。
+    const PREVIEW_MAX: u32 = 640;
+    let (w, h) = (vf.width, vf.height);
+    let buf = if w > PREVIEW_MAX || h > PREVIEW_MAX {
+        let scale = PREVIEW_MAX as f32 / (w.max(h)) as f32;
+        let tw = (w as f32 * scale).max(1.0) as u32;
+        let th = (h as f32 * scale).max(1.0) as u32;
+        image::imageops::resize(&buf, tw, th, image::imageops::FilterType::Nearest)
+    } else {
+        buf
+    };
+    let mut buf = buf;
+    // 强制不透明：windows-capture 的 D3D 映射帧 alpha 可能为 0，GPUI 会按透明合成 → 黑屏。
+    // 现在只作用在缩小后的小图上，开销可忽略。
     for px in buf.pixels_mut() {
         px.0[3] = 255;
     }
@@ -213,20 +229,21 @@ fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
             let Some(app) = weak.upgrade() else { break };
             tick += 1;
             let _ = app.update(cx, |app, cx| {
-                // 摄像头 / 屏幕预览：当前场景含视频源时才轮询（用于 spawn 预览 + 取帧）。
-                // 注意：判定依据是「场景里有没有 Camera/Screen 源」，而非「有没有预览」，
-                // 否则预览永远无从创建（spawn 就在 poll_cameras 内部）。无新帧时不 notify（不重绘）。
-                if app.active_scene_has_video() {
-                    app.poll_cameras(cx);
-                }
-                // 音频监控启停 / 音量同步：低频足够，不触发整窗重绘。
+                // ~4Hz 低频心跳块：仅做「生命周期编排」与采样，绝不每帧重绘整窗。
                 if tick % 8 == 0 {
+                    // 摄像头 / 屏幕预览实体 spawn / 回收（判定依据是「场景是否含视频源」，
+                    // 否则预览永无从创建；具体取帧/重绘由预览实体自身独立驱动，见 preview_view.rs）。
+                    if app.active_scene_has_video() {
+                        app.poll_cameras(cx);
+                    }
+                    // 音频监控启停 / 音量同步：电平条由各自独立实体自驱，这里不触发整窗重绘。
                     app.poll_audio(cx);
                     app.sample_cpu();
-                    // 1Hz 刷新左上角 CPU 读数（整窗重绘一次，开销可忽略）。
-                    if tick % 30 == 0 {
-                        cx.notify();
-                    }
+                }
+                // 1Hz 刷新左上角 CPU 读数（整窗重绘一次，开销可忽略）。与 4Hz 块解耦：
+                // 旧实现把它嵌在 4Hz 块内、因 30 非 8 的整数倍而永不触发，这里是修复。
+                if tick % 30 == 0 {
+                    cx.notify();
                 }
             });
         }
