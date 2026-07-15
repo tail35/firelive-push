@@ -8,6 +8,7 @@ use gpui_component::input::{Enter, Escape, Input, InputState};
 use gpui_component::{Icon, IconName};
 use gpui_component::StyledExt as _;
 use gpui_component::slider::{Slider, SliderState};
+use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
 use super::config::{load_session, save_session};
@@ -1768,24 +1769,26 @@ fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
 
     div().w(px(app.mixer_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("混音器"))
-        .child(div().flex_1().overflow_hidden().p(px(6.0)).flex().flex_col().gap(px(6.0))
-            .children(rows.into_iter().map(|(id, name, st, muted, _is_global)| {
-                let slider = app.audio_sliders.get(&id).cloned();
-                let active = active_id.as_deref() == Some(id.as_str());
-                let renaming = renaming_id.as_deref() == Some(id.as_str());
-                // 确保该通道的电平表独立实体存在（自驱刷新，只重绘自身，不重绘整窗）
-                if !app.audio_meter_views.contains_key(&id) {
-                    let level_arc = app.audio_monitors.get(&id).map(|m| m.level_arc());
-                    let ent = cx.new(move |cx| {
-                        let v = AudioMeterView::new(level_arc, muted);
-                        AudioMeterView::start(cx);
-                        v
-                    });
-                    app.audio_meter_views.insert(id.clone(), ent);
-                }
-                let meter = app.audio_meter_views.get(&id).cloned().unwrap();
-                mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), meter, slider, cx)
-            })))
+        .child(div().flex_1().min_h(px(0.0))   // min-h:0 让视口可被压到「剩余高度」而非被内容撑高；否则 flex 默认 min-height:auto 会把视口撑到内容高，滚动容器无溢出、不显示滚动条
+            .child(div().overflow_y_scrollbar()
+                .child(div().flex().flex_col().gap(px(6.0)).p(px(6.0))
+                    .children(rows.into_iter().map(|(id, name, st, muted, _is_global)| {
+                        let slider = app.audio_sliders.get(&id).cloned();
+                        let active = active_id.as_deref() == Some(id.as_str());
+                        let renaming = renaming_id.as_deref() == Some(id.as_str());
+                        // 确保该通道的电平表独立实体存在（自驱刷新，只重绘自身，不重绘整窗）
+                        if !app.audio_meter_views.contains_key(&id) {
+                            let level_arc = app.audio_monitors.get(&id).map(|m| m.level_arc());
+                            let ent = cx.new(move |cx| {
+                                let v = AudioMeterView::new(level_arc, muted);
+                                AudioMeterView::start(cx);
+                                v
+                            });
+                            app.audio_meter_views.insert(id.clone(), ent);
+                        }
+                        let meter = app.audio_meter_views.get(&id).cloned().unwrap();
+                        mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), meter, slider, cx)
+                    })))))
 }
 
 /// 单条 OBS 式通道条（纵向三行）：
