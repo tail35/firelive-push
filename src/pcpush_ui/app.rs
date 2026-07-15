@@ -1802,12 +1802,16 @@ fn mixer_channel(
 }
 
 /// 三点菜单按钮（⋮）：点击在点击处打开通道菜单。
+/// 方案 B+C：改用 more-vertical.svg 实心圆点图标（笔画饱满、与静音图标同渲染路径）；
+/// 常驻淡底 + 默认提亮，hover 变 ACCENT 蓝底白点，静止状态也明确可点。
 fn dots_button(prefix: &'static str, id: String, cx: &mut Context<PcpushApp>) -> Stateful<Div> {
     let id_open = id.clone();
     div().id(SharedString::from(format!("{}-{}", prefix, id)))
-        .w(px(20.0)).h(px(20.0)).flex().items_center().justify_center().rounded_sm()
-        .cursor_pointer().text_color(rgb(TEXT_MUTED)).hover(|h| h.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_SECONDARY)))
-        .child(div().text_sm().child("⋮"))
+        .w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
+        .bg(rgb(BG_HOVER))
+        .cursor_pointer().text_color(rgb(TEXT_SECONDARY))
+        .hover(|h| h.bg(rgb(ACCENT)).text_color(rgb(0xffffff)))
+        .child(Icon::empty().path("icons/more-vertical.svg").size(px(15.0)))
         .on_mouse_down(MouseButton::Left, cx.listener(move |a, e: &MouseDownEvent, _w, cx| {
             a.open_audio_menu(id_open.clone(), e.position.x.as_f32(), e.position.y.as_f32(), cx);
         }))
