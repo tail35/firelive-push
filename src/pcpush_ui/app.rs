@@ -4,7 +4,7 @@ use gpui::CursorStyle;
 use gpui::Anchor;
 use gpui::{anchored, deferred};
 use gpui::prelude::FluentBuilder as _;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Enter, Escape, Input, InputState};
 use gpui_component::{Icon, IconName};
 use gpui_component::StyledExt as _;
 use gpui_component::slider::{Slider, SliderState};
@@ -485,6 +485,9 @@ pub struct PcpushApp {
     /// 正在重命名的源 id（inline 编辑）
     renaming_source_id: Option<String>,
     rename_ent: Option<Entity<InputState>>,
+    /// 重命名输入框失焦时的提交订阅（仅作 Tab/键盘切焦点的补充；
+    /// 主路径「点外部提交」由合并容器上的 on_mouse_down_out 负责）。
+    rename_blur_sub: Option<Subscription>,
     /// 预览区源拖拽/缩放进行中状态
     drag_state: Option<DragState>,
     /// 摄像头源预览：source_id → CamPreview（持有 CameraCapture + 最新帧）
@@ -541,6 +544,22 @@ impl PcpushApp {
         };
         // 预览画布（合成器单图）实体：整条预览流水线只有一个，自驱 ~8fps 合成各视频源。
         let app_weak = cx.entity().downgrade();
+        // 内联重命名：回车提交 / Esc 取消（仅当处于重命名态）。与「失焦提交」互补，
+        // 让输入框在编辑期间稳定聚焦，不会被任何命中框误判关掉。
+        {
+            let w = app_weak.clone();
+            App::on_action(cx, move |_a: &Enter, cx: &mut App| {
+                if let Some(e) = w.upgrade() {
+                    e.update(cx, |app, cx| { if app.renaming_source_id.is_some() { app.commit_rename(cx); } });
+                }
+            });
+            let w = app_weak.clone();
+            App::on_action(cx, move |_a: &Escape, cx: &mut App| {
+                if let Some(e) = w.upgrade() {
+                    e.update(cx, |app, cx| { if app.renaming_source_id.is_some() { app.cancel_rename(cx); } });
+                }
+            });
+        }
         let preview_canvas = cx.new({
             let app_weak = app_weak.clone();
             move |cx| {
@@ -581,6 +600,7 @@ impl PcpushApp {
             ctx_menu: None,
             renaming_source_id: None,
             rename_ent: None,
+            rename_blur_sub: None,
             drag_state: None,
             cam_previews: HashMap::new(),
             preview_canvas: Some(preview_canvas),
@@ -1006,11 +1026,23 @@ impl PcpushApp {
         }
     }
     fn set_active_source(&mut self, id: String, cx: &mut Context<Self>) {
+        // 正在重命名该源时，点击它（含输入框、图标等任意子区域）一律不响应。
+        // 这是 stop_propagation 之外的双保险：若输入框外层 div 因布局收缩导致
+        // hitbox 未覆盖 Input，stop_propagation 可能不触发，此处直接拦截，避免
+        // 任何重绘冲掉输入焦点。
+        if self.renaming_source_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        // 同 id 重复点击：无状态变化，跳过重绘。
+        if self.active_source_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
         self.active_source_id = Some(id.clone());
         // 切换选中源时取消正在进行的重命名
         if self.renaming_source_id.as_deref() != Some(&id) {
             self.renaming_source_id = None;
             self.rename_ent = None;
+            self.rename_blur_sub = None;
         }
         cx.notify();
     }
@@ -1028,9 +1060,19 @@ impl PcpushApp {
         // 重绘都不会丢焦（之前只靠点击自动聚焦，被同一次点击触发的同步重绘冲掉）。
         let fh = ent.read(cx).focus_handle(cx);
         fh.focus(window, cx);
+        // 「点输入框之外任意处 = 提交」改用失焦提交：输入框失去焦点（点外部/点其它按钮/
+        // 切焦点）时自动提交。基于 focus handle，不依赖任何命中框判断，绝不会把「点输入框
+        // 本身」误判为外部而误提交，从而根除点击输入框失焦的 bug。
+        let sub = cx.on_blur(&fh, window, |app, _w, cx| {
+            if app.renaming_source_id.is_some() {
+                app.commit_rename(cx);
+            }
+        });
+        self.rename_blur_sub = Some(sub);
     }
     /// 提交重命名：读 Input 值写回源名。
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_blur_sub = None;
         if let (Some(id), Some(ent)) = (self.renaming_source_id.clone(), self.rename_ent.clone()) {
             let v = ent.read(cx).value().to_string();
             if !v.is_empty() {
@@ -1050,6 +1092,7 @@ impl PcpushApp {
         cx.notify();
     }
     fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_blur_sub = None;
         self.renaming_source_id = None;
         self.rename_ent = None;
         cx.notify();
@@ -1622,7 +1665,6 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                     let renaming = app.renaming_source_id.as_deref() == Some(s.id.as_str());
                     let is_audio = kind_of_source_type(s.source_type).is_some();
                         div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
-                        .on_mouse_down_out(cx.listener(|a, _e, _w, cx| { if a.rename_ent.is_some() { a.commit_rename(cx); } }))
                         .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
                         .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
                         .cursor_pointer()
@@ -1633,23 +1675,27 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                             cx.notify();
                         }))
                         .child(src_type_icon(&s.source_type, !vis))
-                        .child(div().child(
-                            if renaming {
-                                Input::new(rename_ent.as_ref().unwrap()).text_color(rgb(0x000000)).into_any_element()
-                            } else {
-                                div().child(nm).into_any_element()
-                            }
-                        ))
-                        .child(div().flex_1())
-                        .when(renaming, |w| w
-                            .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
-                                .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                                .child(Icon::new(IconName::Check).text_color(rgb(BG_SUCCESS)).size(px(14.0)))
-                                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.commit_rename(cx))))
-                            .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center().rounded_sm()
-                                .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                                .child(Icon::new(IconName::Close).text_color(rgb(TEXT_MUTED)).size(px(14.0)))
-                                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.cancel_rename(cx)))))
+                        .child(if renaming {
+                            div()
+                                .id(SharedString::from(format!("rename-input-{}", s.id)))
+                                .flex_1().min_w(px(0.0))
+                                .flex().items_center().gap(px(4.0))
+                                // 点该容器「之外」任意处（其它面板/预览/滑块/场景栏等）= 提交收起；
+                                // 点输入框/✓/✗ 属「内部」不触发，按钮各自提交/取消。
+                                .on_mouse_down_out(cx.listener(|a, _e, _w, cx| if a.renaming_source_id.is_some() { a.commit_rename(cx); }))
+                                .child(Input::new(rename_ent.as_ref().unwrap()).text_color(rgb(0x000000)).into_any_element())
+                                .child(div().w(px(20.0)).h(px(20.0)).flex().items_center().justify_center().rounded_sm()
+                                    .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                    .child(Icon::new(IconName::Check).text_color(rgb(BG_SUCCESS)).size(px(14.0)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.commit_rename(cx))))
+                                .child(div().w(px(20.0)).h(px(20.0)).flex().items_center().justify_center().rounded_sm()
+                                    .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                    .child(Icon::new(IconName::Close).text_color(rgb(TEXT_MUTED)).size(px(14.0)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.cancel_rename(cx))))
+                                .into_any_element()
+                        } else {
+                            div().flex_1().min_w(px(0.0)).child(nm).into_any_element()
+                        })
                         .when(!renaming && !is_audio, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
@@ -1770,20 +1816,29 @@ fn mixer_channel(
     div().flex().flex_col().gap(px(4.0)).px(px(8.0)).py(px(6.0)).rounded_sm()
         .bg(rgb(BG_SECONDARY))
         .border_1().border_color(rgb(if active { ACCENT } else { BORDER }))
-        // 点通道之外的任意处（含预览/其他面板）= 提交并收起重命名；点通道内部（含输入框）不触发
-        .on_mouse_down_out(cx.listener(|a, _e, _w, cx| { if a.rename_ent.is_some() { a.commit_rename(cx); } }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_sel.clone(), cx)))
         // ① 名称 + 三点菜单
         .child(div().flex().items_center().gap(px(6.0))
             .child(div().flex_1().min_w(px(0.0)).text_xs()
                 .text_color(rgb(if muted { TEXT_MUTED } else { TEXT_PRIMARY }))
                 .child(if renaming {
-                match rename_ent.as_ref() {
-                    Some(e) => div()
-                        .child(Input::new(e).text_color(rgb(0x000000)))
-                        .into_any_element(),
-                    None => div().child(name.to_string()).into_any_element(),
-                }
+                    div()
+                        .id(SharedString::from(format!("rename-input-{}", id)))
+                        .flex_1().min_w(px(0.0))
+                        .flex().items_center().gap(px(4.0))
+                        // 点该容器「之外」任意处（其它面板/预览/滑块/三点菜单等）= 提交收起；
+                        // 点输入框/✓/✗ 属「内部」不触发，按钮各自提交/取消。
+                        .on_mouse_down_out(cx.listener(|a, _e, _w, cx| if a.renaming_source_id.is_some() { a.commit_rename(cx); }))
+                        .child(Input::new(rename_ent.as_ref().unwrap()).text_color(rgb(0x000000)).into_any_element())
+                        .child(div().w(px(20.0)).h(px(20.0)).flex().items_center().justify_center().rounded_sm()
+                            .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                            .child(Icon::new(IconName::Check).text_color(rgb(BG_SUCCESS)).size(px(14.0)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.commit_rename(cx))))
+                        .child(div().w(px(20.0)).h(px(20.0)).flex().items_center().justify_center().rounded_sm()
+                            .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                            .child(Icon::new(IconName::Close).text_color(rgb(TEXT_MUTED)).size(px(14.0)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.cancel_rename(cx))))
+                        .into_any_element()
                 } else {
                     div().overflow_hidden().child(name.to_string()).into_any_element()
                 }))
