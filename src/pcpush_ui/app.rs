@@ -377,6 +377,10 @@ pub const ACCENT:        u32 = 0x3498db;
 pub const ACCENT_HOVER:  u32 = 0x5dade2;
 pub const BG_HOVER:      u32 = 0x223152;
 
+// 混音器音量滑块配色：gpui-component 的 Slider 用同一个 bar_color 画「已填充」(1.0)
+// 与「未填充轨道」(0.2)，选较亮的蓝灰可让右侧未填充槽在深色面板上仍清晰可见。
+pub const SLIDER_BAR:    u32 = 0x88b8ec;
+
 pub const TITLEBAR_H:    f32 = 36.0;
 pub const STATUSBAR_H:   f32 = 25.0;
 pub const BOTTOMBAR_H:   f32 = 180.0;
@@ -1793,7 +1797,7 @@ fn mixer_channel(
                 .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                 .child(Icon::empty().path(mute_icon_path).text_color(rgb(mute_col)).size(px(15.0)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.audio_toggle_mute(&id_mute, cx))))
-            .child(div().flex_1().min_w(px(0.0)).when_some(slider, |d, s| d.child(Slider::new(&s).horizontal()))))
+            .child(div().flex_1().min_w(px(0.0)).when_some(slider, |d, s| d.child(Slider::new(&s).horizontal().bg(rgb(SLIDER_BAR))))))
         .into_any_element()
 }
 
