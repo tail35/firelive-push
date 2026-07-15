@@ -1,4 +1,5 @@
 use gpui::*;
+use gpui::Focusable;
 use gpui::CursorStyle;
 use gpui::Anchor;
 use gpui::{anchored, deferred};
@@ -1009,16 +1010,20 @@ impl PcpushApp {
         }
         cx.notify();
     }
-    /// 开始重命名：创建 InputState 并填入当前源名。
+    /// 开始重命名：创建 InputState 并填入当前源名，立即把光标聚焦进输入框。
     fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let cur = self.audio_channels.iter().find(|c| c.id == id).map(|c| c.name.clone())
             .or_else(|| self.read_source(&id).map(|(_, n, _, _, _, _, _)| n))
             .unwrap_or_default();
         let ent = cx.new(|cx| InputState::new(window, cx).placeholder("源名称"));
         ent.update(cx, |st, c| { st.set_value(cur, window, c); });
-        self.renaming_source_id = Some(id);
-        self.rename_ent = Some(ent);
+        self.renaming_source_id = Some(id.clone());
+        self.rename_ent = Some(ent.clone());
         cx.notify();
+        // 打开重命名即聚焦：焦点挂在稳定的实体句柄上，之后 set_active_source / 整窗
+        // 重绘都不会丢焦（之前只靠点击自动聚焦，被同一次点击触发的同步重绘冲掉）。
+        let fh = ent.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
     }
     /// 提交重命名：读 Input 值写回源名。
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
@@ -1612,7 +1617,8 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                     let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
                     let renaming = app.renaming_source_id.as_deref() == Some(s.id.as_str());
                     let is_audio = kind_of_source_type(s.source_type).is_some();
-                    div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
+                        div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
+                        .on_mouse_down_out(cx.listener(|a, _e, _w, cx| { if a.rename_ent.is_some() { a.commit_rename(cx); } }))
                         .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
                         .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
                         .cursor_pointer()
@@ -1625,7 +1631,7 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                         .child(src_type_icon(&s.source_type, !vis))
                         .child(div().child(
                             if renaming {
-                                Input::new(rename_ent.as_ref().unwrap()).into_any_element()
+                                Input::new(rename_ent.as_ref().unwrap()).text_color(rgb(0x000000)).into_any_element()
                             } else {
                                 div().child(nm).into_any_element()
                             }
@@ -1760,16 +1766,20 @@ fn mixer_channel(
     div().flex().flex_col().gap(px(4.0)).px(px(8.0)).py(px(6.0)).rounded_sm()
         .bg(rgb(BG_SECONDARY))
         .border_1().border_color(rgb(if active { ACCENT } else { BORDER }))
+        // 点通道之外的任意处（含预览/其他面板）= 提交并收起重命名；点通道内部（含输入框）不触发
+        .on_mouse_down_out(cx.listener(|a, _e, _w, cx| { if a.rename_ent.is_some() { a.commit_rename(cx); } }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_sel.clone(), cx)))
         // ① 名称 + 三点菜单
         .child(div().flex().items_center().gap(px(6.0))
             .child(div().flex_1().min_w(px(0.0)).text_xs()
                 .text_color(rgb(if muted { TEXT_MUTED } else { TEXT_PRIMARY }))
                 .child(if renaming {
-                    match rename_ent.as_ref() {
-                        Some(e) => Input::new(e).into_any_element(),
-                        None => div().child(name.to_string()).into_any_element(),
-                    }
+                match rename_ent.as_ref() {
+                    Some(e) => div()
+                        .child(Input::new(e).text_color(rgb(0x000000)))
+                        .into_any_element(),
+                    None => div().child(name.to_string()).into_any_element(),
+                }
                 } else {
                     div().overflow_hidden().child(name.to_string()).into_any_element()
                 }))
