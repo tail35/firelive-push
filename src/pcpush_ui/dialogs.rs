@@ -1179,9 +1179,11 @@ fn stream_tab(
             div().flex().flex_col().gap(px(6.0))
                 .children(streams.iter().enumerate().map(|(_idx, s)| {
                     let sid = s.id.clone();
-                    div().flex().flex_row().items_center().gap(px(8.0))
+                    let copy_ent = s.url_input.clone();
+                    let copy_url = s.url.clone();
+                    div().flex().flex_row().items_center().gap(px(5.0))
                         .child(
-                            div().w(px(92.0)).flex_shrink_0().text_xs().text_color(rgb(TEXT_MUTED))
+                            div().flex_shrink_0().text_xs().text_color(rgb(TEXT_MUTED))
                                 .child(s.label.clone())
                         )
                         .child(
@@ -1190,6 +1192,18 @@ fn stream_tab(
                             } else {
                                 div().into_any_element()
                             }
+                        )
+                        .child(
+                            div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+                                .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("\u{590d}\u{5236}")
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, _w, cx| {
+                                    let text = copy_ent.as_ref()
+                                        .map(|ent| ent.read(cx).value().to_string())
+                                        .unwrap_or_else(|| copy_url.clone());
+                                    if !text.is_empty() {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                    }
+                                }))
                         )
                         .child(
                             div().px(px(6.0)).py(px(2.0)).rounded_sm()
