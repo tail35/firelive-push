@@ -1219,7 +1219,12 @@ fn stream_tab(
                         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer()
                         .child("+ \u{6dfb}\u{52a0}\u{63a8}\u{6d41}\u{5730}\u{5740}")
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
-                            v.streams.push(StreamItem { id: gen_id(), label: "自定义推流地址".into(), url: String::new(), url_input: None, provider: String::new(), is_custom: true });
+                            let next = v.streams.iter()
+                                .filter_map(|s| s.label.strip_prefix("推流").and_then(|n| n.parse::<usize>().ok()))
+                                .max()
+                                .map(|m| m + 1)
+                                .unwrap_or(1);
+                            v.streams.push(StreamItem { id: gen_id(), label: format!("推流{}", next), url: String::new(), url_input: None, provider: String::new(), is_custom: true });
                             cx.notify();
                         }))
                 )
