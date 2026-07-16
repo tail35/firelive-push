@@ -16,6 +16,7 @@ parking_lot = "0.12"
 sum-tree = { version = "0.2.0", package = "zed-sum-tree" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
 nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded", "decoding"] }
 cpal = "0.15"
 bytes = "1"
@@ -54,6 +55,7 @@ parking_lot.workspace = true
 sum-tree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 nokhwa.workspace = true
 cpal.workspace = true
 flume.workspace = true

@@ -12,8 +12,8 @@ use super::types::*;
 use super::config::{read_server_base_url, http_get_json, http_post_json};
 
 /// 保存会话时，从磁盘旧会话继承用户已拖拽的布局尺寸，
-/// 避免登录/选房时把布局重置为默认值。
-fn save_session_keep_layout(mut s: super::config::Session) {
+/// 避免登录/选房/保存设置时把布局重置为默认值。
+pub(crate) fn save_session_keep_layout(mut s: super::config::Session) {
     if let Some(old) = super::config::load_session() {
         s.right_width = old.right_width;
         s.bottom_height = old.bottom_height;
@@ -27,22 +27,22 @@ fn save_session_keep_layout(mut s: super::config::Session) {
 // ════════════ 后端请求/响应结构 ════════════
 
 #[derive(Serialize)]
-struct LoginReq {
-    username: String,
-    password: String,
+pub(crate) struct LoginReq {
+    pub(crate) username: String,
+    pub(crate) password: String,
 }
 
 #[derive(Deserialize)]
-struct LoginResp {
-    code: i32,
-    message: String,
-    data: Option<LoginData>,
+pub(crate) struct LoginResp {
+    pub(crate) code: i32,
+    pub(crate) message: String,
+    pub(crate) data: Option<LoginData>,
 }
 
 #[derive(Deserialize)]
-struct LoginData {
-    token: String,
-    user: LoginUser,
+pub(crate) struct LoginData {
+    pub(crate) token: String,
+    pub(crate) user: LoginUser,
 }
 
 #[derive(Deserialize)]
@@ -72,10 +72,10 @@ struct RoomListResp {
 
 /// /live-rooms/{id}/urls 响应信封（与登录、房间列表一致：{code,message,data}）
 #[derive(Deserialize)]
-struct RoomUrlsResp {
-    code: i32,
-    message: String,
-    data: Option<LiveRoomUrls>,
+pub(crate) struct RoomUrlsResp {
+    pub code: i32,
+    pub message: String,
+    pub data: Option<LiveRoomUrls>,
 }
 
 #[derive(Clone)]
@@ -192,6 +192,69 @@ pub fn open_forgot_window(cx: &mut App) {
     ).ok();
 }
 
+// ════════ TOKEN 过期提示弹框 ════════
+
+/// token 过期时弹出的提示框：告知用户「登录时间太长，请重新登录」。
+/// 「重新登录」打开登录窗并关闭本框；「稍后」仅关闭本框（保留旧状态）。
+pub fn open_token_expired_dialog(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                Size { width: px(360.0), height: px(190.0) },
+            ))),
+            titlebar: Some(TitlebarOptions { title: Some("提示".into()), appears_transparent: true, traffic_light_position: None }),
+            ..Default::default()
+        },
+        |window, cx| {
+            cx.new(|cx| {
+                let view = cx.new(|cx| TokenExpiredWindow::new(window, cx, main_app.clone()));
+                gpui_component::Root::new(view, window, cx)
+            })
+        },
+    ).ok();
+}
+
+pub struct TokenExpiredWindow {
+    main_app: WeakEntity<PcpushApp>,
+}
+
+impl TokenExpiredWindow {
+    pub fn new(_window: &mut Window, _cx: &mut Context<Self>, main_app: WeakEntity<PcpushApp>) -> Self {
+        Self { main_app }
+    }
+}
+
+impl Render for TokenExpiredWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ma = self.main_app.clone();
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
+            .child(dlg_titlebar("提示", cx))
+            .child(
+                div().p(px(20.0)).flex_1().flex().flex_col().justify_center().gap(px(18.0))
+                    .child(div().text_base().text_color(rgb(TEXT_PRIMARY)).child("登录时间太长，请重新登录"))
+                    .child(
+                        div().flex().gap(px(10.0)).justify_end()
+                            .child(
+                                div().px(px(16.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+                                    .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("稍后")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|_v, _e, w, _cx| { w.remove_window(); }))
+                            )
+                            .child(
+                                div().px(px(16.0)).py(px(6.0)).rounded_sm().bg(rgb(ACCENT))
+                                    .text_color(rgb(0xffffff)).text_xs().cursor_pointer().child("重新登录")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, w, cx| {
+                                        let ma2 = ma.clone();
+                                        open_login_window(cx, ma2);
+                                        w.remove_window();
+                                    }))
+                            )
+                    )
+            )
+            .into_any_element()
+    }
+}
+
 pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
     // 必须推迟到事件处理器（标题栏点击，此时 PcpushApp 被可变借用）结束后再读 main_app，
     // 否则同步 read/update 会触发 GPUI 运行时借用 panic，导致设置窗口打不开。
@@ -274,32 +337,48 @@ impl LoginWindow {
         self.error.clear();
         let base = read_server_base_url();
         let main_app = self.main_app.clone();
+        // 捕获当前已选房间（重登录后续用，避免丢失）
+        let existing_room: Option<ActiveRoom> = match main_app.as_ref().and_then(|m| m.upgrade()) {
+            Some(e) => e.read(cx).active_room.clone(),
+            None => None,
+        };
         let (tx, rx) = oneshot::channel::<Result<LoginResp, String>>();
-        http_post_json(format!("{}/auth/login", base), LoginReq { username: email.clone(), password: pwd }, tx);
+        http_post_json(format!("{}/auth/login", base), LoginReq { username: email.clone(), password: pwd.clone() }, tx);
         cx.spawn_in(w, async move |this, cx| {
             match rx.await {
                 Ok(Ok(resp)) if resp.code == 0 && resp.data.is_some() => {
                     let data = resp.data.unwrap();
                     let uname = data.user_name();
                     let tok = data.token.clone();
+                    let room = existing_room.clone();
                     if let Some(app) = &main_app {
                         app.update(cx, |app, _cx| {
                             app.is_logged_in = true;
                             app.user_name = uname.clone();
                             app.account = email.clone();
                             app.token = tok.clone();
+                            app.active_room = room.clone();
                         }).ok();
                     }
+                    let room_id = room.as_ref().map(|r| r.id).unwrap_or(0);
+                    let room_name = room.as_ref().map(|r| r.name.clone()).unwrap_or_default();
                     save_session_keep_layout(super::config::Session {
                         account: email.clone(),
-                        token: tok,
+                        token: tok.clone(),
                         status: true,
-                        room_id: 0,
-                        room_name: String::new(),
+                        room_id,
+                        room_name: room_name.clone(),
                         env: "production".into(),
                         push_urls: PushUrls::default(),
                         ..super::config::Session::default()
                     });
+                    // 登录成功后：若已选房间，立即用新 token 补拉推流 URL（免重启）
+                    if room_id > 0 {
+                        if let Some(app) = &main_app {
+                            let mut ax = cx.clone(); // AsyncWindowContext，deref 到 AsyncApp
+                            super::app::fetch_and_apply(app.clone(), room_id, room_name, email.clone(), tok, &mut ax);
+                        }
+                    }
                     let _ = cx.update(|window, _app| window.remove_window());
                 }
                 Ok(Ok(resp)) => {
@@ -844,6 +923,8 @@ pub struct SettingsWindow {
     pub auto_start: bool,
     pub auto_vcam: bool,
     pub hw_accel: bool,
+    /// 对主应用的观察订阅：主应用 push_urls 刷新（启动拉取/重新选房）时，设置页自动同步最新地址
+    app_sub: Option<Subscription>,
 }
 
 /// 按环境选取推流地址；所选环境为空时回退到另一个，确保设置页一定显示出一个地址
@@ -868,7 +949,7 @@ impl SettingsWindow {
                 is_custom: false,
             }
         }).collect();
-        Self {
+        let mut this = Self {
             tab: 0,
             main_app,
             streams,
@@ -878,7 +959,61 @@ impl SettingsWindow {
             hotkeys: hk_defaults(),
             language,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
+            app_sub: None,
+        };
+        // 实时绑定主应用 push_urls：启动拉取/重新选房后，设置页自动显示最新推流地址
+        // （不再依赖开门那一刻的快照，解决「重启后设置里还是旧 URL」）
+        if let Some(ma) = this.main_app.clone() {
+            if let Some(ent) = ma.upgrade() {
+                let sub = cx.observe(&ent, move |this, _app, cx| {
+                    this.sync_streams(cx);
+                    cx.notify();
+                });
+                this.app_sub = Some(sub);
+            }
         }
+        this
+    }
+
+    /// 主应用 push_urls 变化时调用：用最新地址重建 streams，
+    /// 但保留用户手动改过的地址（按 provider 比对输入框当前值与原 url 基线）。
+    fn sync_streams(&mut self, cx: &mut Context<Self>) {
+        let live = match &self.main_app {
+            Some(ma) => match ma.upgrade() {
+                Some(e) => e.read(cx).push_urls.clone(),
+                None => return,
+            },
+            None => return,
+        };
+        let custom: Vec<StreamItem> = self.streams.iter().filter(|s| s.is_custom).cloned().collect();
+        let mut streams: Vec<StreamItem> = Vec::new();
+        for (i, e) in live.0.iter().enumerate() {
+            // 找已存在的同名 provider 项；若其输入框当前值与基线 url 不同，说明用户改过 → 保留用户值
+            let existing = self.streams.iter()
+                .find(|s| !s.is_custom && s.provider == e.provider && s.url_input.is_some());
+            let (url, url_input) = if let Some(ex) = existing {
+                let cur = ex.url_input.as_ref()
+                    .map(|ent| ent.read(cx).value().to_string())
+                    .unwrap_or_default();
+                if cur != ex.url {
+                    (e.url.clone(), ex.url_input.clone()) // url 仍保留 live 基线，输入框实体保留用户值
+                } else {
+                    (e.url.clone(), None)
+                }
+            } else {
+                (e.url.clone(), None)
+            };
+            streams.push(StreamItem {
+                id: gen_id(),
+                label: format!("推流{}", i + 1),
+                url,
+                url_input,
+                provider: e.provider.clone(),
+                is_custom: false,
+            });
+        }
+        streams.extend(custom);
+        self.streams = streams;
     }
 
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1198,4 +1333,20 @@ fn general_tab(
                 .child(check_row("\u{4f7f}\u{7528}\u{786c}\u{4ef6}\u{7f16}\u{7801}\u{52a0}\u{901f}", hw_accel, Some("\u{63a8}\u{8350}"), cx, |v| v.hw_accel = !v.hw_accel))
         )
         .into_any_element()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use crate::pcpush_ui::config::token_is_expired;
+
+    // token_is_expired：过期 token 应返回 true；非法 token 一律视为过期（安全侧）。
+    #[test]
+    fn expired_token_detected() {
+        // exp 在 2020 年，早已过期
+        let old = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4IiwiaWF0IjoxNTc3ODM2MjY4LCJleHAiOjE1Nzc5MjI2Njh9.x";
+        assert!(token_is_expired(old), "expired token must be detected");
+        // 非法 token 视为过期
+        assert!(token_is_expired("not-a-jwt"), "malformed token treated as expired");
+    }
 }

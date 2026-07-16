@@ -1,5 +1,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use base64::Engine;
 use std::path::PathBuf;
 
 use super::types::PushUrls;
@@ -49,6 +51,35 @@ impl Default for Session {
             control_w: def_control_w(),
         }
     }
+}
+
+/// 本地解码 JWT 的 `exp` 字段，判断 token 是否已过期。
+/// 解码 / 解析失败一律视为已过期（安全侧），由调用方弹框提示用户重新登录。
+pub fn token_is_expired(token: &str) -> bool {
+    let payload = match token.split('.').nth(1) {
+        Some(p) => p,
+        None => return true,
+    };
+    let bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) {
+        Ok(b) => b,
+        Err(_) => match base64::engine::general_purpose::STANDARD.decode(payload) {
+            Ok(b) => b,
+            Err(_) => return true,
+        },
+    };
+    let v: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    let exp = match v.get("exp").and_then(|e| e.as_i64()) {
+        Some(e) => e,
+        None => return true,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    exp < now
 }
 
 // ── firepush.toml 解析 ──

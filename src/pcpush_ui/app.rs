@@ -11,7 +11,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session};
+use super::config::{load_session, save_session, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -25,6 +25,98 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
 use std::time::Duration;
+use futures::channel::oneshot;
+
+// ── 启动拉取推流 URL ──
+// 已登录且已选房间：若 token 已过期 → 弹框提示「登录时间太长，请重新登录」，
+// 由用户手动重新登录（不再静默续期）；token 有效则直接拉取最新推流 URL。
+
+/// 启动入口：检查 token 是否过期。
+/// 过期 → 弹框提示重新登录；未过期 → 拉取最新推流 URL 覆盖本地旧值。
+pub(crate) fn ensure_push_urls(
+    app_weak: WeakEntity<PcpushApp>,
+    room_id: i64,
+    room_name: String,
+    account: String,
+    token: String,
+    cx: &App,
+) {
+    if token_is_expired(&token) {
+        let app_weak2 = app_weak.clone();
+        cx.spawn(async move |cx| {
+            cx.update(|app| { open_token_expired_dialog(app, app_weak2.clone()); });
+        }).detach();
+        return;
+    }
+    let mut ax = cx.to_async();
+    fetch_and_apply(app_weak, room_id, room_name, account, token, &mut ax);
+}
+
+/// 用指定 token 拉取推流 URL；成功则更新并写回，失败提示仍用旧 URL。
+pub(crate) fn fetch_and_apply(
+    app_weak: WeakEntity<PcpushApp>,
+    room_id: i64,
+    room_name: String,
+    account: String,
+    token: String,
+    cx: &mut AsyncApp,
+) {
+    let base = read_server_base_url();
+    let (tx, rx) = oneshot::channel::<Result<RoomUrlsResp, String>>();
+    http_get_json(format!("{}/live-rooms/{}/urls", base, room_id), token.clone(), tx);
+    cx.spawn(async move |cx| {
+        match rx.await {
+            Ok(Ok(resp)) if resp.code == 0 && resp.data.is_some() => {
+                apply_and_save(app_weak.clone(), room_id, room_name, account, token, resp, cx);
+            }
+            _ => {
+                // token 有效但拉取失败（网络/后端问题）→ 仍用旧 URL，提示拉取失败。
+                app_weak.update(cx, |app, cx| {
+                    app.notice = Some("拉取新的推流url失败，现在用的是旧的推流url".into());
+                    cx.notify();
+                }).ok();
+            }
+        }
+    }).detach();
+}
+
+/// 拉取成功：刷新主应用 token/URL 并写回 session。
+fn apply_and_save(
+    app_weak: WeakEntity<PcpushApp>,
+    room_id: i64,
+    room_name: String,
+    account: String,
+    token: String,
+    resp: RoomUrlsResp,
+    cx: &mut AsyncApp,
+) {
+    let urls = resp.data.unwrap();
+    let env = urls.env.clone();
+    let push = urls.push_urls.clone();
+    app_weak.update(cx, |app, cx| {
+        app.token = token.clone(); // 关键：同步刷新主应用 token，避免后续请求仍用过期 token
+        app.push_urls = push.clone();
+        app.push_env = env.clone();
+        app.notice = Some("已更新推流地址".into());
+        cx.notify();
+    }).ok();
+    // 成功提示 3 秒后自动清除
+    let app_weak3 = app_weak.clone();
+    cx.spawn(async move |cx| {
+        smol::Timer::after(std::time::Duration::from_secs(3)).await;
+        app_weak3.update(cx, |app, cx| { app.notice = None; cx.notify(); }).ok();
+    });
+    save_session_keep_layout(Session {
+        account: account.clone(),
+        token,
+        status: true,
+        room_id,
+        room_name,
+        env,
+        push_urls: push,
+        ..Session::default()
+    });
+}
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
 #[derive(Clone, Copy, PartialEq)]
@@ -489,6 +581,8 @@ pub struct PcpushApp {
     /// 重命名输入框失焦时的提交订阅（仅作 Tab/键盘切焦点的补充；
     /// 主路径「点外部提交」由合并容器上的 on_mouse_down_out 负责）。
     rename_blur_sub: Option<Subscription>,
+    /// 启动拉取推流 URL 失败时的提示（状态栏显示，提示用户当前用的是旧 URL）。
+    notice: Option<String>,
     /// 预览区源拖拽/缩放进行中状态
     drag_state: Option<DragState>,
     /// 摄像头源预览：source_id → CamPreview（持有 CameraCapture + 最新帧）
@@ -570,10 +664,19 @@ impl PcpushApp {
             }
         });
 
-        let app_self = Self {
+            // 启动拉取：已登录且已选房间 → 重新向服务器拉取推流 URL（覆盖本地缓存的旧值）。
+        // 若 token 已过期 → 弹框提示「登录时间太长，请重新登录」，由用户手动重新登录。
+        if is_logged_in && active_room.is_some() {
+            let room_id = active_room.as_ref().unwrap().id;
+            let room_name = active_room.as_ref().unwrap().name.clone();
+            ensure_push_urls(app_weak.clone(), room_id, room_name, account.clone(), token.clone(), cx);
+        }
+
+    let app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
             scene_w: layout.2, source_w: layout.3, control_w: layout.4,
             drag: None,
+            notice: None,
             is_streaming: false, is_recording: false,
             is_logged_in, user_name,
             account, token,
@@ -1944,6 +2047,7 @@ fn status_bar(app: &PcpushApp) -> impl IntoElement {
     let sd = if app.is_streaming { rgb(0xef4444) } else { rgb(0x6b7280) };
     let rd = if app.is_recording { rgb(0xef4444) } else { rgb(0x6b7280) };
     let nd = if app.is_streaming { if app.fps_drop > 5 { rgb(0xf59e0b) } else { rgb(0x22c55e) } } else { rgb(0x6b7280) };
+    let notice_msg = app.notice.clone();
     div().h(px(STATUSBAR_H)).flex().items_center().px(px(6.0)).gap(px(3.0)).flex_shrink_0()
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(sd))
         .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("推流:{}", app.stream_dur)))
@@ -1966,6 +2070,9 @@ fn status_bar(app: &PcpushApp) -> impl IntoElement {
         .child(div().text_color(rgba(0xffffff8c)).text_sm().child("60fps"))
         .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(nd))
+        .when(notice_msg.is_some(), |this| {
+            this.child(div().text_color(rgb(0xf59e0b)).text_xs().child(notice_msg.clone().unwrap_or_default()))
+        })
 }
 
 // ════════════ CHAT PANEL ════════════
