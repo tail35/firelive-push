@@ -992,14 +992,9 @@ impl SettingsWindow {
             let existing = self.streams.iter()
                 .find(|s| !s.is_custom && s.provider == e.provider && s.url_input.is_some());
             let (url, url_input) = if let Some(ex) = existing {
-                let cur = ex.url_input.as_ref()
-                    .map(|ent| ent.read(cx).value().to_string())
-                    .unwrap_or_default();
-                if cur != ex.url {
-                    (e.url.clone(), ex.url_input.clone()) // url 仍保留 live 基线，输入框实体保留用户值
-                } else {
-                    (e.url.clone(), None)
-                }
+                // 始终保留已存在的输入框实体，避免重建导致光标/滚动位置被重置，
+                // 让用户能稳定用 End 键 / 鼠标拖动查看完整推流地址
+                (e.url.clone(), ex.url_input.clone())
             } else {
                 (e.url.clone(), None)
             };
