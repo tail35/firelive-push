@@ -125,14 +125,22 @@ impl VideoEncoder {
         loop {
             match self.encoder.receive_packet(&mut self.packet) {
                 Ok(()) => {
-                    let data = self.packet.data().unwrap_or(&[]).to_vec();
-                    let is_key = self.packet.is_key();
-                    packets.push(EncodedPacket {
-                        data,
-                        is_keyframe: is_key,
-                        timestamp_ms: pts as u64,
-                        kind: PacketKind::Video,
-                    });
+                    if let Some(raw) = self.packet.data() {
+                        let is_key = self.packet.is_key();
+                        // libx264 输出 Annex B（起始码）裸 NALU。ffmpeg 的 flv/rtmp muxer
+                        // 会自行用 extract_extradata BSF 解析 Annex B、抽取 SPS/PPS 生成
+                        // AVCDecoderConfigurationRecord（sequence header），并把包改写为
+                        // AVCC 写出。因此这里【直接透传 Annex B 原始字节】，不要手动做
+                        // Annex B→AVCC 转换——手动转换会让 BSF 把 4 字节长度前缀误当成
+                        // 数据，报 "Failed to parse header of NALU (type 0)" 导致整包写入失败。
+                        // （与 flush() 保持一致：flush 也是直接输出原始字节。）
+                        packets.push(EncodedPacket {
+                            data: raw.to_vec(),
+                            is_keyframe: is_key,
+                            timestamp_ms: pts as u64,
+                            kind: PacketKind::Video,
+                        });
+                    }
                 }
                 Err(e) => {
                     let err_str = format!("{:?}", e);
@@ -180,6 +188,11 @@ impl VideoEncoder {
     pub fn output_resolution(&self) -> (u32, u32) {
         (self.output_width, self.output_height)
     }
+
+    /// 暴露底层 ffmpeg 编码器上下文，供 RTMP muxer 拷入 codecpar（SPS/PPS 等）。
+    pub fn context(&self) -> &ffmpeg::codec::Context {
+        self.encoder.as_ref()
+    }
 }
 
 impl VideoEncoderTrait for VideoEncoder {
@@ -204,6 +217,9 @@ pub struct AudioEncoder {
     frame_samples: usize,
     start_time: Instant,
     packet: Packet,
+    /// 已渲染样本数，用于给每个 AAC 包打单调递增的 PTS/DTS（FLV muxer 要求 DTS 单调递增，
+    /// 否则报 "non-monotonically increasing DTS" 并拒绝写入）。
+    rendered_samples: u64,
 }
 
 impl AudioEncoder {
@@ -226,7 +242,10 @@ impl AudioEncoder {
 
         encoder.set_rate(sample_rate as i32);
         encoder.set_channel_layout(ffmpeg::ChannelLayout::default(channels as i32));
-        encoder.set_format(format::Sample::F32(format::sample::Type::Packed));
+        // ⚠️ AAC 编码器只接受 fltp（planar f32），不接受 packed f32。
+        // 采集端（MicCapture/DesktopAudioCapture）产出的是交错(packed) f32，
+        // 在 encode_raw_aac 里做去交错后喂给 planar 帧。
+        encoder.set_format(format::Sample::F32(format::sample::Type::Planar));
         encoder.set_bit_rate((bitrate_kbps * 1000) as _);
         encoder.set_time_base(Rational(1, sample_rate as i32));
 
@@ -252,6 +271,7 @@ impl AudioEncoder {
             frame_samples: frame_size,
             start_time: Instant::now(),
             packet: Packet::empty(),
+            rendered_samples: 0,
         })
     }
 
@@ -268,15 +288,18 @@ impl AudioEncoder {
             let chunk = &samples[pos..pos + frame_step];
             pos += frame_step;
 
+            // AAC 只接受 fltp：构造 planar 帧，并把交错的 chunk 去交错写入每个声道的 plane。
             let mut audio_frame = frame::Audio::new(
-                format::Sample::F32(format::sample::Type::Packed),
+                format::Sample::F32(format::sample::Type::Planar),
                 self.frame_samples,
                 ffmpeg::ChannelLayout::default(self.input_channels as i32),
             );
             audio_frame.set_rate(self.input_sample_rate);
-            {
-                let plane = audio_frame.plane_mut::<f32>(0);
-                plane.copy_from_slice(chunk);
+            for c in 0..channels {
+                let plane = audio_frame.plane_mut::<f32>(c);
+                for i in 0..self.frame_samples {
+                    plane[i] = chunk[i * channels + c];
+                }
             }
 
             let pts = self.start_time.elapsed().as_millis() as i64;
@@ -289,11 +312,16 @@ impl AudioEncoder {
             loop {
                 match self.encoder.receive_packet(&mut self.packet) {
                     Ok(()) => {
-                        if let Some(d) = self.packet.data() {
+                        if let Some(raw) = self.packet.data() {
+                            // 原始 AAC 帧（无 ADTS）。muxer 会用编码器 codecpar 的
+                            // AudioSpecificConfig 作为 sequence header 发出。
+                            // 用已渲染样本数推导单调递增时间戳，避免 FLV muxer 拒绝。
+                            let ts_ms = self.rendered_samples * 1000 / self.input_sample_rate as u64;
+                            self.rendered_samples += self.frame_samples as u64;
                             packets.push(EncodedPacket {
-                                data: d.to_vec(),
-                                is_keyframe: true,
-                                timestamp_ms: pts as u64,
+                                data: raw.to_vec(),
+                                is_keyframe: false,
+                                timestamp_ms: ts_ms as u64,
                                 kind: PacketKind::Audio,
                             });
                         }
@@ -351,3 +379,17 @@ impl AudioEncoderTrait for AudioEncoder {
         AudioEncoder::flush(self)
     }
 }
+
+impl AudioEncoder {
+    /// 暴露底层 ffmpeg 编码器上下文，供 RTMP muxer 拷入 codecpar（AudioSpecificConfig）。
+    pub fn context(&self) -> &ffmpeg::codec::Context {
+        self.encoder.as_ref()
+    }
+}
+
+// ── RTMP/FLV 封装说明 ──
+// ffmpeg 的 H.264/AAC 编码器输出是「裸流」（视频=Annex B 起始码 NALU；音频=raw AAC）。
+// 推流侧（`pusher.rs` 的 ffmpeg flv/rtmp muxer）会自行处理 Annex B→AVCC 的封装与
+// AudioSpecificConfig 的 sequence header 生成，因此编码器这里直接透传原始字节即可，
+// 不要手动做 NALU 拆分/AVCC 长度前缀转换（否则 muxer 的 extract_extradata BSF 会误读）。
+

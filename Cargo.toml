@@ -71,12 +71,15 @@ toml.workspace = true
 futures.workspace = true
 rfd = { workspace = true }
 image = "0.25"
+# 真推流管线依赖（仅 live feature 启用时编译，避免污染默认构建）
+ffmpeg-next = { version = "8", optional = true }
+rml_rtmp = { version = "0.8", optional = true }
+windows-core = { version = "0.58", optional = true }
 
 [features]
-# 推流管线（ffmpeg 编码 / rtmp 推送 / D3D 预览）默认关闭：本机未配置 ffmpeg 系统库，
-# 且 UI6 的源管理对话框暂不需要真推流。将来要启用真推流时，打开此 feature 并补齐
-# ffmpeg_next / rml_rtmp / windows_core 依赖即可（streaming 模块相关代码已用 cfg 预留）。
-live = []
+# 推流管线（ffmpeg 编码 / rtmp 推送 / D3D 预览）。开启 live 即拉入相关依赖并编译
+# streaming 模块 encoder/pusher/preview 与 StreamingEngine（代码已用 cfg 预留）。
+live = ["ffmpeg-next", "rml_rtmp", "windows-core"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-capture = "2"

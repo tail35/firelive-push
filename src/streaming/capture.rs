@@ -718,6 +718,62 @@ impl AudioGrabber for MicCapture {
     }
 }
 
+// ═══════ Synthetic Tone (self-test audio source) ═══════
+
+/// 自测用合成音源：生成 440Hz 正弦波（交错 f32 PCM），实现 AudioGrabber。
+/// 在没有真实麦克风/系统声音的设备上，用它验证「采集→转码(AAC)→推流」整链是否通畅。
+pub struct SyntheticTone {
+    sample_rate: u32,
+    channels: u16,
+    frame_samples: usize,
+    phase: f64,
+    freq: f64,
+}
+
+impl SyntheticTone {
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            frame_samples: 1024,
+            phase: 0.0,
+            freq: 440.0,
+        }
+    }
+
+    pub fn grab_packets(&mut self) -> Result<Vec<EncodedPacket>, StreamingError> {
+        let ch = self.channels as usize;
+        let total = self.frame_samples * ch;
+        let mut samples = vec![0f32; total];
+        let step = 2.0 * std::f64::consts::PI * self.freq / self.sample_rate as f64;
+        for i in 0..self.frame_samples {
+            let v = (self.phase + step * i as f64).sin() * 0.2;
+            for c in 0..ch {
+                samples[i * ch + c] = v as f32;
+            }
+        }
+        self.phase =
+            (self.phase + step * self.frame_samples as f64) % (2.0 * std::f64::consts::PI);
+        Ok(vec![EncodedPacket {
+            data: bytemuck::cast_slice(&samples).to_vec(),
+            is_keyframe: true,
+            timestamp_ms: 0,
+            kind: PacketKind::Audio,
+        }])
+    }
+
+    pub fn stop(&mut self) {}
+}
+
+impl AudioGrabber for SyntheticTone {
+    fn grab_packets(&mut self) -> Result<Vec<EncodedPacket>, StreamingError> {
+        SyntheticTone::grab_packets(self)
+    }
+    fn stop(&mut self) {
+        SyntheticTone::stop(self)
+    }
+}
+
 pub use crate::streaming::desktop_audio::DesktopAudioCapture;
 
 #[cfg(test)]

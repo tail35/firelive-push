@@ -2,6 +2,7 @@ use gpui::*;
 use gpui::AssetSource;
 use gpui_component_assets::Assets as BaseAssets;
 use std::borrow::Cow;
+use std::io::Write;
 mod pcpush_ui;
 mod config;
 mod streaming;
@@ -66,7 +67,55 @@ impl AssetSource for FirepushAssets {
     }
 }
 
+struct FileLogger {
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+impl log::Log for FileLogger {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record) {
+        if let Ok(mut f) = self.file.lock() {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let _ = writeln!(
+                f,
+                "[{}.{:03}] {:>5} {}",
+                t.as_secs(),
+                t.subsec_millis(),
+                record.level(),
+                record.args()
+            );
+        }
+    }
+    fn flush(&self) {
+        let _ = self.file.lock().map(|mut f| f.flush());
+    }
+}
+
+/// 初始化文件日志（GUI 程序无控制台，必须把日志落盘才能事后排查推流问题）。
+/// 写到 %APPDATA%/firepush/firepush.log。仅首次调用生效（重复调用被忽略）。
+fn init_file_logger() {
+    if let Some(dir) = dirs::config_dir() {
+        let dir = dir.join("firepush");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("firepush.log"))
+        {
+            let _ = log::set_boxed_logger(Box::new(FileLogger {
+                file: std::sync::Mutex::new(f),
+            }))
+            .map(|()| log::set_max_level(log::LevelFilter::Info));
+        }
+    }
+}
+
 fn main() {
+    init_file_logger();
     gpui_platform::application()
         .with_assets(FirepushAssets)
         .run(move |cx: &mut App| {
@@ -102,4 +151,217 @@ fn main() {
             )
             .expect("Failed to open window");
         });
+}
+
+// ── 自测：用环境变量 RTMP_PUSH_URL 指定的真实推流地址做端到端验证（不依赖本地 mediamtx）──
+// 用法：RTMP_PUSH_URL="rtmp://host/app/key" cargo test --features live --bin firepush push_to_rtmp_url -- --nocapture
+// 未设置该变量时测试自动跳过，避免污染默认 `cargo test`。
+// ── 自测：端到端真实推流（采集→转码→推流）──────────────────────────────────
+// 用法（任选其一）：
+//   1) 显式给地址：  RTMP_PUSH_URL="rtmp://host/app/key" cargo test --features live --bin firepush push_to_rtmp_url -- --nocapture
+//   2) 自动用已登录保存的地址：  cargo test --features live --bin firepush push_to_rtmp_url -- --nocapture
+//      自测会从 %APPDATA%/firepush/config/login.json 读取"获取的服务器推流url"（优先未过期的 tc），
+//      直接推向真实服务器，验证"video_packets>0 且 push_errors==0"。
+// 未设置地址且无登录态时测试自动跳过，避免污染默认 `cargo test`。
+#[cfg(all(test, feature = "live"))]
+mod rtmp_self_test {
+    use crate::streaming::{LiveCanvas, StreamingConfig, StreamingEngine, VideoSource};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[derive(serde::Deserialize)]
+    struct LoginJson {
+        #[serde(default)]
+        push_urls: Vec<PushEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PushEntry {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        url: String,
+    }
+
+    /// 隐藏推流地址里的 txSecret/wsSecret/txTime 等敏感查询参数，日志里只留 host/app/stream。
+    fn mask_secret(url: &str) -> String {
+        match url.find('?') {
+            Some(i) => format!("{}?<hidden>", &url[..i]),
+            None => url.to_string(),
+        }
+    }
+
+    /// 解析 query 里的 txTime(hex)/wsTime(decimal)，过期返回 true。
+    fn url_expired(url: &str) -> bool {
+        if let Some(q) = url.find('?').map(|i| &url[i + 1..]) {
+            for kv in q.split('&') {
+                let mut it = kv.splitn(2, '=');
+                let k = it.next().unwrap_or("");
+                let v = it.next().unwrap_or("");
+                let ts = if k == "txTime" {
+                    u64::from_str_radix(v, 16).ok()
+                } else if k == "wsTime" {
+                    v.parse::<u64>().ok()
+                } else {
+                    None
+                };
+                if let Some(ts) = ts {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if ts < now {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 获取一个可用（未过期）的推流地址：环境变量 > 已登录保存的地址。
+    fn obtain_push_url() -> Option<(String, String)> {
+        // 1) 环境变量优先（用户显式提供的全新地址）
+        if let Ok(u) = std::env::var("RTMP_PUSH_URL") {
+            if !u.is_empty() {
+                return Some((u, "env:RTMP_PUSH_URL".into()));
+            }
+        }
+        // 2) 已登录保存的推流地址（token 仍有效时由后台下发，即"获取的服务器推流url"）
+        if let Some(dir) = dirs::config_dir() {
+            let p = dir
+                .join("firepush")
+                .join("config")
+                .join("login.json");
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                if let Ok(lj) = serde_json::from_str::<LoginJson>(&s) {
+                    // 优先未过期的 tc，其次任意未过期的
+                    for e in lj.push_urls.iter() {
+                        if e.provider == "tc" && !url_expired(&e.url) {
+                            return Some((e.url.clone(), format!("login.json[{}]", e.provider)));
+                        }
+                    }
+                    for e in lj.push_urls.iter() {
+                        if !url_expired(&e.url) {
+                            return Some((e.url.clone(), format!("login.json[{}]", e.provider)));
+                        }
+                    }
+                    if let Some(e) = lj.push_urls.first() {
+                        return Some((
+                            e.url.clone(),
+                            format!("login.json[{}](未做过期校验)", e.provider),
+                        ));
+                    }
+                } else {
+                    println!("[SELFTEST] 解析 login.json 失败");
+                }
+            } else {
+                println!("[SELFTEST] 未找到 login.json（请先在 GUI 登录）");
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn push_to_rtmp_url() {
+        // 初始化日志：让引擎的 log::info!/error! 在 --nocapture 下可见（GUI 里走 FileLogger）
+        let _ = env_logger::builder()
+            .filter_level(log::LevelFilter::Info)
+            .is_test(true)
+            .try_init();
+
+        let (url, source) = match obtain_push_url() {
+            Some(x) => x,
+            None => {
+                println!("[SELFTEST] 未找到可用推流地址：请设置 RTMP_PUSH_URL 或在 GUI 登录后重试");
+                return;
+            }
+        };
+        println!(
+            "[SELFTEST] 使用推流地址来源: {} | 地址: {}",
+            source,
+            mask_secret(&url)
+        );
+
+        // 采集：造一个"活的"测试画面（每帧平移的彩色条），证明推流的是真实视频帧。
+        let w = 640u32;
+        let h = 360u32;
+        let canvas: Arc<LiveCanvas> = LiveCanvas::new(w, h);
+        let pub_canvas = canvas.clone();
+        let pub_thread = std::thread::spawn(move || {
+            let mut phase: u32 = 0;
+            for _ in 0..400 {
+                phase = phase.wrapping_add(3);
+                let mut frame = vec![0u8; (w * h * 4) as usize];
+                let shift = phase as usize;
+                for y in 0..h as usize {
+                    let g = ((y + shift) % 256) as u8;
+                    for x in 0..w as usize {
+                        let i = (y * w as usize + x) * 4;
+                        frame[i] = ((x + shift) % 256) as u8; // R
+                        frame[i + 1] = g; // G
+                        frame[i + 2] = 128; // B
+                        frame[i + 3] = 255; // A
+                    }
+                }
+                pub_canvas.publish(frame, w, h);
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+
+        // 转码 + 推流配置
+        let mut cfg = StreamingConfig::default();
+        cfg.rtmp_primary_url = url.clone();
+        cfg.video_source = VideoSource::Camera;
+        cfg.output_width = w;
+        cfg.output_height = h;
+        cfg.fps = 30;
+        cfg.desktop_audio = false;
+        cfg.microphone_device = None;
+        cfg.test_tone = true; // 无真实音源时注入合成正弦波，验证音频整链
+
+        let start = Instant::now();
+        let mut engine = match StreamingEngine::start(cfg, canvas.clone()) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = pub_thread.join();
+                panic!("[SELFTEST] start 失败: {:?}", e);
+            }
+        };
+        println!(
+            "[SELFTEST] 引擎已启动，等待与服务器建立 RTMP 连接 (最多 15s) -> {}",
+            mask_secret(&url)
+        );
+        match engine.wait_connected(Duration::from_secs(15)) {
+            Ok(()) => println!("[SELFTEST] ✅ 已与服务器建立 RTMP 连接 (write_header 成功)"),
+            Err(e) => {
+                let _ = engine.stop();
+                let _ = pub_thread.join();
+                panic!("[SELFTEST] ❌ 连接失败: {}", e);
+            }
+        }
+
+        // 推 8 秒，期间引擎持续写视频包
+        let push_secs = 8u64;
+        std::thread::sleep(Duration::from_secs(push_secs));
+        let v = engine.video_packets();
+        let a = engine.audio_packets();
+        let errs = engine.push_error_count();
+        println!(
+            "[SELFTEST] 推流 {}s: video_packets={} audio_packets={} push_errors={}",
+            push_secs, v, a, errs
+        );
+        let _ = engine.stop();
+        let _ = pub_thread.join();
+        println!("[SELFTEST] 总耗时 {:.1}s", start.elapsed().as_secs_f64());
+        if v == 0 || a == 0 || errs > 0 {
+            panic!(
+                "[SELFTEST] ❌ 推流未真正写出数据 (video_packets={}, audio_packets={}, push_errors={})",
+                v, a, errs
+            );
+        }
+        println!(
+            "[SELFTEST] ✅ 推流成功：服务器已接收视频包 {} 个，写包错误 {} 个",
+            v, errs
+        );
+    }
 }

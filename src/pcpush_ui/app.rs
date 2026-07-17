@@ -21,6 +21,9 @@ use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
+use crate::streaming::LiveCanvas;
+#[cfg(feature = "live")]
+use crate::streaming::{StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
@@ -309,10 +312,9 @@ pub fn composite_preview(app: &PcpushApp) -> Option<Arc<RenderImage>> {
     }
     if !any_updated { return None; } // 无新帧 → 不重绘、不重上传，省 CPU
 
-    // 输出尺寸 = 预览框真实像素（1:1，避免写死 1280×720 再被 GPU 拉伸糊；原生尺寸不人为降采样）。
-    // 上限钳制以防超大窗口导致合成像素爆炸、CPU 反升。
-    let W = (app.preview_box_size.width.as_f32() as u32).clamp(1, 3840);
-    let H = (app.preview_box_size.height.as_f32() as u32).clamp(1, 2160);
+    // 输出尺寸固定为推流输出分辨率：预览与推流共用同一张画布（所见即所推，OBS 式单次合成）。
+    let W = app.stream_out_w.max(1);
+    let H = app.stream_out_h.max(1);
     let mut buf: Vec<u8> = vec![0u8; (W * H * 4) as usize];
     for px in buf.chunks_mut(4) { px[3] = 255; } // 不透明黑底
 
@@ -346,10 +348,13 @@ pub fn composite_preview(app: &PcpushApp) -> Option<Arc<RenderImage>> {
             }
         }
     }
+    let canvas_bgra = buf.clone();
     let img = match ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(W, H, buf) {
         Some(img) => img,
         None => return None,
     };
+    // 发布到共享画布：推流引擎读取这张图编码（OBS 式单次合成，预览与推流同源同图）
+    app.live_canvas.publish(canvas_bgra, W, H);
     Some(Arc::new(RenderImage::new(vec![ImageFrame::new(img)])))
 }
 
@@ -595,6 +600,14 @@ pub struct PcpushApp {
     preview_box_size: Size<Pixels>,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
+    /// 共享合成画布（OBS 式单次采集+单次合成：预览与推流共用同一张图）
+    live_canvas: Arc<LiveCanvas>,
+    /// 推流输出分辨率（合成器与编码器统一用此分辨率；所见即所推）
+    stream_out_w: u32,
+    stream_out_h: u32,
+    /// 推流引擎句柄（仅 live feature 下存在）
+    #[cfg(feature = "live")]
+    stream_engine: Option<StreamingEngine>,
     /// 音频源实时监控：id → AudioMonitor（cpal 后台流，持续写入电平）。
     /// key 兼容「全局混音通道 id」与「源面板音频源 id」。
     audio_monitors: HashMap<String, AudioMonitor>,
@@ -710,6 +723,11 @@ impl PcpushApp {
             preview_canvas: Some(preview_canvas),
             preview_box_size: Size::new(px(1280.0), px(720.0)),
             screen_previews: HashMap::new(),
+            live_canvas: LiveCanvas::new(1280, 720),
+            stream_out_w: 1280,
+            stream_out_h: 720,
+            #[cfg(feature = "live")]
+            stream_engine: None,
             audio_monitors: HashMap::new(),
             audio_monitor_failed: HashSet::new(),
             audio_channels: vec![
@@ -729,7 +747,123 @@ impl PcpushApp {
         app_self
     }
 
-    fn toggle_stream(&mut self, _cx: &mut Context<Self>) { self.is_streaming = !self.is_streaming; _cx.notify(); }
+    /// 开始/停止直播：真正启动或停止推流引擎（OBS 式管线）。
+    /// 引擎复用 UI 已持有的采集与共享画布，绝不在引擎内二次开摄像头/屏幕。
+    fn toggle_stream(&mut self, cx: &mut Context<Self>) {
+        self.is_streaming = !self.is_streaming;
+        #[cfg(feature = "live")]
+        {
+            if self.is_streaming {
+                match self.build_stream_config() {
+                    Some(cfg) => match StreamingEngine::start(cfg, self.live_canvas.clone()) {
+                        Ok(eng) => {
+                            let st = eng.status.clone();
+                            self.stream_engine = Some(eng);
+                            self.notice = None;
+                            log::info!("[toggle_stream] 推流已启动，等待服务器连接确认...");
+                            // 后台轮询真实连接状态：连上则提示"已连接"，失败则回退按钮并提示原因。
+                            let app_weak = cx.weak_entity();
+                            cx.spawn(async move |_this, cx| {
+                                let mut waited: u64 = 0;
+                                loop {
+                                    let done = {
+                                        let s = st.lock().unwrap().clone();
+                                        match s {
+                                            StreamStatus::Connected => 1i32,
+                                            StreamStatus::Failed(_) => -1i32,
+                                            _ => 0,
+                                        }
+                                    };
+                                    if done == 1 {
+                                        app_weak.update(cx, |app, cx| {
+                                            app.notice = Some("已连接到推流服务器".into());
+                                            cx.notify();
+                                        }).ok();
+                                        let app_weak2 = app_weak.clone();
+                                        cx.spawn(async move |cx| {
+                                            smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                                            app_weak2.update(cx, |app, cx| { app.notice = None; cx.notify(); }).ok();
+                                        });
+                                        break;
+                                    } else if done == -1 {
+                                        let reason = st.lock().unwrap().clone();
+                                        let msg = match reason {
+                                            StreamStatus::Failed(m) => m,
+                                            _ => "未知错误".to_string(),
+                                        };
+                                        app_weak.update(cx, |app, cx| {
+                                            app.is_streaming = false;
+                                            app.notice = Some(format!("推流连接失败：{}", msg));
+                                            app.stream_engine = None;
+                                            cx.notify();
+                                        }).ok();
+                                        break;
+                                    }
+                                    if waited >= 10000 { break; }
+                                    smol::Timer::after(std::time::Duration::from_millis(300)).await;
+                                    waited += 300;
+                                }
+                            }).detach();
+                        }
+                        Err(e) => {
+                            self.is_streaming = false;
+                            self.notice = Some(format!("推流启动失败：{}", e));
+                            log::error!("[toggle_stream] 启动失败: {}", e);
+                        }
+                    },
+                    None => {
+                        self.is_streaming = false;
+                        self.notice = Some("未配置推流地址，无法开始直播".into());
+                    }
+                }
+            } else if let Some(mut eng) = self.stream_engine.take() {
+                eng.stop();
+                log::info!("[toggle_stream] 推流已停止");
+            }
+        }
+        #[cfg(not(feature = "live"))]
+        {
+            // 默认构建不支持推流：仅切换标志位（UI 状态变化），不计实际推流。
+            if !self.is_streaming {
+                self.notice = Some("当前为默认构建，未启用推流功能（需 --features live）".into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 由当前 push_urls 与输出分辨率构建引擎配置（live 专用）。
+    #[cfg(feature = "live")]
+    fn build_stream_config(&self) -> Option<StreamingConfig> {
+        let urls = &self.push_urls.0;
+        if urls.is_empty() || urls[0].url.is_empty() {
+            return None;
+        }
+        let primary = urls[0].url.clone();
+        let backup = if urls.len() > 1 && !urls[1].url.is_empty() {
+            Some(urls[1].url.clone())
+        } else {
+            None
+        };
+        Some(StreamingConfig {
+            video_source: VideoSource::Camera, // 引擎读共享画布，此项不再决定采集
+            monitor_index: None,
+            camera_index: None,
+            camera_width: self.stream_out_w,
+            camera_height: self.stream_out_h,
+            output_width: self.stream_out_w,
+            output_height: self.stream_out_h,
+            fps: 30,
+            video_bitrate_kbps: 2500,
+            microphone_device: None,
+            desktop_audio: true,
+            audio_sample_rate: 44100,
+            audio_channels: 2,
+            audio_bitrate_kbps: 128,
+            rtmp_primary_url: primary,
+            rtmp_backup_url: backup,
+            test_tone: false,
+        })
+    }
     fn toggle_record(&mut self, _cx: &mut Context<Self>) { self.is_recording = !self.is_recording; _cx.notify(); }
     fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); cx.notify(); }
     fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); cx.notify(); }
@@ -1566,6 +1700,42 @@ fn bottom_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElem
         .child(divider(DragKind::Mixer, cx))
         .child(control_panel(app, cx))
         .child(divider(DragKind::Control, cx))
+        .child(notice_bar(app, cx))
+}
+
+/// 推流/系统通知横幅：渲染在 bottom_bar 末尾——即「控制面板右侧、聊天面板左侧」那块空地。
+/// 报错红色高亮，普通提示琥珀色；无通知时显示就绪状态。失败报错会一直挂着，不随 toast 自动消失。
+fn notice_bar(app: &PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
+    div().flex_1().h_full().min_w_0().flex().items_center().px(px(10.0)).gap(px(8.0))
+        .when_some(app.notice.clone(), |this, msg| {
+            let lower = msg.to_lowercase();
+            let is_err = lower.contains("失败")
+                || lower.contains("错误")
+                || lower.contains("invalid")
+                || lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("fail");
+            let fg = if is_err { rgb(0xef4444) } else { rgb(0xf59e0b) };
+            let fg2 = if is_err { rgb(0xfca5a5) } else { rgb(0xfcd34d) };
+            let label = if is_err { "⚠ 出错" } else { "ℹ 提示" }.to_string();
+            let msg_for_copy = msg.clone();
+            this.child(
+                div().flex().items_center().gap(px(8.0))
+                    .child(div().text_color(fg).text_xs().child(label))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_color(fg2).text_xs().child(msg))
+                    .child(div().size(px(18.0)).flex().flex_none().items_center().justify_center().rounded_sm().cursor_pointer()
+                        .hover(|h| h.bg(rgba(0xffffff20)))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |_app, _e, _w, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(msg_for_copy.clone()));
+                        }))
+                        .child(div().text_color(fg2).text_xs().child("📋")))
+            )
+        })
+        .when(app.notice.is_none(), |this| {
+            this.child(div().flex().items_center().gap(px(6.0))
+                .child(div().size(px(7.0)).rounded_full().bg(rgb(0x22c55e)))
+                .child(div().text_color(rgb(TEXT_MUTED)).text_xs().child("就绪")))
+        })
 }
 
 fn panel_header(title: &str) -> impl IntoElement {
@@ -2047,7 +2217,6 @@ fn status_bar(app: &PcpushApp) -> impl IntoElement {
     let sd = if app.is_streaming { rgb(0xef4444) } else { rgb(0x6b7280) };
     let rd = if app.is_recording { rgb(0xef4444) } else { rgb(0x6b7280) };
     let nd = if app.is_streaming { if app.fps_drop > 5 { rgb(0xf59e0b) } else { rgb(0x22c55e) } } else { rgb(0x6b7280) };
-    let notice_msg = app.notice.clone();
     div().h(px(STATUSBAR_H)).flex().items_center().px(px(6.0)).gap(px(3.0)).flex_shrink_0()
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(sd))
         .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("推流:{}", app.stream_dur)))
@@ -2070,9 +2239,6 @@ fn status_bar(app: &PcpushApp) -> impl IntoElement {
         .child(div().text_color(rgba(0xffffff8c)).text_sm().child("60fps"))
         .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(nd))
-        .when(notice_msg.is_some(), |this| {
-            this.child(div().text_color(rgb(0xf59e0b)).text_xs().child(notice_msg.clone().unwrap_or_default()))
-        })
 }
 
 // ════════════ CHAT PANEL ════════════
@@ -2089,6 +2255,7 @@ fn chat_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElem
             .child(chat_tab_btn("💬 聊天", ct == 0, cx, 0))
             .child(chat_tab_btn("📢 公告", ct == 1, cx, 1))
             .child(chat_tab_btn("⭐ 互动", ct == 2, cx, 2)))
+        // 推流/系统通知横幅已移至 bottom_bar 末尾（控制面板右侧、聊天面板左侧），见 notice_bar。
         .child(div().flex_1().flex().flex_col().overflow_hidden()
             .child(if ct == 0 {
                 div().flex_1().overflow_hidden().p(px(8.0)).flex().flex_col().gap(px(2.0))

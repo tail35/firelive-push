@@ -17,14 +17,14 @@ pub mod preview;
 pub use error::StreamingError;
 
 #[cfg(feature = "live")]
-use crate::streaming::traits::{VideoSourceTrait, AudioGrabber};
+use crate::streaming::traits::AudioGrabber;
 #[cfg(feature = "live")]
-use capture::{CameraCapture, ScreenCapture, MicCapture};
+use capture::MicCapture;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Frame from capture source (BGRA format)
 #[derive(Debug, Clone)]
@@ -50,6 +50,59 @@ pub enum PacketKind {
     Audio,
 }
 
+/// 共享合成画布（OBS 式单次采集 + 单次合成的核心载体）。
+///
+/// 全进程只有一份：Compositor 每合成一帧写入 `bgra` 并自增 `version`；
+/// 预览（PreviewCanvasView）与推流引擎（StreamingEngine）都从它读取同一张图——
+/// 预览显示的是这张图、编码推流的也是这张图（所见即所推），且摄像头/屏幕只被
+/// 采集一次（采集在 UI 侧 CamPreview/ScreenPreview 完成，绝不在引擎里二次开设备）。
+///
+/// 该结构仅依赖 std，无 ffmpeg/D3D 依赖，故不门控 feature，UI 与引擎均可安全引用。
+pub struct LiveCanvas {
+    bgra: Mutex<Option<Arc<Vec<u8>>>>,
+    width: Mutex<u32>,
+    height: Mutex<u32>,
+    version: AtomicU64,
+}
+
+impl LiveCanvas {
+    pub fn new(w: u32, h: u32) -> Arc<Self> {
+        Arc::new(Self {
+            bgra: Mutex::new(None),
+            width: Mutex::new(w),
+            height: Mutex::new(h),
+            version: AtomicU64::new(0),
+        })
+    }
+
+    /// Compositor 写入最新一帧（BGRA，固定推流分辨率）。调用方持有 Arc，故无需 &mut。
+    pub fn publish(&self, bgra: Vec<u8>, w: u32, h: u32) {
+        if let Ok(mut g) = self.bgra.lock() {
+            *g = Some(Arc::new(bgra));
+        }
+        if let Ok(mut g) = self.width.lock() {
+            *g = w;
+        }
+        if let Ok(mut g) = self.height.lock() {
+            *g = h;
+        }
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 读取最新一帧。返回 (BGRA 字节, 宽, 高)。无帧时返回 None。
+    pub fn latest(&self) -> Option<(Arc<Vec<u8>>, u32, u32)> {
+        let b = self.bgra.lock().ok()?.clone()?;
+        let w = *self.width.lock().ok()?;
+        let h = *self.height.lock().ok()?;
+        Some((b, w, h))
+    }
+
+    /// 当前版本号（Compositor 每次合成自增）。引擎据此判断是否有新帧。
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+}
+
 /// Streaming configuration
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StreamingConfig {
@@ -71,6 +124,9 @@ pub struct StreamingConfig {
 
     pub rtmp_primary_url: String,
     pub rtmp_backup_url: Option<String>,
+
+    /// 自测用：无真实音源时注入合成正弦波，验证「采集→转码→推流」音频整链。
+    pub test_tone: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -99,6 +155,7 @@ impl Default for StreamingConfig {
             audio_bitrate_kbps: 128,
             rtmp_primary_url: String::new(),
             rtmp_backup_url: None,
+            test_tone: false,
         }
     }
 }
@@ -115,9 +172,42 @@ pub struct StreamStats {
     pub secondary_connected: bool,
 }
 
+/// 推流引擎实时状态（供 UI 轮询，避免"按钮变停止直播但实际没推流"的误导）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamStatus {
+    /// 正在初始化 / 连接中
+    Connecting,
+    /// 已与服务器建立 RTMP 连接（write_header 成功）
+    Connected,
+    /// 连接/初始化失败（含原因），引擎线程已退出
+    Failed(String),
+    /// 已正常停止
+    Stopped,
+}
+
+/// 推流计数器（供自测/状态展示断言"是否真的写出了数据"）。
+#[derive(Default)]
+pub struct StreamCounters {
+    pub video: AtomicU64,
+    pub audio: AtomicU64,
+    pub errors: AtomicU64,
+}
+
+/// 推流写包错误限速打印：前 5 次全打印，之后每 300 次打印一次，避免刷屏。
+fn log_push_err(count: &mut u32, msg: &str) {
+    *count += 1;
+    if *count <= 5 || *count % 300 == 0 {
+        log::error!("[RTMP] {} (累计第{}次)", msg, *count);
+    }
+}
+
 /// Streaming engine (background thread)
 pub struct StreamingEngine {
     pub running: Arc<AtomicBool>,
+    /// 实时连接状态（UI 轮询）
+    pub status: Arc<Mutex<StreamStatus>>,
+    /// 推流计数（自测/状态展示用）
+    pub counters: Arc<StreamCounters>,
     _handle: std::thread::JoinHandle<()>,
 }
 
@@ -168,96 +258,80 @@ pub fn init_ffmpeg() -> Result<(), StreamingError> {
     ))
 }
 
-fn extract_stream_key(url: &str) -> String {
-    url.rsplit('/').next().unwrap_or("stream").to_string()
-}
-
 #[cfg(feature = "live")]
 impl StreamingEngine {
-    pub fn start(config: StreamingConfig) -> Result<Self, StreamingError> {
+    pub fn start(
+        config: StreamingConfig,
+        canvas: Arc<LiveCanvas>,
+    ) -> Result<Self, StreamingError> {
         init_ffmpeg()?;
         let running = Arc::new(AtomicBool::new(true));
+        let status = Arc::new(Mutex::new(StreamStatus::Connecting));
+        let counters = Arc::new(StreamCounters::default());
         let r = running.clone();
+        let st = status.clone();
+        let ctr = counters.clone();
 
-        let stream_key = extract_stream_key(&config.rtmp_primary_url);
-        let backup_key = config
-            .rtmp_backup_url
-            .as_ref()
-            .map(|u| extract_stream_key(u));
-
-        // connect primary RTMP
-        let primary =
-            pusher::RtmpPusher::connect(&config.rtmp_primary_url, "live", &stream_key)?;
-        log::info!("[StreamingEngine] Primary RTMP connected");
-
-        let secondary: Option<pusher::RtmpPusher> = match &config.rtmp_backup_url {
-            Some(url) if !url.is_empty() => {
-                let bk = backup_key.unwrap_or_else(|| "stream".to_string());
-                match pusher::RtmpPusher::connect(url, "live", &bk) {
-                    Ok(p) => {
-                        log::info!("[StreamingEngine] Backup RTMP connected");
-                        Some(p)
-                    }
-                    Err(e) => {
-                        log::warn!("[StreamingEngine] Backup RTMP connect failed: {}", e);
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-
+        // 编码器/音源/推流连接在子线程 main_loop 内创建（编码器含 ffmpeg 非 Send 的
+        // sws/scaler 原始指针，必须在子线程内出生，不能跨线程 move）。
         let handle = std::thread::spawn(move || {
-            Self::main_loop(config, r, primary, secondary);
+            Self::main_loop(config, r, canvas, st, ctr);
         });
 
         Ok(Self {
             running,
+            status,
+            counters,
             _handle: handle,
         })
+    }
+
+    /// 阻塞等待直到连接成功 / 失败 / 超时。供自测断言"推流是否真的建立"。
+    pub fn wait_connected(&self, timeout: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            let s = self.status.lock().unwrap().clone();
+            match s {
+                StreamStatus::Connected => return Ok(()),
+                StreamStatus::Failed(m) => return Err(m),
+                _ => {}
+            }
+            if start.elapsed() > timeout {
+                return Err("连接超时（服务器无响应或地址无效）".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn video_packets(&self) -> u64 {
+        self.counters.video.load(Ordering::Relaxed)
+    }
+    pub fn audio_packets(&self) -> u64 {
+        self.counters.audio.load(Ordering::Relaxed)
+    }
+    pub fn push_error_count(&self) -> u64 {
+        self.counters.errors.load(Ordering::Relaxed)
     }
 
     fn main_loop(
         config: StreamingConfig,
         running: Arc<AtomicBool>,
-        mut primary: pusher::RtmpPusher,
-        mut secondary: Option<pusher::RtmpPusher>,
+        canvas: Arc<LiveCanvas>,
+        status: Arc<Mutex<StreamStatus>>,
+        counters: Arc<StreamCounters>,
     ) {
+        *status.lock().unwrap() = StreamStatus::Connecting;
         let start_time = Instant::now();
 
-        // init video source
-        let (input_w, input_h);
-        let mut video_source: Box<dyn VideoSourceTrait>;
-
-        match config.video_source {
-            VideoSource::Camera => {
-                let idx = config.camera_index.unwrap_or(0);
-                (input_w, input_h) = (config.camera_width, config.camera_height);
-                match CameraCapture::new(idx, input_w, input_h, config.fps) {
-                    Ok(c) => {
-                        log::info!("[StreamingEngine] Camera {}x{}", input_w, input_h);
-                        video_source = Box::new(c);
-                    }
-                    Err(e) => {
-                        log::error!("[StreamingEngine] Camera error: {}", e);
-                        return;
-                    }
-                }
-            }
-            VideoSource::Screen => {
-                (input_w, input_h) = (config.camera_width, config.camera_height);
-                match ScreenCapture::new(config.monitor_index, input_w, input_h, config.fps) {
-                    Ok(c) => {
-                        log::info!("[StreamingEngine] Screen {}x{}", input_w, input_h);
-                        video_source = Box::new(c);
-                    }
-                    Err(e) => {
-                        log::error!("[StreamingEngine] Screen error: {}", e);
-                        return;
-                    }
-                }
-            }
-        }
+        // ★ OBS 式：视频不做二次采集。画布 LiveCanvas 由 UI 侧 CamPreview/ScreenPreview
+        //   单次采集 + Compositor 合成后写入；引擎只读取这张画布，绝不打开摄像头/屏幕设备。
+        //   输入尺寸 = 推流输出尺寸（与 Compositor 输出分辨率一致）。
+        let (input_w, input_h) = (config.output_width, config.output_height);
+        log::info!(
+            "[StreamingEngine] Video source: shared canvas (no device open), {}x{}",
+            input_w, input_h
+        );
+        let mut last_canvas_version: u64 = 0;
 
         // init mic
         let mut mic = match MicCapture::new(
@@ -305,6 +379,7 @@ impl StreamingEngine {
             Ok(e) => e,
             Err(e) => {
                 log::error!("[StreamingEngine] Video encoder error: {}", e);
+                *status.lock().unwrap() = StreamStatus::Failed(e.to_string());
                 return;
             }
         };
@@ -316,6 +391,24 @@ impl StreamingEngine {
             _ => config.audio_sample_rate,
         };
 
+        // 自测合成音源：无真实音源且开启 test_tone 时，注入正弦波验证「采集→转码→推流」音频整链。
+        let has_real_audio = mic.is_some()
+            || {
+                #[cfg(target_os = "windows")]
+                {
+                    desktop_audio.is_some()
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    false
+                }
+            };
+        let mut synth = if config.test_tone && !has_real_audio {
+            Some(capture::SyntheticTone::new(audio_sr, config.audio_channels))
+        } else {
+            None
+        };
+
         let mut audio_enc = match encoder::AudioEncoder::new(
             audio_sr,
             config.audio_channels,
@@ -324,8 +417,46 @@ impl StreamingEngine {
             Ok(e) => e,
             Err(e) => {
                 log::error!("[StreamingEngine] Audio encoder error: {}", e);
+                *status.lock().unwrap() = StreamStatus::Failed(e.to_string());
                 return;
             }
+        };
+
+        // 连接主推流地址（ffmpeg muxer：在 write_header 前需要已打开的编码器上下文以拷 codecpar）。
+        let mut primary = match pusher::RtmpPusher::connect(
+            &config.rtmp_primary_url,
+            video_enc.context(),
+            Some(audio_enc.context()),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                log::error!("[StreamingEngine] Primary RTMP connect failed: {}", e);
+                *status.lock().unwrap() = StreamStatus::Failed(e.to_string());
+                return;
+            }
+        };
+        log::info!("[StreamingEngine] Primary RTMP connected");
+        *status.lock().unwrap() = StreamStatus::Connected;
+
+        // 备份地址（可选，失败仅告警不阻断）。
+        let mut secondary: Option<pusher::RtmpPusher> = match &config.rtmp_backup_url {
+            Some(url) if !url.is_empty() => {
+                match pusher::RtmpPusher::connect(
+                    url,
+                    video_enc.context(),
+                    Some(audio_enc.context()),
+                ) {
+                    Ok(p) => {
+                        log::info!("[StreamingEngine] Backup RTMP connected");
+                        Some(p)
+                    }
+                    Err(e) => {
+                        log::warn!("[StreamingEngine] Backup RTMP connect failed: {}", e);
+                        None
+                    }
+                }
+            }
+            _ => None,
         };
 
         let frame_interval =
@@ -333,7 +464,10 @@ impl StreamingEngine {
         let mut next_frame_time = Instant::now();
         let mut frame_count: u64 = 0;
         let mut audio_packet_count: u64 = 0;
+        let mut video_err_log: u32 = 0;
+        let mut audio_err_log: u32 = 0;
         let mut last_stats = Instant::now();
+        let mut first_video = true;
 
         log::info!(
             "[StreamingEngine] Starting {}x{} -> {}x{} @{}fps",
@@ -347,31 +481,46 @@ impl StreamingEngine {
         while running.load(Ordering::Relaxed) {
             let now = Instant::now();
 
-            // video capture + encode
+            // video: 从共享画布读取（绝不二次采集设备）
             if now >= next_frame_time {
-                match video_source.grab() {
-                    Ok(Some(frame)) => match video_enc.encode(&frame) {
-                        Ok(packets) => {
-                            for pkt in &packets {
-                                let _ = primary.push_video(
-                                    &pkt.data,
-                                    pkt.timestamp_ms as u32,
-                                    pkt.is_keyframe,
-                                );
-                                if let Some(s) = secondary.as_mut() {
-                                    let _ = s.push_video(
-                                        &pkt.data,
-                                        pkt.timestamp_ms as u32,
-                                        pkt.is_keyframe,
-                                    );
+                let ver = canvas.version();
+                if ver != last_canvas_version {
+                    last_canvas_version = ver;
+                    if let Some((bgra, w, h)) = canvas.latest() {
+                        let frame = VideoFrame {
+                            data: (*bgra).clone(),
+                            width: w,
+                            height: h,
+                            timestamp_ms: start_time.elapsed().as_millis() as u64,
+                        };
+                        match video_enc.encode(&frame) {
+                            Ok(packets) => {
+                                for pkt in &packets {
+                                    let data = &pkt.data;
+                                    let ts = pkt.timestamp_ms as u32;
+                                    let kf = pkt.is_keyframe;
+                                    match primary.push_video(data, ts, kf) {
+                                        Ok(()) => {
+                                            counters.video.fetch_add(1, Ordering::Relaxed);
+                                            if first_video {
+                                                log::info!("[RTMP] 首个视频包写出成功");
+                                                first_video = false;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            counters.errors.fetch_add(1, Ordering::Relaxed);
+                                            log_push_err(&mut video_err_log, &format!("push_video: {}", e));
+                                        }
+                                    }
+                                    if let Some(s) = secondary.as_mut() {
+                                        let _ = s.push_video(data, ts, kf);
+                                    }
                                 }
+                                frame_count += 1;
                             }
-                            frame_count += 1;
+                            Err(e) => log::error!("[VideoEncoder] {}", e),
                         }
-                        Err(e) => log::error!("[VideoEncoder] {}", e),
-                    },
-                    Ok(None) => {}
-                    Err(e) => log::error!("[VideoSource] {}", e),
+                    }
                 }
                 next_frame_time = now + frame_interval;
             }
@@ -383,6 +532,8 @@ impl StreamingEngine {
                     &mut audio_enc,
                     &mut primary,
                     &mut secondary,
+                    &counters,
+                    &mut audio_err_log,
                     &mut audio_packet_count,
                 );
             }
@@ -395,6 +546,21 @@ impl StreamingEngine {
                     &mut audio_enc,
                     &mut primary,
                     &mut secondary,
+                    &counters,
+                    &mut audio_err_log,
+                    &mut audio_packet_count,
+                );
+            }
+
+            // encode synthetic tone (self-test only)
+            if let Some(s) = synth.as_mut() {
+                Self::encode_and_push_audio(
+                    s,
+                    &mut audio_enc,
+                    &mut primary,
+                    &mut secondary,
+                    &counters,
+                    &mut audio_err_log,
                     &mut audio_packet_count,
                 );
             }
@@ -421,18 +587,25 @@ impl StreamingEngine {
         log::info!("[StreamingEngine] Stopping...");
         let _ = video_enc.flush();
         let _ = audio_enc.flush();
-        video_source.stop();
         if let Some(m) = mic.as_mut() {
             m.stop();
         }
         #[cfg(target_os = "windows")]
-        if let Some(d) = desktop_audio {
+        if let Some(mut d) = desktop_audio {
             d.stop();
         }
         primary.disconnect();
         if let Some(s) = secondary.as_mut() {
             s.disconnect();
         }
+        log::info!(
+            "[StreamingEngine] 停止：共写出 video={} audio={} errors={}（运行时长 {}s）",
+            counters.video.load(Ordering::Relaxed),
+            counters.audio.load(Ordering::Relaxed),
+            counters.errors.load(Ordering::Relaxed),
+            start_time.elapsed().as_secs()
+        );
+        *status.lock().unwrap() = StreamStatus::Stopped;
         log::info!("[StreamingEngine] Stopped");
     }
 
@@ -441,6 +614,8 @@ impl StreamingEngine {
         enc: &mut encoder::AudioEncoder,
         primary: &mut pusher::RtmpPusher,
         secondary: &mut Option<pusher::RtmpPusher>,
+        counters: &Arc<StreamCounters>,
+        audio_err_log: &mut u32,
         counter: &mut u64,
     ) {
         match source.grab_packets() {
@@ -449,7 +624,15 @@ impl StreamingEngine {
                     match enc.encode_raw_aac(&pkt.data) {
                         Ok(aac_packets) => {
                             for apkt in &aac_packets {
-                                let _ = primary.push_audio(&apkt.data, apkt.timestamp_ms as u32);
+                                match primary.push_audio(&apkt.data, apkt.timestamp_ms as u32) {
+                                    Ok(()) => {
+                                        counters.audio.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        counters.errors.fetch_add(1, Ordering::Relaxed);
+                                        log_push_err(audio_err_log, &format!("push_audio: {}", e));
+                                    }
+                                }
                                 if let Some(s) = secondary.as_mut() {
                                     let _ = s.push_audio(&apkt.data, apkt.timestamp_ms as u32);
                                 }

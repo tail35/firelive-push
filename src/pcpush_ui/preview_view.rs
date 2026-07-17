@@ -40,8 +40,13 @@ impl PreviewCanvasView {
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
             loop {
-                // ~8fps：监控级预览足够顺滑；远低于整窗 60fps 重绘成本。
-                smol::Timer::after(Duration::from_millis(125)).await;
+                // 推流进行中按推流帧率（~30fps）合成，确保共享画布喂够帧率给编码器；
+                // 否则 8fps 省 CPU。合成产物由 composite_preview 写入 live_canvas。
+                let interval = {
+                    let Some(app_ent) = app.upgrade() else { break; };
+                    app_ent.update(cx, |a, _cx| if a.is_streaming { 33u64 } else { 125u64 })
+                };
+                smol::Timer::after(Duration::from_millis(interval)).await;
                 let Some(ent) = weak.upgrade() else {
                     // 实体已被移除 → 任务自动退出，不泄露。
                     break;
@@ -50,7 +55,8 @@ impl PreviewCanvasView {
                     // 主 app 已销毁，停止。
                     break;
                 };
-                // 合成（内部会消费各源 updated 标志；无新帧则返回 None，不重绘）。
+                // 合成（内部会消费各源 updated 标志；无新帧则返回 None，不重绘；
+                // 有新帧时写入 live_canvas 供推流引擎读取）。
                 let img = app_ent.update(cx, |a, _cx| composite_preview(a));
                 if let Some(img) = img {
                     let _ = ent.update(cx, |this, cx| {

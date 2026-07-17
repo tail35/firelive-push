@@ -1,334 +1,143 @@
-//! RTMP stream pusher using rml_rtmp v0.8.0
-//! Handles TCP connection, RTMP handshake, connect, publish, and A/V push.
+//! RTMP stream pusher using ffmpeg-next's format muxer (flv / rtmp).
+//!
+//! 为什么不用 rml_rtmp：rml_rtmp 0.8 对真实服务器（如腾讯云）发来的 User Control /
+//! SetChunkSize 等消息支持不全，会在 session 阶段抛 MessageDeserializationError 导致
+//! 推流失败。ffmpeg 的 libavformat（RTMP/FLV 封装）是实战检验过的实现（OBS 等底层
+//! 也走 libavformat），能正确处理握手、chunk size 协商、User Control(Ping)、ACK 等所有
+//! RTMP 协议细节。因此引擎改用 ffmpeg muxer 把已编码的 H.264(AVCC) / AAC 包直接写出。
 
 use crate::streaming::traits::StreamPusher;
 use crate::streaming::StreamingError;
-use bytes::Bytes;
-use rml_rtmp::{
-    handshake::{Handshake, HandshakeProcessResult, PeerType},
-    sessions::{
-        ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult,
-        PublishRequestType, StreamMetadata,
-    },
-    time::RtmpTimestamp,
-};
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use ffmpeg_next as ffmpeg;
+use ffmpeg::codec;
+use ffmpeg::format;
+use ffmpeg::Packet;
+use ffmpeg::Rational;
 
 pub struct RtmpPusher {
-    tcp: TcpStream,
-    session: ClientSession,
+    output: format::context::Output,
+    video_index: usize,
+    audio_index: Option<usize>,
     connected: bool,
+    /// 已写出包的最大 DTS（ms）。FLV/RTMP 的输出流（音视频共用一条按 DTS 排序的 tag
+    /// 流）要求 DTS 单调非递减；而视频用墙钟、音频用采样时钟，两套独立时钟在跨流时可能
+    /// 出现后写的包 DTS 反而更小 → "Packets are not in the proper order with respect to DTS"。
+    /// 这里统一把每个写出包的 DTS clamp 到 ≥ 上次写出的 DTS，保证输出流单调（直播标准做法）。
+    last_dts: i64,
 }
 
 impl RtmpPusher {
-    /// Send a single RTMP chunk packet
-    fn send_packet(&mut self, packet: &rml_rtmp::chunk_io::Packet) -> Result<(), StreamingError> {
-        self.tcp
-            .write_all(&packet.bytes)
-            .map_err(|e| StreamingError::Pusher(format!("TCP write: {}", e)))
-    }
+    /// 用 ffmpeg 的 flv/rtmp muxer 连接推流地址。
+    ///
+    /// `video_ctx` / `audio_ctx` 是已打开的编码器上下文，其 codecpar（含 SPS/PPS、
+    /// AudioSpecificConfig）会被拷进 muxer，使服务器拿到解码所需信息。
+    pub fn connect(
+        url: &str,
+        video_ctx: &codec::Context,
+        audio_ctx: Option<&codec::Context>,
+    ) -> Result<Self, StreamingError> {
+        ffmpeg::init().map_err(|e| StreamingError::Encoder(format!("ffmpeg::init: {}", e)))?;
 
-    /// Read from TCP and feed to session
-    fn recv_and_process(&mut self) -> Result<Vec<ClientSessionResult>, StreamingError> {
-        let mut buf = [0u8; 8192];
-        match self.tcp.read(&mut buf) {
-            Ok(0) => Err(StreamingError::Pusher("TCP disconnected".to_string())),
-            Ok(n) => self
-                .session
-                .handle_input(&buf[..n])
-                .map_err(|e| StreamingError::Rtmp(format!("handle_input: {:?}", e))),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(Vec::new()),
-            Err(e) => Err(StreamingError::Pusher(format!("TCP read: {}", e))),
-        }
-    }
+        // 必须先初始化 ffmpeg 网络层，RTMP/HTTP 等协议才能打开 socket。
+        // ffmpeg::init() 只注册 muxer/codec，不注册网络协议栈。
+        ffmpeg::format::network::init();
+        log::info!("[RTMP] ffmpeg network initialized");
 
-    /// Process session results (send outbound, collect events)
-    fn process_results(
-        &mut self,
-        results: Vec<ClientSessionResult>,
-    ) -> Result<Vec<ClientSessionEvent>, StreamingError> {
-        let mut events = Vec::new();
-        for result in results {
-            match result {
-                ClientSessionResult::OutboundResponse(packet) => {
-                    self.send_packet(&packet)?;
-                }
-                ClientSessionResult::RaisedEvent(event) => {
-                    events.push(event);
-                }
-                _ => {
-                    log::debug!("[RTMP] Unhandled result: {:?}", result);
-                }
-            }
-        }
-        Ok(events)
-    }
+        log::info!("[RTMP] ffmpeg muxer connect {}", url);
 
-    /// Wait for a specific event type
-    fn wait_for_event(
-        &mut self,
-        predicate: fn(&ClientSessionEvent) -> bool,
-        timeout_ms: u64,
-    ) -> Result<Vec<ClientSessionEvent>, StreamingError> {
-        let start = std::time::Instant::now();
-        let mut all_events = Vec::new();
+        // 必须显式指定输出格式为 flv：RTMP 底层就是「FLV 封装 over TCP」。
+        // 用 format::output(url) 让 ffmpeg 自动探测格式时，URL 中的
+        // "?txSecret=...&txTime=..." 查询参数会干扰 av_guess_format，导致
+        // avio_open 报 "Invalid argument"。显式指定 flv 与命令行
+        // `ffmpeg -f flv "rtmp://..."` 能成功打开的行为一致。
+        let mut output = format::output_as(url, "flv")
+            .map_err(|e| StreamingError::Pusher(format!("open output {}: {}", url, e)))?;
 
-        loop {
-            let results = self.recv_and_process()?;
-            let events = self.process_results(results)?;
+        let mut vstream = output
+            .add_stream_with(video_ctx)
+            .map_err(|e| StreamingError::Pusher(format!("add video stream: {}", e)))?;
+        vstream.set_time_base(Rational(1, 1000));
+        let video_index = vstream.index();
 
-            for ev in events {
-                if predicate(&ev) {
-                    all_events.push(ev);
-                    return Ok(all_events);
-                }
-                all_events.push(ev);
-            }
+        let audio_index = if let Some(ac) = audio_ctx {
+            let mut astream = output
+                .add_stream_with(ac)
+                .map_err(|e| StreamingError::Pusher(format!("add audio stream: {}", e)))?;
+            astream.set_time_base(Rational(1, 1000));
+            Some(astream.index())
+        } else {
+            None
+        };
 
-            if start.elapsed().as_millis() as u64 > timeout_ms {
-                return Err(StreamingError::Pusher(format!(
-                    "RTMP event timeout ({}ms)",
-                    timeout_ms
-                )));
-            }
+        output
+            .write_header()
+            .map_err(|e| StreamingError::Pusher(format!("write_header: {}", e)))?;
 
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn wait_for_connection_accepted(&mut self) -> Result<(), StreamingError> {
-        let events = self.wait_for_event(
-            |ev| matches!(ev, ClientSessionEvent::ConnectionRequestAccepted),
-            8000,
-        )?;
-        for ev in &events {
-            log::debug!("[RTMP] connect event: {:?}", ev);
-        }
-        Ok(())
-    }
-
-    fn wait_for_publish_accepted(&mut self) -> Result<(), StreamingError> {
-        let events = self.wait_for_event(
-            |ev| matches!(ev, ClientSessionEvent::PublishRequestAccepted),
-            8000,
-        )?;
-        for ev in &events {
-            log::debug!("[RTMP] publish event: {:?}", ev);
-        }
-        Ok(())
-    }
-}
-
-impl RtmpPusher {
-    pub fn connect(url: &str, app_name: &str, stream_key: &str) -> Result<Self, StreamingError> {
         log::info!(
-            "[RTMP] Connecting {} (app={}, key={})",
-            url,
-            app_name,
-            stream_key
+            "[RTMP] muxer ready (video stream #{}, audio stream {:?})",
+            video_index,
+            audio_index
         );
 
-        // Parse URL: rtmp://host:port/app/stream_key
-        let without = url
-            .strip_prefix("rtmp://")
-            .ok_or_else(|| StreamingError::Pusher(format!("Invalid RTMP URL: {}", url)))?;
-
-        let (host_port, _path) = without.split_once('/').unwrap_or((without, ""));
-
-        let addr = if host_port.contains(':') {
-            host_port.to_string()
-        } else {
-            format!("{}:1935", host_port)
-        };
-
-        log::info!("[RTMP] TCP connect {}", addr);
-
-        // TCP connect
-        let tcp = TcpStream::connect(&addr)
-            .map_err(|e| StreamingError::Pusher(format!("TCP connect {}: {}", addr, e)))?;
-
-        tcp.set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| StreamingError::Pusher(format!("set_read_timeout: {}", e)))?;
-
-        // RTMP handshake
-        let mut handshake = Handshake::new(PeerType::Client);
-        let c0c1 = handshake
-            .generate_outbound_p0_and_p1()
-            .map_err(|e| StreamingError::Rtmp(format!("C0C1: {:?}", e)))?;
-
-        let mut tcp = tcp;
-        tcp.write_all(&c0c1)
-            .map_err(|e| StreamingError::Pusher(format!("Send C0C1: {}", e)))?;
-
-        // Receive S0S1S2, send C2
-        let mut recv_buf = [0u8; 4096];
-        loop {
-            let n = tcp
-                .read(&mut recv_buf)
-                .map_err(|e| StreamingError::Pusher(format!("Handshake recv: {}", e)))?;
-
-            match handshake
-                .process_bytes(&recv_buf[..n])
-                .map_err(|e| StreamingError::Rtmp(format!("Handshake process: {:?}", e)))?
-            {
-                HandshakeProcessResult::InProgress { response_bytes } => {
-                    if !response_bytes.is_empty() {
-                        tcp.write_all(&response_bytes)
-                            .map_err(|e| StreamingError::Pusher(format!("Send handshake: {}", e)))?;
-                    }
-                }
-                HandshakeProcessResult::Completed {
-                    response_bytes,
-                    remaining_bytes: _,
-                } => {
-                    if !response_bytes.is_empty() {
-                        tcp.write_all(&response_bytes)
-                            .map_err(|e| StreamingError::Pusher(format!("Send C2: {}", e)))?;
-                    }
-                    break;
-                }
-            }
-        }
-
-        log::info!("[RTMP] Handshake completed");
-
-        // Set non-blocking for RTMP session
-        tcp.set_nonblocking(true)
-            .map_err(|e| StreamingError::Pusher(format!("set_nonblocking: {}", e)))?;
-
-        // Create RTMP session
-        let config = ClientSessionConfig::new();
-        let (session, initial_results) = ClientSession::new(config)
-            .map_err(|e| StreamingError::Rtmp(format!("ClientSession::new: {:?}", e)))?;
-
-        let mut pusher = Self {
-            tcp,
-            session,
-            connected: false,
-        };
-
-        // Process initial results
-        let _ = pusher.process_results(initial_results)?;
-
-        // Send connect request
-        let result = pusher
-            .session
-            .request_connection(app_name.to_string())
-            .map_err(|e| StreamingError::Rtmp(format!("request_connection: {:?}", e)))?;
-
-        let results = vec![result];
-        let _ = pusher.process_results(results)?;
-
-        // Wait for _result
-        pusher.wait_for_connection_accepted()?;
-        log::info!("[RTMP] connect accepted");
-
-        // Send publish request
-        let result = pusher
-            .session
-            .request_publishing(stream_key.to_string(), PublishRequestType::Live)
-            .map_err(|e| StreamingError::Rtmp(format!("request_publishing: {:?}", e)))?;
-
-        let results = vec![result];
-        let _ = pusher.process_results(results)?;
-
-        // Wait for publish accepted
-        pusher.wait_for_publish_accepted()?;
-
-        pusher.connected = true;
-        log::info!("[RTMP] publish accepted, streaming ready");
-
-        // Send metadata
-        let mut metadata = StreamMetadata::new();
-        metadata.video_width = Some(1920);
-        metadata.video_height = Some(1080);
-        metadata.video_codec_id = Some(7); // AVC
-        metadata.video_frame_rate = Some(30.0);
-        metadata.video_bitrate_kbps = Some(2500);
-        metadata.audio_codec_id = Some(10); // AAC
-        metadata.audio_bitrate_kbps = Some(128);
-        metadata.audio_sample_rate = Some(44100);
-        metadata.audio_channels = Some(2);
-        metadata.audio_is_stereo = Some(true);
-        metadata.encoder = Some("firepush-gpui".to_string());
-
-        match pusher.session.publish_metadata(&metadata) {
-            Ok(result) => {
-                let results = vec![result];
-                let _ = pusher.process_results(results);
-            }
-            Err(e) => log::warn!("[RTMP] publish_metadata: {:?}", e),
-        }
-
-        Ok(pusher)
+        Ok(Self {
+            output,
+            video_index,
+            audio_index,
+            connected: true,
+            last_dts: 0,
+        })
     }
 
     pub fn push_video(
         &mut self,
         data: &[u8],
         timestamp_ms: u32,
-        _is_keyframe: bool,
+        is_keyframe: bool,
     ) -> Result<(), StreamingError> {
         if !self.connected {
-            return Err(StreamingError::Pusher("RTMP not connected".to_string()));
+            return Err(StreamingError::Pusher("RTMP not connected".into()));
         }
-        let ts = RtmpTimestamp::new(timestamp_ms);
-        match self
-            .session
-            .publish_video_data(Bytes::copy_from_slice(data), ts, false)
-        {
-            Ok(result) => {
-                let results = vec![result];
-                self.process_results(results)?;
-            }
-            Err(e) => {
-                return Err(StreamingError::Rtmp(format!("publish_video_data: {:?}", e)))
-            }
+        let mut pkt = Packet::copy(data);
+        pkt.set_stream(self.video_index);
+        let ts = (timestamp_ms as i64).max(self.last_dts);
+        self.last_dts = ts;
+        pkt.set_pts(Some(ts));
+        pkt.set_dts(Some(ts));
+        let tb = self.output.stream(self.video_index).expect("video stream").time_base();
+        pkt.rescale_ts(Rational(1, 1000), tb);
+        if is_keyframe {
+            pkt.set_flags(ffmpeg::codec::packet::Flags::KEY);
         }
-
-        // Drain inbound
-        match self.recv_and_process() {
-            Ok(results) => {
-                let _ = self.process_results(results);
-            }
-            Err(_) => {}
-        }
+        pkt.write(&mut self.output)
+            .map_err(|e| StreamingError::Pusher(format!("write video: {}", e)))?;
         Ok(())
     }
 
     pub fn push_audio(&mut self, data: &[u8], timestamp_ms: u32) -> Result<(), StreamingError> {
+        let idx = match self.audio_index {
+            Some(i) => i,
+            None => return Ok(()),
+        };
         if !self.connected {
-            return Err(StreamingError::Pusher("RTMP not connected".to_string()));
+            return Err(StreamingError::Pusher("RTMP not connected".into()));
         }
-        let ts = RtmpTimestamp::new(timestamp_ms);
-        match self
-            .session
-            .publish_audio_data(Bytes::copy_from_slice(data), ts, false)
-        {
-            Ok(result) => {
-                let results = vec![result];
-                self.process_results(results)?;
-            }
-            Err(e) => {
-                return Err(StreamingError::Rtmp(format!("publish_audio_data: {:?}", e)))
-            }
-        }
+        let mut pkt = Packet::copy(data);
+        pkt.set_stream(idx);
+        let ts = (timestamp_ms as i64).max(self.last_dts);
+        self.last_dts = ts;
+        pkt.set_pts(Some(ts));
+        pkt.set_dts(Some(ts));
+        let tb = self.output.stream(idx).expect("audio stream").time_base();
+        pkt.rescale_ts(Rational(1, 1000), tb);
+        pkt.write(&mut self.output)
+            .map_err(|e| StreamingError::Pusher(format!("write audio: {}", e)))?;
         Ok(())
     }
 
     pub fn disconnect(&mut self) {
         self.connected = false;
-        if let Ok(results) = self.session.stop_publishing() {
-            for result in results {
-                if let ClientSessionResult::OutboundResponse(packet) = result {
-                    let _ = self.tcp.write_all(&packet.bytes);
-                }
-            }
-        }
-        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
-        log::info!("[RTMP] Disconnected");
+        let _ = self.output.write_trailer();
+        log::info!("[RTMP] Disconnected (trailer written)");
     }
 
     fn is_connected(&self) -> bool {
@@ -337,11 +146,15 @@ impl RtmpPusher {
 }
 
 impl StreamPusher for RtmpPusher {
-    fn connect(url: &str, app_name: &str, stream_key: &str) -> Result<Self, StreamingError>
+    fn connect(_url: &str, _app_name: &str, _stream_key: &str) -> Result<Self, StreamingError>
     where
         Self: Sized,
     {
-        RtmpPusher::connect(url, app_name, stream_key)
+        // 真实连接走 `RtmpPusher::connect(url, video_ctx, audio_ctx)`（需要编码器上下文）。
+        // 本 trait 方法保留签名以兼容接口，但 StreamingEngine 不再调用它。
+        Err(StreamingError::Pusher(
+            "use RtmpPusher::connect(url, video_ctx, audio_ctx)".into(),
+        ))
     }
     fn push_video(
         &mut self,
