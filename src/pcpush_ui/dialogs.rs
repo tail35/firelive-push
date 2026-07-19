@@ -302,6 +302,61 @@ pub fn open_room_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
     ).ok();
 }
 
+// ════════ ACCOUNT INFO WINDOW ═════════
+
+pub struct AccountWindow {
+    pub account: String,
+    pub env: String,
+    pub room: String,
+}
+
+impl AccountWindow {
+    pub fn new(_window: &mut Window, _cx: &mut Context<Self>, account: String, env: String, room: String) -> Self {
+        Self { account, env, room }
+    }
+}
+
+impl Render for AccountWindow {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let env_label = if self.env == "production" || self.env == "pro" { "正式环境" } else { "测试环境" };
+        let room_label = if self.room.is_empty() { "未选择直播间" } else { self.room.as_str() };
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).p(px(20.0)).gap(px(14.0))
+            .child(div().text_xl().text_color(rgb(TEXT_PRIMARY)).child("账户信息"))
+            .child(div().h(px(1.0)).bg(rgb(BORDER)))
+            .child(account_row("账户", &self.account))
+            .child(account_row("环境", env_label))
+            .child(account_row("当前直播间", room_label))
+            .child(div().text_xs().text_color(rgb(TEXT_MUTED))
+                .child("如需切换账号或退出，请点击右上角头像选择「退出登录」。"))
+    }
+}
+
+fn account_row(label: &str, value: &str) -> AnyElement {
+    div().flex().items_center().justify_between().gap(px(12.0))
+        .child(div().text_sm().text_color(rgb(TEXT_SECONDARY)).child(label.to_string()))
+        .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(value.to_string()))
+        .into_any_element()
+}
+
+pub fn open_account_window(cx: &mut App, account: String, env: String, room: String) {
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                Size { width: px(360.0), height: px(260.0) },
+            ))),
+            titlebar: Some(TitlebarOptions { title: Some("账户信息".into()), appears_transparent: true, traffic_light_position: None }),
+            ..Default::default()
+        },
+        |window, cx| {
+            cx.new(|cx| {
+                let view = cx.new(|cx| AccountWindow::new(window, cx, account, env, room));
+                gpui_component::Root::new(view, window, cx)
+            })
+        },
+    ).ok();
+}
+
 // ════════════ LOGIN WINDOW ════════════
 
 pub struct LoginWindow {

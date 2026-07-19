@@ -619,6 +619,8 @@ pub struct PcpushApp {
     audio_sliders: HashMap<String, Entity<SliderState>>,
     /// 混音器通道三点菜单浮层（重命名 / 滤镜 / 设置）。
     audio_menu: Option<CtxMenuState>,
+    /// 右上角头像/账户下拉菜单浮层（退出登录 / 账户信息）。
+    account_menu: Option<CtxMenuState>,
     /// 每路通道的电平表独立实体（自驱刷新，只重绘自身，不触发整窗重绘）。
     audio_meter_views: HashMap<String, Entity<AudioMeterView>>,
     /// CPU 采样状态（仅用于左上角实时 CPU% 显示，方便核对功耗优化效果）。
@@ -736,6 +738,7 @@ impl PcpushApp {
             ],
             audio_sliders: HashMap::new(),
             audio_menu: None,
+            account_menu: None,
             audio_meter_views: HashMap::new(),
             cpu_last: None,
             mixer_w: 240.0,
@@ -1151,6 +1154,34 @@ impl PcpushApp {
         cx.notify();
     }
 
+    /// 打开右上角头像/账户下拉菜单浮层。
+    fn open_account_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.account_menu = Some(CtxMenuState { source_id: String::new(), x, y });
+        cx.notify();
+    }
+
+    /// 退出登录：清掉 session 的登录态与凭证，并复位内存中的登录相关字段。
+    fn do_logout(&mut self, cx: &mut Context<Self>) {
+        save_session_keep_layout(Session {
+            account: String::new(),
+            token: String::new(),
+            status: false,
+            room_id: 0,
+            room_name: String::new(),
+            env: self.push_env.clone(),
+            push_urls: PushUrls::default(),
+            ..Default::default()
+        });
+        self.is_logged_in = false;
+        self.user_name = String::new();
+        self.account = String::new();
+        self.token = String::new();
+        self.active_room = None;
+        self.push_urls = PushUrls::default();
+        self.account_menu = None;
+        cx.notify();
+    }
+
     /// 停止旧的、启动一路新的音频监控（换设备时调用）。
     fn restart_audio_monitor(&mut self, id: &str, kind: AudioKind, device: &str) {
         // 运行时开关：FIREPUSH_AUDIO=off 完全禁用音频监控（电平条不动），
@@ -1384,6 +1415,7 @@ impl Render for PcpushApp {
         self.ensure_inputs(window, cx);
         let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
         let am_overlay = self.audio_menu.as_ref().map(|cm| audio_menu_overlay(cm, cx));
+        let account_overlay = self.account_menu.as_ref().map(|cm| account_menu_overlay(cm, cx));
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
             .child(title_bar(self, cx))
             .child(div().flex_1().relative().flex().flex_row().overflow_hidden()
@@ -1396,6 +1428,7 @@ impl Render for PcpushApp {
                 .child(chat_panel(self, cx)))
             .when_some(cm_overlay, |w, el| w.child(el))
             .when_some(am_overlay, |w, el| w.child(el))
+            .when_some(account_overlay, |w, el| w.child(el))
     }
 }
 
@@ -1423,7 +1456,10 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
                             open_room_window(cx, main_app2.clone());
                         })))
                     .child(div().w(px(1.0)).h(px(20.0)).bg(rgba(0xffffff1a)))
-                    .child(div().flex().items_center().gap(px(6.0))
+                    .child(div().flex().items_center().gap(px(6.0)).cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, e: &MouseDownEvent, _w, cx| {
+                            app.open_account_menu(e.position.x.as_f32(), e.position.y.as_f32(), cx);
+                        }))
                         .child(div().w(px(22.0)).h(px(22.0)).rounded_full().bg(rgb(ACCENT))
                             .flex().items_center().justify_center().text_xs().text_color(rgb(0xffffff))
                             .child(un.chars().next().unwrap_or('U').to_string()))
@@ -2187,6 +2223,39 @@ fn audio_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElem
                                 open_audio_props_window(cx, weak, id);
                             }
                             cx.notify();
+                        })))
+            )
+    ).with_priority(1).into_any_element()
+}
+
+/// 右上角头像/账户下拉菜单浮层：退出登录、账户信息。
+fn account_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElement {
+    let pos = Point::new(px(cm.x), px(cm.y));
+    deferred(
+        anchored().position(pos).snap_to_window_with_margin(px(8.)).anchor(Anchor::TopLeft)
+            .child(
+                div().id("account-ctx-menu").occlude()
+                    .on_mouse_down_out(cx.listener(|app, _e, _w, cx| { app.account_menu = None; cx.notify(); }))
+                    .min_w(px(140.0)).popover_style(cx).p_1().rounded_sm().text_color(rgb(TEXT_SECONDARY))
+                    // 账户信息
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(div().text_xs().child("👤 账户信息"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
+                            // 在 app 可变借用内快照字段，避免窗口内再 update 同实体触发借用 panic。
+                            let acc = app.account.clone();
+                            let env = app.push_env.clone();
+                            let room = app.active_room.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+                            app.account_menu = None;
+                            open_account_window(cx, acc, env, room);
+                        })))
+                    .child(div().h(px(1.0)).my(px(2.0)).mx(px(4.0)).bg(rgb(BORDER)))
+                    // 退出登录
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(div().text_xs().text_color(rgb(0xef4444)).child("🚪 退出登录"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
+                            app.do_logout(cx);
                         })))
             )
     ).with_priority(1).into_any_element()
