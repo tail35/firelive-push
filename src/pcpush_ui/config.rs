@@ -176,6 +176,93 @@ pub fn save_session(s: &Session) {
     }
 }
 
+// ── 登录凭据历史（本地加密存储，仅本机，避免明文落盘）──
+
+/// 简单混淆密钥：密码先 XOR 再 base64，避免以明文写入磁盘。
+/// 注意：这不是高强度加密，仅满足“本地非明文”需求（单用户本机场景）。
+const CRED_KEY: &[u8] = b"firelive_cred_obf_2026";
+
+fn obfuscate(s: &str) -> String {
+    let out: Vec<u8> = s.as_bytes().iter().enumerate()
+        .map(|(i, b)| b ^ CRED_KEY[i % CRED_KEY.len()])
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+fn deobfuscate(s: &str) -> String {
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) else { return String::new(); };
+    let out: Vec<u8> = bytes.iter().enumerate()
+        .map(|(i, b)| b ^ CRED_KEY[i % CRED_KEY.len()])
+        .collect();
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 历史凭据（密码为已解密的明文，仅在内存中使用）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Credential {
+    pub account: String,
+    #[serde(skip)]
+    pub password: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CredEntry {
+    account: String,
+    enc_password: String,
+}
+
+/// 读取历史凭据列表（密码已解密）
+pub fn load_credentials() -> Vec<Credential> {
+    let dir = match config_dir() {
+        Some(d) => d,
+        None => return Vec::new(),
+    };
+    let p = dir.join("credentials.json");
+    let s = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let entries: Vec<CredEntry> = match serde_json::from_str(&s) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+    entries.into_iter()
+        .map(|e| Credential { account: e.account, password: deobfuscate(&e.enc_password) })
+        .collect()
+}
+
+fn save_cred_entries(list: &[CredEntry]) {
+    if let Some(dir) = config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(s) = serde_json::to_string_pretty(list) {
+            let _ = std::fs::write(dir.join("credentials.json"), s);
+        }
+    }
+}
+
+/// 记住一个账户（去重置顶，最多保留最近 8 个）
+pub fn remember_credential(account: &str, password: &str) {
+    let acc = account.trim();
+    if acc.is_empty() {
+        return;
+    }
+    let mut entries: Vec<CredEntry> = {
+        let dir = match config_dir() {
+            Some(d) => d,
+            None => return,
+        };
+        let p = dir.join("credentials.json");
+        match std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Vec<CredEntry>>(&s).ok()) {
+            Some(e) => e,
+            None => Vec::new(),
+        }
+    };
+    entries.retain(|e| e.account != acc);
+    entries.insert(0, CredEntry { account: acc.to_string(), enc_password: obfuscate(password) });
+    entries.truncate(8);
+    save_cred_entries(&entries);
+}
+
 // ── HTTP 助手（在独立 tokio 运行时线程中执行，避免与 GPUI(smol) 执行器冲突）──
 
 use futures::channel::oneshot;

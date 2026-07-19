@@ -1,15 +1,17 @@
 use gpui::*;
+use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputState};
 use gpui_component::select::*;
 use gpui_component::IndexPath;
+use gpui_component::StyledExt as _;
 use super::app::PcpushApp;
-use super::app::{BG_PRIMARY, BG_SECONDARY, BG_INPUT, BG_ACTIVE, BG_DANGER, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, BORDER, ACCENT};
+use super::app::{BG_PRIMARY, BG_SECONDARY, BG_INPUT, BG_ACTIVE, BG_DANGER, BG_HOVER, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, BORDER, ACCENT};
 
 use serde::{Deserialize, Serialize};
 use futures::channel::oneshot;
 use std::time::Duration;
 use super::types::*;
-use super::config::{read_server_base_url, http_get_json, http_post_json};
+use super::config::{read_server_base_url, http_get_json, http_post_json, load_credentials, remember_credential, Credential};
 
 /// 保存会话时，从磁盘旧会话继承用户已拖拽的布局尺寸，
 /// 避免登录/选房/保存设置时把布局重置为默认值。
@@ -317,17 +319,19 @@ impl AccountWindow {
 }
 
 impl Render for AccountWindow {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let env_label = if self.env == "production" || self.env == "pro" { "正式环境" } else { "测试环境" };
         let room_label = if self.room.is_empty() { "未选择直播间" } else { self.room.as_str() };
-        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).p(px(20.0)).gap(px(14.0))
-            .child(div().text_xl().text_color(rgb(TEXT_PRIMARY)).child("账户信息"))
-            .child(div().h(px(1.0)).bg(rgb(BORDER)))
-            .child(account_row("账户", &self.account))
-            .child(account_row("环境", env_label))
-            .child(account_row("当前直播间", room_label))
-            .child(div().text_xs().text_color(rgb(TEXT_MUTED))
-                .child("如需切换账号或退出，请点击右上角头像选择「退出登录」。"))
+        div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
+            .child(dlg_titlebar("账户信息", cx))
+            .child(
+                div().p(px(20.0)).flex().flex_col().gap(px(14.0))
+                    .child(account_row("账户", &self.account))
+                    .child(account_row("环境", env_label))
+                    .child(account_row("当前直播间", room_label))
+                    .child(div().text_xs().text_color(rgb(TEXT_MUTED))
+                        .child("如需切换账号或退出，请点击右上角头像选择「退出登录」。"))
+            )
     }
 }
 
@@ -366,6 +370,10 @@ pub struct LoginWindow {
     pub error: String,
     pub loading: bool,
     pub main_app: Option<WeakEntity<PcpushApp>>,
+    /// 历史登录凭据（账户+解密后的密码），用于邮箱框下拉选择
+    pub history: Vec<Credential>,
+    /// 邮箱历史下拉浮层状态
+    pub account_menu: Option<CtxMenuState>,
 }
 
 impl LoginWindow {
@@ -376,6 +384,8 @@ impl LoginWindow {
             name: None, email: Some(email), pwd: Some(pwd),
             error: String::new(), loading: false,
             main_app,
+            history: load_credentials(),
+            account_menu: None,
         }
     }
 
@@ -415,6 +425,8 @@ impl LoginWindow {
                             app.active_room = room.clone();
                         }).ok();
                     }
+                    remember_credential(&email, &pwd);
+
                     let room_id = room.as_ref().map(|r| r.id).unwrap_or(0);
                     let room_name = room.as_ref().map(|r| r.name.clone()).unwrap_or_default();
                     save_session_keep_layout(super::config::Session {
@@ -456,6 +468,10 @@ impl Render for LoginWindow {
         let lp = self.pwd.as_ref().unwrap().clone();
         let err = self.error.clone();
         let loading = self.loading;
+        let hist_overlay = match &self.account_menu {
+            Some(cm) => Some(account_history_overlay(self, cm, cx)),
+            None => None,
+        };
 
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY))
             .child(dlg_titlebar("登录", cx))
@@ -469,12 +485,20 @@ impl Render for LoginWindow {
                     .child(
                         div().flex().flex_col().gap(px(4.0))
                             .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child("\u{90ae}\u{7bb1}"))
-                            .child(Input::new(&le))
+                            .child(
+                                div().on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _w, cx| {
+                                    if !v.history.is_empty() {
+                                        v.account_menu = Some(CtxMenuState { source_id: String::new(), x: e.position.x.as_f32(), y: e.position.y.as_f32() });
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(Input::new(&le))
+                            )
                     )
                     .child(
                         div().flex().flex_col().gap(px(4.0))
                             .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child("\u{5bc6}\u{7801}"))
-                            .child(Input::new(&lp))
+                            .child(Input::new(&lp).mask_toggle())
                     )
                     .child(
                         if !err.is_empty() {
@@ -509,7 +533,40 @@ impl Render for LoginWindow {
                             )
                     )
             )
+            .when_some(hist_overlay, |w, el| w.child(el))
     }
+}
+
+/// 登录框邮箱历史下拉浮层（点选自动填充账户+密码）
+fn account_history_overlay(win: &LoginWindow, cm: &CtxMenuState, cx: &mut Context<LoginWindow>) -> AnyElement {
+    let pos = Point::new(px(cm.x), px(cm.y));
+    deferred(
+        anchored().position(pos).snap_to_window_with_margin(px(8.)).anchor(Anchor::TopLeft)
+            .child(
+                div().id("login-history-menu").occlude()
+                    .on_mouse_down_out(cx.listener(|v, _e, _w, cx| { v.account_menu = None; cx.notify(); }))
+                    .min_w(px(220.0)).popover_style(cx).p_1().rounded_sm().text_color(rgb(TEXT_SECONDARY))
+                    .children(win.history.iter().map(|c| {
+                        let acc = c.account.clone();
+                        let pwd = c.password.clone();
+                        div().flex().items_center().justify_between().gap(px(8.0))
+                            .px(px(10.0)).py(px(6.0)).rounded_sm().cursor_pointer()
+                            .hover(|h| h.bg(rgb(BG_HOVER)))
+                            .child(div().text_xs().child(acc.clone()))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, w, cx| {
+                                if let Some(e) = &v.email {
+                                    e.update(cx, |s, cx| { s.set_value(acc.clone(), w, cx); });
+                                }
+                                if let Some(p) = &v.pwd {
+                                    p.update(cx, |s, cx| { s.set_value(pwd.clone(), w, cx); });
+                                }
+                                v.account_menu = None;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }))
+            )
+    ).with_priority(1).into_any_element()
 }
 
 // ════════════ REGISTER WINDOW ════════════
@@ -617,12 +674,12 @@ impl Render for RegisterWindow {
                     .child(
                         div().flex().flex_col().gap(px(4.0))
                             .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child("\u{5bc6}\u{7801}"))
-                            .child(Input::new(&lp))
+                            .child(Input::new(&lp).mask_toggle())
                     )
                     .child(
                         div().flex().flex_col().gap(px(4.0))
                             .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child("\u{786e}\u{8ba4}\u{5bc6}\u{7801}"))
-                            .child(Input::new(&lp2))
+                            .child(Input::new(&lp2).mask_toggle())
                     )
                     .child(
                         div().flex().flex_col().gap(px(4.0))
@@ -733,7 +790,7 @@ impl Render for ForgotWindow {
                     .child(
                         div().flex().flex_col().gap(px(4.0))
                             .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child("\u{65b0}\u{5bc6}\u{7801}"))
-                            .child(Input::new(&lp))
+                            .child(Input::new(&lp).mask_toggle())
                     )
                     .child(
                         if !err.is_empty() {
