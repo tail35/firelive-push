@@ -1035,6 +1035,10 @@ pub struct SettingsWindow {
     pub rec_quality: Entity<SelectState<Vec<&'static str>>>,
     pub hotkeys: Vec<HotkeyItem>,
     pub language: Entity<SelectState<Vec<&'static str>>>,
+    pub video_res_sel: Entity<SelectState<Vec<&'static str>>>,
+    pub video_fps_sel: Entity<SelectState<Vec<&'static str>>>,
+    pub audio_sr_sel: Entity<SelectState<Vec<&'static str>>>,
+    pub audio_ch_sel: Entity<SelectState<Vec<&'static str>>>,
     pub crash_recovery: bool,
     pub auto_start: bool,
     pub auto_vcam: bool,
@@ -1054,6 +1058,23 @@ impl SettingsWindow {
         let rec_format = cx.new(|cx| SelectState::new(vec!["MP4", "MKV", "FLV", "TS"], Some(IndexPath::default()), window, cx));
         let rec_quality = cx.new(|cx| SelectState::new(vec!["高", "中", "低"], Some(IndexPath::default()), window, cx));
         let language = cx.new(|cx| SelectState::new(vec!["中文", "English"], Some(IndexPath::default()), window, cx));
+
+        // 视频/音频输出当前值：从主应用读取，未就绪时用缺省。
+        let (cur_w, cur_h, cur_fps, cur_sr, cur_ch) = match main_app.as_ref().and_then(|m| m.upgrade()) {
+            Some(ent) => {
+                let a = ent.read(cx);
+                (a.stream_out_w, a.stream_out_h, a.stream_fps, a.audio_mix_rate, a.audio_mix_channels)
+            }
+            None => (1280u32, 720u32, 30u32, 44100u32, 2u16),
+        };
+        let vres_idx = if cur_w == 1920 && cur_h == 1080 { 0 } else if cur_w == 3840 && cur_h == 2160 { 2 } else { 1 };
+        let vfps_idx = if cur_fps >= 60 { 1 } else { 0 };
+        let asr_idx = if cur_sr >= 48000 { 1 } else { 0 };
+        let ach_idx = if cur_ch >= 2 { 1 } else { 0 };
+        let video_res_sel = cx.new(|cx| SelectState::new(vec!["1920×1080", "1280×720", "3840×2160"], Some(IndexPath::new(vres_idx)), window, cx));
+        let video_fps_sel = cx.new(|cx| SelectState::new(vec!["30 fps", "60 fps"], Some(IndexPath::new(vfps_idx)), window, cx));
+        let audio_sr_sel = cx.new(|cx| SelectState::new(vec!["44100 Hz", "48000 Hz"], Some(IndexPath::new(asr_idx)), window, cx));
+        let audio_ch_sel = cx.new(|cx| SelectState::new(vec!["单声道 (1)", "立体声 (2)"], Some(IndexPath::new(ach_idx)), window, cx));
         // 推流地址：按后端返回数组顺序生成，标签中性化（推流1/推流2...），不暴露厂商名
         let streams: Vec<StreamItem> = push_urls.0.iter().enumerate().map(|(i, e)| {
             StreamItem {
@@ -1074,6 +1095,7 @@ impl SettingsWindow {
             rec_format, rec_path_input: Some(rec_path_input), rec_quality,
             hotkeys: hk_defaults(),
             language,
+            video_res_sel, video_fps_sel, audio_sr_sel, audio_ch_sel,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
             app_sub: None,
         };
@@ -1179,7 +1201,29 @@ impl SettingsWindow {
                 });
             }
         }
+    // 视频/音频输出设置（下次开播生效）；apply_* 内部已持久化到 Session。
+    let (vw, vh, vfps) = {
+        let r = self.video_res_sel.read(cx).selected_value().copied().unwrap_or("1280×720");
+        let f = self.video_fps_sel.read(cx).selected_value().copied().unwrap_or("30 fps");
+        let (w, h) = if r.starts_with("1920") { (1920u32, 1080u32) } else if r.starts_with("3840") { (3840u32, 2160u32) } else { (1280u32, 720u32) };
+        let fps = if f.starts_with("60") { 60u32 } else { 30u32 };
+        (w, h, fps)
+    };
+    let (asr, ach) = {
+        let r = self.audio_sr_sel.read(cx).selected_value().copied().unwrap_or("44100 Hz");
+        let c = self.audio_ch_sel.read(cx).selected_value().copied().unwrap_or("立体声 (2)");
+        let sr = if r.starts_with("48000") { 48000u32 } else { 44100u32 };
+        let ch = if c.starts_with("单") { 1u16 } else { 2u16 };
+        (sr, ch)
+    };
+    if let Some(app) = &self.main_app {
+        app.update(cx, |a, _cx| {
+            a.apply_video_settings(vw, vh, vfps);
+            a.apply_audio_settings(asr, ach);
+        }).ok();
     }
+}
+
 }
 
 impl Render for SettingsWindow {
@@ -1202,6 +1246,8 @@ impl Render for SettingsWindow {
                             .child(nav_btn("\u{5f55}\u{5236}\u{8bbe}\u{7f6e}", 1, tab, cx))
                             .child(nav_btn("\u{70ed}\u{952e}\u{8bbe}\u{7f6e}", 2, tab, cx))
                             .child(nav_btn("\u{901a}\u{7528}\u{8bbe}\u{7f6e}", 3, tab, cx))
+                            .child(nav_btn("音频", 4, tab, cx))
+                            .child(nav_btn("视频", 5, tab, cx))
                     )
                     .child(
                         div().flex_1().flex().flex_col().p(px(16.0)).overflow_hidden()
@@ -1209,6 +1255,8 @@ impl Render for SettingsWindow {
                             .child(if tab == 1 { record_tab(&self.rec_format, &self.rec_quality, self.rec_path_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 2 { hotkey_tab(self.hotkeys.clone()) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 3 { general_tab(&self.language, crash, auto_s, auto_v, hw, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 4 { audio_tab(&self.audio_sr_sel, &self.audio_ch_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 5 { video_tab(&self.video_res_sel, &self.video_fps_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(div().flex_1())
                             .child(
                                 div().flex().items_center().justify_end().gap(px(8.0)).pt(px(12.0)).border_t_1().border_color(rgb(BORDER))
@@ -1462,6 +1510,58 @@ fn general_tab(
                 .child(check_row("\u{542f}\u{52a8}\u{65f6}\u{81ea}\u{52a8}\u{5f00}\u{542f}\u{865a}\u{62df}\u{6444}\u{50cf}\u{5934}", auto_vcam, None, cx, |v| v.auto_vcam = !v.auto_vcam))
                 .child(check_row("\u{4f7f}\u{7528}\u{786c}\u{4ef6}\u{7f16}\u{7801}\u{52a0}\u{901f}", hw_accel, Some("\u{63a8}\u{8350}"), cx, |v| v.hw_accel = !v.hw_accel))
         )
+        .into_any_element()
+}
+
+// ── Tab 4: Audio (混音输出) ──
+
+fn audio_tab(
+    sr: &Entity<SelectState<Vec<&'static str>>>,
+    ch: &Entity<SelectState<Vec<&'static str>>>,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    div().flex().flex_col().gap(px(10.0))
+        .child(sec_title("混音输出"))
+        .child(
+            div().flex().flex_col().gap(px(8.0))
+                .child(
+                    div().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("混音采样率"))
+                        .child(Select::new(sr))
+                )
+                .child(
+                    div().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("声道数"))
+                        .child(Select::new(ch))
+                )
+        )
+        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("主音量在混音器面板的「主」推子调节。"))
+        .into_any_element()
+}
+
+// ── Tab 5: Video (视频输出) ──
+
+fn video_tab(
+    res: &Entity<SelectState<Vec<&'static str>>>,
+    fps: &Entity<SelectState<Vec<&'static str>>>,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    div().flex().flex_col().gap(px(10.0))
+        .child(sec_title("视频输出"))
+        .child(
+            div().flex().flex_col().gap(px(8.0))
+                .child(
+                    div().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("画布分辨率 (开播生效)"))
+                        .child(Select::new(res))
+                )
+                .child(
+                    div().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("帧率"))
+                        .child(Select::new(fps))
+                )
+        )
+        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("提示：修改后下次开播生效，不影响当前直播。"))
         .into_any_element()
 }
 

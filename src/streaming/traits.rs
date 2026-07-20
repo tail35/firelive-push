@@ -13,6 +13,12 @@ pub trait VideoSourceTrait {
 pub trait AudioGrabber {
     fn grab_packets(&mut self) -> Result<Vec<EncodedPacket>, StreamingError>;
     fn stop(&mut self);
+    /// 采集原生采样率（Hz），混音总线据此决定是否重采样。
+    fn sample_rate(&self) -> u32;
+    /// 采集声道数，混音总线据此做声道适配。
+    fn channels(&self) -> u16;
+    /// 混音总线用来查增益的源标识（麦克风="gmic" / 系统声音="gsys" / 自测音="synth"）。
+    fn source_id(&self) -> &str;
 }
 
 /// H.264 video encoder trait

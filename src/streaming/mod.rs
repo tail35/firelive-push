@@ -11,6 +11,8 @@ pub mod encoder;
 pub mod pusher;
 #[cfg(target_os = "windows")]
 pub mod desktop_audio;
+/// 混音总线：多路原始 PCM 求和成一条总线（各源增益 + 主音量）。
+pub mod mixer;
 #[cfg(feature = "live")]
 pub mod preview;
 
@@ -18,6 +20,8 @@ pub use error::StreamingError;
 
 #[cfg(feature = "live")]
 use crate::streaming::traits::AudioGrabber;
+#[cfg(feature = "live")]
+use crate::streaming::mixer::{AudioGainState, MixerBus};
 #[cfg(feature = "live")]
 use capture::MicCapture;
 use std::sync::{
@@ -263,6 +267,7 @@ impl StreamingEngine {
     pub fn start(
         config: StreamingConfig,
         canvas: Arc<LiveCanvas>,
+        audio_gain: Arc<Mutex<AudioGainState>>,
     ) -> Result<Self, StreamingError> {
         init_ffmpeg()?;
         let running = Arc::new(AtomicBool::new(true));
@@ -275,7 +280,7 @@ impl StreamingEngine {
         // 编码器/音源/推流连接在子线程 main_loop 内创建（编码器含 ffmpeg 非 Send 的
         // sws/scaler 原始指针，必须在子线程内出生，不能跨线程 move）。
         let handle = std::thread::spawn(move || {
-            Self::main_loop(config, r, canvas, st, ctr);
+            Self::main_loop(config, r, canvas, st, ctr, audio_gain);
         });
 
         Ok(Self {
@@ -319,6 +324,7 @@ impl StreamingEngine {
         canvas: Arc<LiveCanvas>,
         status: Arc<Mutex<StreamStatus>>,
         counters: Arc<StreamCounters>,
+        audio_gain: Arc<Mutex<AudioGainState>>,
     ) {
         *status.lock().unwrap() = StreamStatus::Connecting;
         let start_time = Instant::now();
@@ -384,14 +390,11 @@ impl StreamingEngine {
             }
         };
 
-        let audio_sr = match (&mic, &desktop_audio) {
-            (Some(m), _) => m.sample_rate(),
-            #[cfg(target_os = "windows")]
-            (_, Some(d)) => d.sample_rate(),
-            _ => config.audio_sample_rate,
-        };
+        // 混音总线：所有源统一重采样/求和到混音率（即设置里的混音采样率）。
+        let mut mixer = MixerBus::new(config.audio_sample_rate, config.audio_channels);
 
         // 自测合成音源：无真实音源且开启 test_tone 时，注入正弦波验证「采集→转码→推流」音频整链。
+        // 直接以混音率生成，省去重采样。
         let has_real_audio = mic.is_some()
             || {
                 #[cfg(target_os = "windows")]
@@ -404,13 +407,16 @@ impl StreamingEngine {
                 }
             };
         let mut synth = if config.test_tone && !has_real_audio {
-            Some(capture::SyntheticTone::new(audio_sr, config.audio_channels))
+            Some(capture::SyntheticTone::new(
+                config.audio_sample_rate,
+                config.audio_channels,
+            ))
         } else {
             None
         };
 
         let mut audio_enc = match encoder::AudioEncoder::new(
-            audio_sr,
+            config.audio_sample_rate,
             config.audio_channels,
             config.audio_bitrate_kbps,
         ) {
@@ -525,44 +531,43 @@ impl StreamingEngine {
                 next_frame_time = now + frame_interval;
             }
 
-            // encode mic audio
-            if let Some(m) = mic.as_mut() {
-                Self::encode_and_push_audio(
-                    m,
-                    &mut audio_enc,
-                    &mut primary,
-                    &mut secondary,
-                    &counters,
-                    &mut audio_err_log,
-                    &mut audio_packet_count,
-                );
-            }
-
-            // encode desktop audio
-            #[cfg(target_os = "windows")]
-            if let Some(d) = desktop_audio.as_mut() {
-                Self::encode_and_push_audio(
-                    d,
-                    &mut audio_enc,
-                    &mut primary,
-                    &mut secondary,
-                    &counters,
-                    &mut audio_err_log,
-                    &mut audio_packet_count,
-                );
-            }
-
-            // encode synthetic tone (self-test only)
-            if let Some(s) = synth.as_mut() {
-                Self::encode_and_push_audio(
-                    s,
-                    &mut audio_enc,
-                    &mut primary,
-                    &mut secondary,
-                    &counters,
-                    &mut audio_err_log,
-                    &mut audio_packet_count,
-                );
+            // 混音管线：把所有活跃音源（麦克风/系统声音/自测音）求和成一条总线，
+            // 再统一编码推送一次（取代「逐源各自编码进同一条流」）。
+            if mic.is_some() || desktop_audio.is_some() || synth.is_some() {
+                let mut srcs: Vec<&mut dyn AudioGrabber> = Vec::new();
+                if let Some(m) = mic.as_mut() {
+                    srcs.push(m);
+                }
+                #[cfg(target_os = "windows")]
+                if let Some(d) = desktop_audio.as_mut() {
+                    srcs.push(d);
+                }
+                if let Some(s) = synth.as_mut() {
+                    srcs.push(s);
+                }
+                let gs = audio_gain.lock().unwrap();
+                if let Some(mixed) = mixer.mix_once(&mut srcs, &gs, audio_enc.frame_samples()) {
+                    match audio_enc.encode_raw_aac(&mixed) {
+                        Ok(aac_packets) => {
+                            for apkt in &aac_packets {
+                                match primary.push_audio(&apkt.data, apkt.timestamp_ms as u32) {
+                                    Ok(()) => {
+                                        counters.audio.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        counters.errors.fetch_add(1, Ordering::Relaxed);
+                                        log_push_err(&mut audio_err_log, &format!("push_audio: {}", e));
+                                    }
+                                }
+                                if let Some(s) = secondary.as_mut() {
+                                    let _ = s.push_audio(&apkt.data, apkt.timestamp_ms as u32);
+                                }
+                            }
+                            audio_packet_count += 1;
+                        }
+                        Err(e) => log::error!("[AudioEncoder] {}", e),
+                    }
+                }
             }
 
             // log stats
@@ -607,44 +612,6 @@ impl StreamingEngine {
         );
         *status.lock().unwrap() = StreamStatus::Stopped;
         log::info!("[StreamingEngine] Stopped");
-    }
-
-    fn encode_and_push_audio(
-        source: &mut dyn AudioGrabber,
-        enc: &mut encoder::AudioEncoder,
-        primary: &mut pusher::RtmpPusher,
-        secondary: &mut Option<pusher::RtmpPusher>,
-        counters: &Arc<StreamCounters>,
-        audio_err_log: &mut u32,
-        counter: &mut u64,
-    ) {
-        match source.grab_packets() {
-            Ok(packets) => {
-                for pkt in &packets {
-                    match enc.encode_raw_aac(&pkt.data) {
-                        Ok(aac_packets) => {
-                            for apkt in &aac_packets {
-                                match primary.push_audio(&apkt.data, apkt.timestamp_ms as u32) {
-                                    Ok(()) => {
-                                        counters.audio.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    Err(e) => {
-                                        counters.errors.fetch_add(1, Ordering::Relaxed);
-                                        log_push_err(audio_err_log, &format!("push_audio: {}", e));
-                                    }
-                                }
-                                if let Some(s) = secondary.as_mut() {
-                                    let _ = s.push_audio(&apkt.data, apkt.timestamp_ms as u32);
-                                }
-                            }
-                            *counter += 1;
-                        }
-                        Err(e) => log::error!("[AudioEncoder] {}", e),
-                    }
-                }
-            }
-            Err(e) => log::error!("[AudioSource] {}", e),
-        }
     }
 
     pub fn stop(&mut self) {

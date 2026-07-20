@@ -716,6 +716,15 @@ impl AudioGrabber for MicCapture {
     fn stop(&mut self) {
         MicCapture::stop(self);
     }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn source_id(&self) -> &str {
+        "gmic"
+    }
 }
 
 // ═══════ Synthetic Tone (self-test audio source) ═══════
@@ -771,6 +780,15 @@ impl AudioGrabber for SyntheticTone {
     }
     fn stop(&mut self) {
         SyntheticTone::stop(self)
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn source_id(&self) -> &str {
+        "synth"
     }
 }
 

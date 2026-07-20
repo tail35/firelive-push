@@ -132,4 +132,13 @@ impl AudioGrabber for DesktopAudioCapture {
     fn stop(&mut self) {
         DesktopAudioCapture::stop(self);
     }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn source_id(&self) -> &str {
+        "gsys"
+    }
 }

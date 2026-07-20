@@ -275,6 +275,11 @@ impl AudioEncoder {
         })
     }
 
+    /// AAC 帧样本数（混音总线据此做整帧对齐）。
+    pub fn frame_samples(&self) -> usize {
+        self.frame_samples
+    }
+
     /// Encode raw PCM f32 to AAC
     pub fn encode_raw_aac(&mut self, data: &[u8]) -> Result<Vec<EncodedPacket>, StreamingError> {
         // Convert PCM f32 bytes back to f32 samples

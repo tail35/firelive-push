@@ -11,7 +11,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session, save_window_geom, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
+use super::config::{load_session, save_session, save_window_geom, save_output_audio, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -24,6 +24,7 @@ use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
 #[cfg(feature = "live")]
 use crate::streaming::{StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
+use crate::streaming::mixer::AudioGainState;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
@@ -622,8 +623,8 @@ pub struct PcpushApp {
     /// 共享合成画布（OBS 式单次采集+单次合成：预览与推流共用同一张图）
     live_canvas: Arc<LiveCanvas>,
     /// 推流输出分辨率（合成器与编码器统一用此分辨率；所见即所推）
-    stream_out_w: u32,
-    stream_out_h: u32,
+    pub stream_out_w: u32,
+    pub stream_out_h: u32,
     /// 推流引擎句柄（仅 live feature 下存在）
     #[cfg(feature = "live")]
     stream_engine: Option<StreamingEngine>,
@@ -646,6 +647,18 @@ pub struct PcpushApp {
     cpu_last: Option<(i64, std::time::Instant)>,
     /// 混音器面板宽度（固定，不随 divider 拖动 / 不持久化）。
     mixer_w: f32,
+    /// 输出帧率（fps），视频项设置，写入 StreamingConfig。
+    pub stream_fps: u32,
+    /// 混音采样率（Hz），音频项设置。
+    pub audio_mix_rate: u32,
+    /// 混音声道数，音频项设置。
+    pub audio_mix_channels: u16,
+    /// 主音量（0..100），混音面板「主」推子。
+    master_volume: f32,
+    /// 混音增益状态（实时供引擎线程读取：各源音量/静音 + 主音量）。
+    audio_gain: Arc<Mutex<AudioGainState>>,
+    /// 主音量推子实体（混音面板 Master 条）。
+    master_slider: Entity<SliderState>,
 }
 
 impl PcpushApp {
@@ -706,7 +719,15 @@ impl PcpushApp {
             ensure_push_urls(app_weak.clone(), room_id, room_name, account.clone(), token.clone(), cx);
         }
 
-    let app_self = Self {
+        // 视频/音频输出设置（持久化于 Session，缺省回退）
+        let out_w = session.as_ref().map(|s| s.out_w).unwrap_or(1280);
+        let out_h = session.as_ref().map(|s| s.out_h).unwrap_or(720);
+        let out_fps = session.as_ref().map(|s| s.stream_fps).unwrap_or(30);
+        let out_sr = session.as_ref().map(|s| s.audio_mix_rate).unwrap_or(44100);
+        let out_ch = session.as_ref().map(|s| s.audio_mix_channels).unwrap_or(2);
+        let out_mv = session.as_ref().map(|s| s.master_volume).unwrap_or(100.0);
+
+        let mut app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
             scene_w: layout.2, source_w: layout.3, control_w: layout.4,
             drag: None,
@@ -744,9 +765,9 @@ impl PcpushApp {
             preview_canvas: Some(preview_canvas),
             preview_box_size: Size::new(px(1280.0), px(720.0)),
             screen_previews: HashMap::new(),
-            live_canvas: LiveCanvas::new(1280, 720),
-            stream_out_w: 1280,
-            stream_out_h: 720,
+            live_canvas: LiveCanvas::new(out_w, out_h),
+            stream_out_w: out_w,
+            stream_out_h: out_h,
             #[cfg(feature = "live")]
             stream_engine: None,
             audio_monitors: HashMap::new(),
@@ -761,7 +782,22 @@ impl PcpushApp {
             audio_meter_views: HashMap::new(),
             cpu_last: None,
             mixer_w: 240.0,
+            stream_fps: out_fps,
+            audio_mix_rate: out_sr,
+            audio_mix_channels: out_ch,
+            master_volume: out_mv,
+            audio_gain: Arc::new(Mutex::new(AudioGainState::default())),
+            master_slider: cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(out_mv)),
         };
+
+        // 用默认通道初始化混音增益表（引擎实时读取：各源音量/静音 + 主音量）
+        {
+            let mut g = app_self.audio_gain.lock().unwrap();
+            for c in &app_self.audio_channels {
+                g.per_source.insert(c.id.clone(), (c.volume, c.muted));
+            }
+            g.master = app_self.master_volume / 100.0;
+        }
 
         // 启动单一低频后台心跳（摄像头取帧 + 音频监控编排 + CPU 采样）。
         spawn_background_tick(cx);
@@ -777,7 +813,7 @@ impl PcpushApp {
         {
             if self.is_streaming {
                 match self.build_stream_config() {
-                    Some(cfg) => match StreamingEngine::start(cfg, self.live_canvas.clone()) {
+                    Some(cfg) => match StreamingEngine::start(cfg, self.live_canvas.clone(), self.audio_gain.clone()) {
                         Ok(eng) => {
                             let st = eng.status.clone();
                             self.stream_engine = Some(eng);
@@ -874,12 +910,12 @@ impl PcpushApp {
             camera_height: self.stream_out_h,
             output_width: self.stream_out_w,
             output_height: self.stream_out_h,
-            fps: 30,
+            fps: self.stream_fps,
             video_bitrate_kbps: 2500,
             microphone_device: None,
             desktop_audio: true,
-            audio_sample_rate: 44100,
-            audio_channels: 2,
+            audio_sample_rate: self.audio_mix_rate,
+            audio_channels: self.audio_mix_channels,
             audio_bitrate_kbps: 128,
             rtmp_primary_url: primary,
             rtmp_backup_url: backup,
@@ -1026,6 +1062,9 @@ impl PcpushApp {
         for (id, v) in vols {
             self.set_audio_volume(&id, v);
         }
+        // 主音量推子同步到增益表 + 持久化（与每源音量同一同步点）
+        let mv = self.master_slider.read(cx).value().start();
+        self.set_master_volume(mv);
         // 电平表刷新：不再由根 app 每帧 notify 重绘整窗。改为把共享电平句柄注入各通道的
         // 独立 AudioMeterView 实体，由实体内部低速定时器自驱刷新（仅重绘自身那一小块）。
         // 因此这里完全不调用 cx.notify()——主线程/整窗可在无交互时彻底空闲。
@@ -1043,18 +1082,22 @@ impl PcpushApp {
     fn set_audio_volume(&mut self, id: &str, volume: f32) {
         if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
             c.volume = volume;
-            return;
-        }
-        for sc in &mut self.scenes {
-            for s in &mut sc.sources {
-                if s.id == id && kind_of_source_type(s.source_type).is_some() {
-                    let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                    if (p.volume - volume).abs() > f32::EPSILON {
-                        p.volume = volume;
-                        s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+        } else {
+            for sc in &mut self.scenes {
+                for s in &mut sc.sources {
+                    if s.id == id && kind_of_source_type(s.source_type).is_some() {
+                        let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                        if (p.volume - volume).abs() > f32::EPSILON {
+                            p.volume = volume;
+                            s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                        }
                     }
                 }
             }
+        }
+        // 同步到混音增益表（引擎实时读取）
+        if let Ok(mut g) = self.audio_gain.lock() {
+            g.per_source.insert(id.to_string(), (volume, self.audio_is_muted(id)));
         }
     }
 
@@ -1074,29 +1117,85 @@ impl PcpushApp {
 
     /// 混音器：切换某通道静音。
     fn audio_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
+        let muted = if let Some(c) = self.audio_channels.iter_mut().find(|c| c.id == id) {
             c.muted = !c.muted;
             if let Some(e) = self.audio_meter_views.get(id) {
                 let m = c.muted;
                 e.update(cx, |v, _| v.set_muted(m));
             }
-            cx.notify();
-            return;
-        }
-        for sc in &mut self.scenes {
-            for s in &mut sc.sources {
-                if s.id == id {
-                    let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                    p.muted = !p.muted;
-                    s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
-                    if let Some(e) = self.audio_meter_views.get(id) {
-                        let m = p.muted;
-                        e.update(cx, |v, _| v.set_muted(m));
+            c.muted
+        } else {
+            let mut res = false;
+            for sc in &mut self.scenes {
+                for s in &mut sc.sources {
+                    if s.id == id {
+                        let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                        p.muted = !p.muted;
+                        s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                        if let Some(e) = self.audio_meter_views.get(id) {
+                            let m = p.muted;
+                            e.update(cx, |v, _| v.set_muted(m));
+                        }
+                        res = p.muted;
                     }
                 }
             }
+            res
+        };
+        // 同步到混音增益表（引擎实时读取）
+        if let Ok(mut g) = self.audio_gain.lock() {
+            if let Some(e) = g.per_source.get_mut(&id.to_string()) {
+                e.1 = muted;
+            } else {
+                g.per_source.insert(id.to_string(), (100.0, muted));
+            }
         }
         cx.notify();
+    }
+
+    /// 混音面板「主」推子：设置主音量（0..100）并实时同步到引擎增益表 + 持久化。
+    fn set_master_volume(&mut self, v: f32) {
+        self.master_volume = v;
+        if let Ok(mut g) = self.audio_gain.lock() {
+            g.master = v / 100.0;
+        }
+        save_output_audio(
+            self.stream_out_w,
+            self.stream_out_h,
+            self.stream_fps,
+            self.audio_mix_rate,
+            self.audio_mix_channels,
+            self.master_volume,
+        );
+    }
+
+    /// 视频项：设置画布分辨率 + 帧率（下次开播生效），并持久化。
+    pub fn apply_video_settings(&mut self, w: u32, h: u32, fps: u32) {
+        self.stream_out_w = w;
+        self.stream_out_h = h;
+        self.stream_fps = fps;
+        save_output_audio(
+            self.stream_out_w,
+            self.stream_out_h,
+            self.stream_fps,
+            self.audio_mix_rate,
+            self.audio_mix_channels,
+            self.master_volume,
+        );
+    }
+
+    /// 音频项：设置混音采样率 + 声道（下次开播生效），并持久化。
+    pub fn apply_audio_settings(&mut self, rate: u32, channels: u16) {
+        self.audio_mix_rate = rate;
+        self.audio_mix_channels = channels;
+        save_output_audio(
+            self.stream_out_w,
+            self.stream_out_h,
+            self.stream_fps,
+            self.audio_mix_rate,
+            self.audio_mix_channels,
+            self.master_volume,
+        );
     }
 
     /// 采样本进程 CPU 占用率（%）写入 `self.cpu`，供左上角实时显示，便于核对功耗优化效果。
@@ -2116,7 +2215,13 @@ fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
                         }
                         let meter = app.audio_meter_views.get(&id).cloned().unwrap();
                         mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), meter, slider, cx)
-                    })))))
+                    }))))).child(div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(8.0))
+            .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY))
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(ACCENT)).child("主"))
+            .child(div().flex_1().min_w(px(0.0)).child(Slider::new(&app.master_slider).horizontal().bg(rgb(SLIDER_BAR))))
+            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).w(px(36.0)).flex_shrink_0().text_right()
+                .child(format!("{:.0}%", app.master_slider.read(cx).value().start()))))
+
 }
 
 /// 单条 OBS 式通道条（纵向三行）：
