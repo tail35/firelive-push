@@ -32,6 +32,11 @@ pub struct Session {
     #[serde(default = "def_scene_w")] pub scene_w: f32,
     #[serde(default = "def_source_w")] pub source_w: f32,
     #[serde(default = "def_control_w")] pub control_w: f32,
+    // ── 主窗口位置/尺寸（持久化，下次启动恢复；全 0 表示未保存，首次启动居中）──
+    #[serde(default)] pub win_x: f64,
+    #[serde(default)] pub win_y: f64,
+    #[serde(default)] pub win_w: f64,
+    #[serde(default)] pub win_h: f64,
 }
 
 impl Default for Session {
@@ -49,6 +54,10 @@ impl Default for Session {
             scene_w: def_scene_w(),
             source_w: def_source_w(),
             control_w: def_control_w(),
+            win_x: 0.0,
+            win_y: 0.0,
+            win_w: 0.0,
+            win_h: 0.0,
         }
     }
 }
@@ -174,6 +183,13 @@ pub fn save_session(s: &Session) {
             let _ = std::fs::write(dir.join("login.json"), s);
         }
     }
+}
+
+/// 持久化主窗口位置/尺寸（下次启动恢复）。坐标为屏幕像素（f64）。
+pub fn save_window_geom(x: f64, y: f64, w: f64, h: f64) {
+    let mut s = load_session().unwrap_or_default();
+    s.win_x = x; s.win_y = y; s.win_w = w; s.win_h = h;
+    save_session(&s);
 }
 
 // ── 登录凭据历史（本地加密存储，仅本机，避免明文落盘）──

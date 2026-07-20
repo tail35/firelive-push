@@ -8,6 +8,7 @@ use gpui_component::IndexPath;
 use crate::pcpush_ui::app::PcpushApp;
 use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY, BG_DANGER};
 use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, Transform as SrcTransform};
+use crate::pcpush_ui::dialogs::dialog_bounds;
 use crate::streaming::capture::{list_cameras, list_microphones, list_monitors, MonitorInfo, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
 use serde_json::Value;
 
@@ -17,12 +18,10 @@ pub fn open_source_props_window(cx: &mut App, main_app: WeakEntity<PcpushApp>, s
     let sid = source_id.clone();
     cx.defer(move |cx| {
         let ma2 = ma.clone();
+        let wb = dialog_bounds(Size { width: px(680.0), height: px(580.0) }, cx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    Size { width: px(680.0), height: px(580.0) },
-                ))),
+                window_bounds: Some(wb),
                 titlebar: Some(TitlebarOptions { title: Some("源属性".into()), appears_transparent: true, traffic_light_position: None }),
                 is_movable: true,
                 is_resizable: true,

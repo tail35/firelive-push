@@ -13,6 +13,24 @@ use std::time::Duration;
 use super::types::*;
 use super::config::{read_server_base_url, http_get_json, http_post_json, load_credentials, remember_credential, Credential};
 
+// ── 弹框定位：相对主窗口居中（避免每次都弹在屏幕左上角 0,0）──
+
+/// 取主窗口（应用第一个窗口）中心点。取不到返回 None（调用方退化为屏幕居中）。
+pub(crate) fn main_window_center(cx: &mut App) -> Option<Point<Pixels>> {
+    cx.windows()
+        .into_iter()
+        .next()
+        .and_then(|h| h.update(cx, |_v, w, _c| w.bounds().center()).ok())
+}
+
+/// 弹框定位：有主窗口则相对其居中；否则在主显示器居中。
+pub(crate) fn dialog_bounds(size: Size<Pixels>, cx: &mut App) -> WindowBounds {
+    match main_window_center(cx) {
+        Some(c) => WindowBounds::Windowed(Bounds::centered_at(c, size)),
+        None => WindowBounds::centered(size, cx),
+    }
+}
+
 /// 保存会话时，从磁盘旧会话继承用户已拖拽的布局尺寸，
 /// 避免登录/选房/保存设置时把布局重置为默认值。
 pub(crate) fn save_session_keep_layout(mut s: super::config::Session) {
@@ -138,12 +156,10 @@ pub fn dlg_titlebar<T: 'static>(title: &str, cx: &mut Context<T>) -> AnyElement 
 // ════════════ WINDOW OPENERS ════════════
 
 pub fn open_login_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
+    let wb = dialog_bounds(Size { width: px(420.0), height: px(380.0) }, cx);
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                Size { width: px(420.0), height: px(380.0) },
-            ))),
+            window_bounds: Some(wb),
             titlebar: Some(TitlebarOptions { title: Some("登录".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         },
@@ -157,12 +173,10 @@ pub fn open_login_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
 }
 
 pub fn open_register_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
+    let wb = dialog_bounds(Size { width: px(440.0), height: px(560.0) }, cx);
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                Size { width: px(440.0), height: px(560.0) },
-            ))),
+            window_bounds: Some(wb),
             titlebar: Some(TitlebarOptions { title: Some("注册".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         },
@@ -176,12 +190,10 @@ pub fn open_register_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
 }
 
 pub fn open_forgot_window(cx: &mut App) {
+    let wb = dialog_bounds(Size { width: px(420.0), height: px(400.0) }, cx);
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                Size { width: px(420.0), height: px(400.0) },
-            ))),
+            window_bounds: Some(wb),
             titlebar: Some(TitlebarOptions { title: Some("找回密码".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         },
@@ -199,12 +211,10 @@ pub fn open_forgot_window(cx: &mut App) {
 /// token 过期时弹出的提示框：告知用户「登录时间太长，请重新登录」。
 /// 「重新登录」打开登录窗并关闭本框；「稍后」仅关闭本框（保留旧状态）。
 pub fn open_token_expired_dialog(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
+    let wb = dialog_bounds(Size { width: px(360.0), height: px(190.0) }, cx);
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                Size { width: px(360.0), height: px(190.0) },
-            ))),
+            window_bounds: Some(wb),
             titlebar: Some(TitlebarOptions { title: Some("提示".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         },
@@ -266,12 +276,10 @@ pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
             .update(cx, |app, _cx| app.push_urls.clone())
             .unwrap_or_default();
         let ma2 = ma.clone();
+        let wb = dialog_bounds(Size { width: px(660.0), height: px(520.0) }, cx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    Size { width: px(660.0), height: px(520.0) },
-                ))),
+                window_bounds: Some(wb),
                 titlebar: Some(TitlebarOptions { title: Some("设置".into()), appears_transparent: true, traffic_light_position: None }),
                 ..Default::default()
             },
@@ -286,12 +294,10 @@ pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
 }
 
 pub fn open_room_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
+    let wb = dialog_bounds(Size { width: px(400.0), height: px(420.0) }, cx);
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                Size { width: px(400.0), height: px(420.0) },
-            ))),
+            window_bounds: Some(wb),
             titlebar: Some(TitlebarOptions { title: Some("选择直播间".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         },
@@ -343,12 +349,10 @@ fn account_row(label: &str, value: &str) -> AnyElement {
 }
 
 pub fn open_account_window(cx: &mut App, account: String, env: String, room: String) {
+    let wb = dialog_bounds(Size { width: px(360.0), height: px(260.0) }, cx);
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                Size { width: px(360.0), height: px(260.0) },
-            ))),
+            window_bounds: Some(wb),
             titlebar: Some(TitlebarOptions { title: Some("账户信息".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         },

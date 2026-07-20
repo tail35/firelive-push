@@ -11,7 +11,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
+use super::config::{load_session, save_session, save_window_geom, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -370,6 +370,7 @@ fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
     let weak = cx.entity().downgrade();
     cx.spawn(async move |_this, cx| {
         let mut tick: u32 = 0;
+        let mut last_geom: Option<(i64, i64, i64, i64)> = None;
         loop {
             smol::Timer::after(Duration::from_millis(33)).await;
             let Some(app) = weak.upgrade() else { break };
@@ -390,6 +391,24 @@ fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
                 // 旧实现把它嵌在 4Hz 块内、因 30 非 8 的整数倍而永不触发，这里是修复。
                 if tick % 30 == 0 {
                     cx.notify();
+                }
+                // ~2Hz 节流：持久化主窗口位置/尺寸（下次启动恢复，避免每次开在屏幕左上角）。
+                // 仅在位置真正变化时才落盘，减少无谓写盘。
+                if tick % 60 == 0 {
+                    if let Some(h) = cx.windows().into_iter().next() {
+                        if let Ok(b) = h.update(cx, |_v, w, _c| w.bounds()) {
+                            let g = (
+                                b.origin.x.as_f32().round() as i64,
+                                b.origin.y.as_f32().round() as i64,
+                                b.size.width.as_f32().round() as i64,
+                                b.size.height.as_f32().round() as i64,
+                            );
+                            if last_geom != Some(g) {
+                                last_geom = Some(g);
+                                save_window_geom(g.0 as f64, g.1 as f64, g.2 as f64, g.3 as f64);
+                            }
+                        }
+                    }
                 }
             });
         }

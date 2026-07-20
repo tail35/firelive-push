@@ -12,6 +12,7 @@ use crate::pcpush_ui::app::{
 use crate::streaming::audio_level::{
     list_audio_devices, AudioKind, DEFAULT_DEVICE_LABEL,
 };
+use crate::pcpush_ui::dialogs::dialog_bounds;
 
 /// 打开音频设置对话框（独立 GPUI 窗口），仿 open_source_props_window 的 defer + 独立窗口写法。
 pub fn open_audio_props_window(cx: &mut App, main_app: WeakEntity<PcpushApp>, source_id: String) {
@@ -19,15 +20,10 @@ pub fn open_audio_props_window(cx: &mut App, main_app: WeakEntity<PcpushApp>, so
     let sid = source_id.clone();
     cx.defer(move |cx| {
         let ma2 = ma.clone();
+        let wb = dialog_bounds(Size { width: px(400.0), height: px(180.0) }, cx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    Size {
-                        width: px(400.0),
-                        height: px(180.0),
-                    },
-                ))),
+                window_bounds: Some(wb),
                 titlebar: Some(TitlebarOptions {
                     title: Some("音频设置".into()),
                     appears_transparent: true,

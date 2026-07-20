@@ -7,6 +7,7 @@ mod pcpush_ui;
 mod config;
 mod streaming;
 use pcpush_ui::app::PcpushApp;
+use pcpush_ui::config::load_session;
 use config::AppConfig;
 
 // 内联 lock / unlock 图标 SVG（gpui-component 自带图标集无 lock，
@@ -124,13 +125,33 @@ fn main() {
             let app_config = AppConfig::load();
             let _ = app_config;
 
-            let bounds = Bounds::new(
-                Default::default(),
-                gpui::Size {
-                    width: px(1280.0),
-                    height: px(800.0),
-                },
-            );
+            let size = Size {
+                width: px(1280.0),
+                height: px(800.0),
+            };
+
+            // 主窗口启动定位：
+            // - 若已保存过位置（win_w>0），则恢复到上次位置（并 clamp 到主显示器内，防显示器断开后跑到屏外）；
+            // - 否则（首次启动）在主显示器居中。
+            let mut bounds = match load_session() {
+                Some(s) if s.win_w > 1.0 && s.win_h > 1.0 => {
+                    Bounds::new(
+                        Point::new(px(s.win_x as f32), px(s.win_y as f32)),
+                        size,
+                    )
+                }
+                _ => Bounds::centered(None, size, cx),
+            };
+            if let Some(disp) = cx.primary_display() {
+                let db = disp.bounds();
+                let x = (bounds.origin.x.as_f32())
+                    .max(db.origin.x.as_f32())
+                    .min(db.origin.x.as_f32() + db.size.width.as_f32() - 200.0);
+                let y = (bounds.origin.y.as_f32())
+                    .max(db.origin.y.as_f32())
+                    .min(db.origin.y.as_f32() + db.size.height.as_f32() - 200.0);
+                bounds.origin = Point::new(px(x), px(y));
+            }
 
             cx.open_window(
                 WindowOptions {
