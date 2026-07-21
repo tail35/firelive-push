@@ -21,6 +21,19 @@ fn def_out_h() -> u32 { 720 }
 fn def_stream_fps() -> u32 { 30 }
 fn def_audio_mix_rate() -> u32 { 44100 }
 fn def_audio_mix_channels() -> u16 { 2 }
+// ── 推流编码参数默认值（视频编码参数 / 音频编码设置）──
+fn def_video_encoder() -> String { "libx264".to_string() }
+fn def_rate_control() -> String { "CBR".to_string() }
+fn def_keyframe_interval() -> u32 { 2 }
+fn def_cpu_preset() -> String { "medium".to_string() }
+fn def_video_profile() -> String { "main".to_string() }
+fn def_video_tune() -> String { "film".to_string() }
+fn def_x264_options() -> String { "bframes=0".to_string() }
+fn def_audio_encoder() -> String { "aac".to_string() }
+fn def_video_bitrate() -> u32 { 2500 }
+fn def_audio_bitrate() -> u32 { 48 }
+fn def_hw_preset() -> String { "p4（默认）".to_string() }
+fn def_hw_tune() -> String { "hq".to_string() }
 
 /// 登录会话（持久化到 appdata/firepush/config/login.json）
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -49,6 +62,20 @@ pub struct Session {
     #[serde(default = "def_stream_fps")] pub stream_fps: u32,
     #[serde(default = "def_audio_mix_rate")] pub audio_mix_rate: u32,
     #[serde(default = "def_audio_mix_channels")] pub audio_mix_channels: u16,
+    // ── 推流编码参数（视频编码参数 / 音频编码设置；下次开播生效）──
+    #[serde(default = "def_video_encoder")] pub video_encoder: String,
+    #[serde(default = "def_rate_control")] pub rate_control: String,
+    #[serde(default = "def_keyframe_interval")] pub keyframe_interval: u32,
+    #[serde(default = "def_cpu_preset")] pub cpu_preset: String,
+    #[serde(default = "def_video_profile")] pub video_profile: String,
+    #[serde(default = "def_video_tune")] pub video_tune: String,
+    #[serde(default = "def_x264_options")] pub x264_options: String,
+    #[serde(default = "def_audio_encoder")] pub audio_encoder: String,
+    #[serde(default = "def_video_bitrate")] pub video_bitrate_kbps: u32,
+    #[serde(default = "def_audio_bitrate")] pub audio_bitrate_kbps: u32,
+    // ── 硬件编码器专属参数（仅硬件编码器生效）──
+    #[serde(default = "def_hw_preset")] pub hw_preset: String,
+    #[serde(default = "def_hw_tune")] pub hw_tune: String,
 }
 
 impl Default for Session {
@@ -75,6 +102,18 @@ impl Default for Session {
             stream_fps: def_stream_fps(),
             audio_mix_rate: def_audio_mix_rate(),
             audio_mix_channels: def_audio_mix_channels(),
+            video_encoder: def_video_encoder(),
+            rate_control: def_rate_control(),
+            keyframe_interval: def_keyframe_interval(),
+            cpu_preset: def_cpu_preset(),
+            video_profile: def_video_profile(),
+            video_tune: def_video_tune(),
+            x264_options: def_x264_options(),
+            audio_encoder: def_audio_encoder(),
+            video_bitrate_kbps: def_video_bitrate(),
+            audio_bitrate_kbps: def_audio_bitrate(),
+            hw_preset: def_hw_preset(),
+            hw_tune: def_hw_tune(),
         }
     }
 }
@@ -219,6 +258,39 @@ pub fn save_output_audio(w: u32, h: u32, fps: u32, rate: u32, channels: u16) {
     s.stream_fps = fps;
     s.audio_mix_rate = rate;
     s.audio_mix_channels = channels;
+    save_session(&s);
+}
+
+/// 持久化推流编码参数（视频编码参数 / 音频编码设置；下次开播生效）。
+/// 只更新这 10 个字段，保留会话其它信息
+/// （登录态、推流地址、窗口几何、布局、视频/音频输出设置等），避免覆盖。
+pub fn save_encoding_settings(
+    video_encoder: &str,
+    rate_control: &str,
+    keyframe_interval: u32,
+    cpu_preset: &str,
+    video_profile: &str,
+    video_tune: &str,
+    x264_options: &str,
+    audio_encoder: &str,
+    video_bitrate_kbps: u32,
+    audio_bitrate_kbps: u32,
+    hw_preset: &str,
+    hw_tune: &str,
+) {
+    let mut s = load_session().unwrap_or_default();
+    s.video_encoder = video_encoder.to_string();
+    s.rate_control = rate_control.to_string();
+    s.keyframe_interval = keyframe_interval;
+    s.cpu_preset = cpu_preset.to_string();
+    s.video_profile = video_profile.to_string();
+    s.video_tune = video_tune.to_string();
+    s.x264_options = x264_options.to_string();
+    s.audio_encoder = audio_encoder.to_string();
+    s.video_bitrate_kbps = video_bitrate_kbps;
+    s.audio_bitrate_kbps = audio_bitrate_kbps;
+    s.hw_preset = hw_preset.to_string();
+    s.hw_tune = hw_tune.to_string();
     save_session(&s);
 }
 

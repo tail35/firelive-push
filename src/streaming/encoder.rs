@@ -1,6 +1,6 @@
 //! Video/Audio encoder using ffmpeg-next 8.x API
 
-use crate::streaming::{EncodedPacket, PacketKind, StreamingError, VideoFrame};
+use crate::streaming::{EncodedPacket, PacketKind, StreamingError, VideoFrame, VideoEncodingSettings};
 use crate::streaming::traits::{AudioEncoderTrait, VideoEncoderTrait};
 use ffmpeg_next as ffmpeg;
 use ffmpeg::{codec, encoder, format, frame, picture, software, Dictionary, Packet, Rational};
@@ -27,17 +27,19 @@ impl VideoEncoder {
         output_w: u32,
         output_h: u32,
         fps: u32,
+        settings: VideoEncodingSettings,
         bitrate_kbps: u32,
     ) -> Result<Self, StreamingError> {
         ffmpeg::init().map_err(|e| StreamingError::Encoder(format!("ffmpeg::init: {}", e)))?;
 
-        let codec = encoder::find(codec::Id::H264).ok_or_else(|| {
-            StreamingError::Encoder("H.264 encoder not found".to_string())
-        })?;
+        // 按编码器名枚举设备软/硬编码器（libx264 / libx265 / h264_nvenc / h264_qsv / ...）
+        let enc_name = settings.encoder.clone();
+        let codec = encoder::find_by_name(&enc_name)
+            .ok_or_else(|| StreamingError::Encoder(format!("encoder {} not found", enc_name)))?;
 
         {
             let name = codec.name();
-            log::info!("[VideoEncoder] codec: {}", name);
+            log::info!("[VideoEncoder] codec: {} (requested: {})", name, enc_name);
         }
 
         let ctx = codec::context::Context::new_with_codec(codec);
@@ -54,10 +56,35 @@ impl VideoEncoder {
         encoder.set_bit_rate((bitrate_kbps * 1000) as _);
 
         let mut opts = Dictionary::new();
-        opts.set("preset", "ultrafast");
-        opts.set("tune", "zerolatency");
-        opts.set("profile", "baseline");
-        opts.set("g", &(fps * 2).to_string());
+        // 软件编码（x264 / x265）专属参数：CPU 预设 / tune / profile / x264 选项
+        let is_x264_x265 = enc_name.contains("x264") || enc_name.contains("x265");
+        if is_x264_x265 {
+            opts.set("preset", settings.cpu_preset.as_str());
+            opts.set("tune", settings.tune.as_str());
+            opts.set("profile", settings.profile.as_str());
+            // x264 选项：空格分隔 k=v，逐条写入编码器私有选项
+            for kv in settings.x264_options.split_whitespace() {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if !k.is_empty() {
+                        opts.set(k, v);
+                    }
+                }
+            }
+        }
+        // 关键帧间隔：g = interval * fps；0=自动退化为 fps*2
+        let g = if settings.keyframe_interval == 0 {
+            fps * 2
+        } else {
+            settings.keyframe_interval * fps
+        };
+        opts.set("g", &g.to_string());
+        // 速率控制：CBR 下固定 maxrate=minrate=bitrate（外加 bufsize）实现恒定码率
+        if settings.rate_control.eq_ignore_ascii_case("CBR") {
+            let br = (bitrate_kbps * 1000).to_string();
+            opts.set("maxrate", &br);
+            opts.set("minrate", &br);
+            opts.set("bufsize", &(bitrate_kbps * 2000).to_string());
+        }
 
         let opened = encoder
             .open_with(opts)

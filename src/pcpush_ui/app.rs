@@ -11,7 +11,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session, save_window_geom, save_output_audio, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
+use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -653,6 +653,20 @@ pub struct PcpushApp {
     pub audio_mix_rate: u32,
     /// 混音声道数，音频项设置。
     pub audio_mix_channels: u16,
+    // ── 推流编码参数（视频编码参数 / 音频编码设置；下次开播生效）──
+    pub video_encoder: String,
+    pub rate_control: String,
+    pub keyframe_interval: u32,
+    pub cpu_preset: String,
+    pub video_profile: String,
+    pub video_tune: String,
+    pub x264_options: String,
+    pub audio_encoder: String,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    // ── 硬件编码器专属参数（仅硬件编码器生效）──
+    pub hw_preset: String,
+    pub hw_tune: String,
     /// 混音增益状态（实时供引擎线程读取：各源音量/静音）。
     audio_gain: Arc<Mutex<AudioGainState>>,
 }
@@ -722,6 +736,20 @@ impl PcpushApp {
         let out_sr = session.as_ref().map(|s| s.audio_mix_rate).unwrap_or(44100);
         let out_ch = session.as_ref().map(|s| s.audio_mix_channels).unwrap_or(2);
 
+        // 推流编码参数（持久化于 Session，缺省回退）
+        let video_encoder = session.as_ref().map(|s| s.video_encoder.clone()).unwrap_or_else(|| "libx264".to_string());
+        let rate_control = session.as_ref().map(|s| s.rate_control.clone()).unwrap_or_else(|| "CBR".to_string());
+        let keyframe_interval = session.as_ref().map(|s| s.keyframe_interval).unwrap_or(2);
+        let cpu_preset = session.as_ref().map(|s| s.cpu_preset.clone()).unwrap_or_else(|| "medium".to_string());
+        let video_profile = session.as_ref().map(|s| s.video_profile.clone()).unwrap_or_else(|| "main".to_string());
+        let video_tune = session.as_ref().map(|s| s.video_tune.clone()).unwrap_or_else(|| "film".to_string());
+        let x264_options = session.as_ref().map(|s| s.x264_options.clone()).unwrap_or_else(|| "bframes=0".to_string());
+        let audio_encoder = session.as_ref().map(|s| s.audio_encoder.clone()).unwrap_or_else(|| "aac".to_string());
+        let video_bitrate = session.as_ref().map(|s| s.video_bitrate_kbps).unwrap_or(2500);
+        let audio_bitrate = session.as_ref().map(|s| s.audio_bitrate_kbps).unwrap_or(48);
+        let hw_preset = session.as_ref().map(|s| s.hw_preset.clone()).unwrap_or_else(|| "p4（默认）".to_string());
+        let hw_tune = session.as_ref().map(|s| s.hw_tune.clone()).unwrap_or_else(|| "hq".to_string());
+
         let mut app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
             scene_w: layout.2, source_w: layout.3, control_w: layout.4,
@@ -780,6 +808,18 @@ impl PcpushApp {
             stream_fps: out_fps,
             audio_mix_rate: out_sr,
             audio_mix_channels: out_ch,
+            video_encoder,
+            rate_control,
+            keyframe_interval,
+            cpu_preset,
+            video_profile,
+            video_tune,
+            x264_options,
+            audio_encoder,
+            video_bitrate_kbps: video_bitrate,
+            audio_bitrate_kbps: audio_bitrate,
+            hw_preset,
+            hw_tune,
             audio_gain: Arc::new(Mutex::new(AudioGainState::default())),
         };
 
@@ -903,12 +943,21 @@ impl PcpushApp {
             output_width: self.stream_out_w,
             output_height: self.stream_out_h,
             fps: self.stream_fps,
-            video_bitrate_kbps: 2500,
+            video_bitrate_kbps: self.video_bitrate_kbps,
+            video_encoding: crate::streaming::VideoEncodingSettings {
+                encoder: self.video_encoder.clone(),
+                rate_control: self.rate_control.clone(),
+                keyframe_interval: self.keyframe_interval,
+                cpu_preset: self.cpu_preset.clone(),
+                profile: self.video_profile.clone(),
+                tune: self.video_tune.clone(),
+                x264_options: self.x264_options.clone(),
+            },
             microphone_device: None,
             desktop_audio: true,
             audio_sample_rate: self.audio_mix_rate,
             audio_channels: self.audio_mix_channels,
-            audio_bitrate_kbps: 128,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
             rtmp_primary_url: primary,
             rtmp_backup_url: backup,
             test_tone: false,
@@ -1166,6 +1215,50 @@ impl PcpushApp {
             self.stream_fps,
             self.audio_mix_rate,
             self.audio_mix_channels,
+        );
+    }
+
+    /// 推流编码参数：视频编码参数 + 音频编码设置（下次开播生效），并持久化。
+    pub fn apply_encoding_settings(
+        &mut self,
+        video_encoder: String,
+        rate_control: String,
+        keyframe_interval: u32,
+        cpu_preset: String,
+        video_profile: String,
+        video_tune: String,
+        x264_options: String,
+        audio_encoder: String,
+        video_bitrate_kbps: u32,
+        audio_bitrate_kbps: u32,
+        hw_preset: String,
+        hw_tune: String,
+    ) {
+        self.video_encoder = video_encoder;
+        self.rate_control = rate_control;
+        self.keyframe_interval = keyframe_interval;
+        self.cpu_preset = cpu_preset;
+        self.video_profile = video_profile;
+        self.video_tune = video_tune;
+        self.x264_options = x264_options;
+        self.audio_encoder = audio_encoder;
+        self.video_bitrate_kbps = video_bitrate_kbps;
+        self.audio_bitrate_kbps = audio_bitrate_kbps;
+        self.hw_preset = hw_preset;
+        self.hw_tune = hw_tune;
+        save_encoding_settings(
+            &self.video_encoder,
+            &self.rate_control,
+            self.keyframe_interval,
+            &self.cpu_preset,
+            &self.video_profile,
+            &self.video_tune,
+            &self.x264_options,
+            &self.audio_encoder,
+            self.video_bitrate_kbps,
+            self.audio_bitrate_kbps,
+            &self.hw_preset,
+            &self.hw_tune,
         );
     }
 

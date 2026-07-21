@@ -1024,17 +1024,32 @@ fn loading_dot(i: usize) -> impl IntoElement {
 
 pub struct SettingsWindow {
     pub tab: usize,
+    /// 推流设置对话框内的 3 个顶部子标签：0=推流设置 1=视频编码参数 2=音频编码设置
+    pub stream_subtab: usize,
     pub main_app: Option<WeakEntity<PcpushApp>>,
     pub streams: Vec<StreamItem>,
-    pub enc_format: Entity<SelectState<Vec<&'static str>>>,
-    pub resolution: Entity<SelectState<Vec<&'static str>>>,
-    pub fps_sel: Entity<SelectState<Vec<&'static str>>>,
-    pub bitrate_input: Option<Entity<InputState>>,
+    // ── 视频编码参数（Tab2）──
+    pub video_encoder: Entity<SelectState<Vec<&'static str>>>,
+    pub rate_control: Entity<SelectState<Vec<&'static str>>>,
+    pub video_bitrate_input: Option<Entity<InputState>>,
+    pub keyframe_input: Option<Entity<InputState>>,
+    pub cpu_preset: Entity<SelectState<Vec<&'static str>>>,
+    pub video_profile: Entity<SelectState<Vec<&'static str>>>,
+    pub video_tune: Entity<SelectState<Vec<&'static str>>>,
+    pub x264_options_input: Option<Entity<InputState>>,
+    // ── 音频编码设置（Tab3）──
+    pub audio_encoder: Entity<SelectState<Vec<&'static str>>>,
+    pub audio_bitrate_input: Option<Entity<InputState>>,
+    // ── 硬件编码器专属参数（仅硬件编码器生效）──
+    pub hw_preset: Entity<SelectState<Vec<&'static str>>>,
+    pub hw_tune: Entity<SelectState<Vec<&'static str>>>,
+    // ── 录制 / 通用 / 其它 ──
     pub rec_format: Entity<SelectState<Vec<&'static str>>>,
     pub rec_path_input: Option<Entity<InputState>>,
     pub rec_quality: Entity<SelectState<Vec<&'static str>>>,
     pub hotkeys: Vec<HotkeyItem>,
     pub language: Entity<SelectState<Vec<&'static str>>>,
+    // 输出分辨率 / 帧率 / 混音采样率 / 声道：与左侧「视频」「音频」菜单共用同一实体（单一数据源）
     pub video_res_sel: Entity<SelectState<Vec<&'static str>>>,
     pub video_fps_sel: Entity<SelectState<Vec<&'static str>>>,
     pub audio_sr_sel: Entity<SelectState<Vec<&'static str>>>,
@@ -1050,31 +1065,69 @@ pub struct SettingsWindow {
 /// 按环境选取推流地址；所选环境为空时回退到另一个，确保设置页一定显示出一个地址
 impl SettingsWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, push_urls: PushUrls, main_app: Option<WeakEntity<PcpushApp>>) -> Self {
-        let bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("4500"));
+        // 推流编码参数当前值：从主应用读取（已自 Session 加载），未就绪时用缺省。
+        let (ve, rc, kf, cp, vp, vt, xo, ae, vb, ab) = match main_app.as_ref().and_then(|m| m.upgrade()) {
+            Some(ent) => {
+                let a = ent.read(cx);
+                (a.video_encoder.clone(), a.rate_control.clone(), a.keyframe_interval,
+                 a.cpu_preset.clone(), a.video_profile.clone(), a.video_tune.clone(),
+                 a.x264_options.clone(), a.audio_encoder.clone(), a.video_bitrate_kbps, a.audio_bitrate_kbps)
+            }
+            None => ("libx264".to_string(), "CBR".to_string(), 2u32, "medium".to_string(),
+                     "main".to_string(), "film".to_string(), "bframes=0".to_string(),
+                     "aac".to_string(), 2500u32, 48u32),
+        };
+        let video_encoder = cx.new(|cx| SelectState::new(VIDEO_ENCODERS.to_vec(), Some(IndexPath::new(idx_of(VIDEO_ENCODERS, &ve))), window, cx));
+        let rate_control = cx.new(|cx| SelectState::new(RATE_CONTROLS.to_vec(), Some(IndexPath::new(idx_of(RATE_CONTROLS, &rc))), window, cx));
+        let video_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("2500"));
+        video_bitrate_input.update(cx, |st, inner_cx| st.set_value(vb.to_string(), window, inner_cx));
+        let keyframe_input = cx.new(|cx| InputState::new(window, cx).placeholder("2"));
+        keyframe_input.update(cx, |st, inner_cx| st.set_value(kf.to_string(), window, inner_cx));
+        let cpu_preset = cx.new(|cx| SelectState::new(CPU_PRESETS.to_vec(), Some(IndexPath::new(idx_of(CPU_PRESETS, &cp))), window, cx));
+        let video_profile = cx.new(|cx| SelectState::new(VIDEO_PROFILES.to_vec(), Some(IndexPath::new(idx_of(VIDEO_PROFILES, &vp))), window, cx));
+        let video_tune = cx.new(|cx| SelectState::new(VIDEO_TUNES.to_vec(), Some(IndexPath::new(idx_of(VIDEO_TUNES, &vt))), window, cx));
+        let x264_options_input = cx.new(|cx| InputState::new(window, cx).placeholder("bframes=0"));
+        x264_options_input.update(cx, |st, inner_cx| st.set_value(xo.clone(), window, inner_cx));
+        let audio_encoder = cx.new(|cx| SelectState::new(AUDIO_ENCODERS.to_vec(), Some(IndexPath::new(idx_of(AUDIO_ENCODERS, &ae))), window, cx));
+        let audio_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("48"));
+        audio_bitrate_input.update(cx, |st, inner_cx| st.set_value(ab.to_string(), window, inner_cx));
         let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("D:\\Videos\\Recordings"));
-        let enc_format = cx.new(|cx| SelectState::new(vec!["H.264", "H.265"], Some(IndexPath::default()), window, cx));
-        let resolution = cx.new(|cx| SelectState::new(vec!["1920×1080", "1280×720", "3840×2160"], Some(IndexPath::default()), window, cx));
-        let fps_sel = cx.new(|cx| SelectState::new(vec!["30 fps", "60 fps"], Some(IndexPath::new(1)), window, cx));
+        // 注：已移除 enc_format / resolution / fps_sel。
+        // 分辨率与码率移至「视频编码参数」(Tab2)，帧率仍留左侧「视频」菜单。
         let rec_format = cx.new(|cx| SelectState::new(vec!["MP4", "MKV", "FLV", "TS"], Some(IndexPath::default()), window, cx));
         let rec_quality = cx.new(|cx| SelectState::new(vec!["高", "中", "低"], Some(IndexPath::default()), window, cx));
         let language = cx.new(|cx| SelectState::new(vec!["中文", "English"], Some(IndexPath::default()), window, cx));
 
         // 视频/音频输出当前值：从主应用读取，未就绪时用缺省。
-        let (cur_w, cur_h, cur_fps, cur_sr, cur_ch) = match main_app.as_ref().and_then(|m| m.upgrade()) {
+        let (cur_w, cur_h, cur_fps, cur_sr, cur_ch, cur_hwp, cur_hwt) = match main_app.as_ref().and_then(|m| m.upgrade()) {
             Some(ent) => {
                 let a = ent.read(cx);
-                (a.stream_out_w, a.stream_out_h, a.stream_fps, a.audio_mix_rate, a.audio_mix_channels)
+                (a.stream_out_w, a.stream_out_h, a.stream_fps, a.audio_mix_rate, a.audio_mix_channels,
+                 a.hw_preset.clone(), a.hw_tune.clone())
             }
-            None => (1280u32, 720u32, 30u32, 44100u32, 2u16),
+            None => (1280u32, 720u32, 30u32, 44100u32, 2u16, "p4（默认）".to_string(), "hq".to_string()),
         };
-        let vres_idx = if cur_w == 1920 && cur_h == 1080 { 0 } else if cur_w == 3840 && cur_h == 2160 { 2 } else { 1 };
+        let vres_idx = match (cur_w, cur_h) {
+            (1920, 1080) => 0,
+            (1280, 720) => 1,
+            (960, 540) => 2,
+            (720, 404) => 3,
+            (640, 360) => 4,
+            _ => 1,
+        };
         let vfps_idx = if cur_fps >= 60 { 1 } else { 0 };
         let asr_idx = if cur_sr >= 48000 { 1 } else { 0 };
-        let ach_idx = if cur_ch >= 2 { 1 } else { 0 };
-        let video_res_sel = cx.new(|cx| SelectState::new(vec!["1920×1080", "1280×720", "3840×2160"], Some(IndexPath::new(vres_idx)), window, cx));
+        let ach_idx = match cur_ch {
+            1 => 0,
+            6 => 2,
+            _ => 1,
+        };
+        let video_res_sel = cx.new(|cx| SelectState::new(vec!["1920×1080", "1280×720", "960×540", "720×404", "640×360"], Some(IndexPath::new(vres_idx)), window, cx));
         let video_fps_sel = cx.new(|cx| SelectState::new(vec!["30 fps", "60 fps"], Some(IndexPath::new(vfps_idx)), window, cx));
         let audio_sr_sel = cx.new(|cx| SelectState::new(vec!["44100 Hz", "48000 Hz"], Some(IndexPath::new(asr_idx)), window, cx));
-        let audio_ch_sel = cx.new(|cx| SelectState::new(vec!["单声道 (1)", "立体声 (2)"], Some(IndexPath::new(ach_idx)), window, cx));
+        let audio_ch_sel = cx.new(|cx| SelectState::new(vec!["单声道", "双声道", "5.1声道"], Some(IndexPath::new(ach_idx)), window, cx));
+        let hw_preset = cx.new(|cx| SelectState::new(HW_PRESETS.to_vec(), Some(IndexPath::new(idx_of(HW_PRESETS, &cur_hwp))), window, cx));
+        let hw_tune = cx.new(|cx| SelectState::new(HW_TUNES.to_vec(), Some(IndexPath::new(idx_of(HW_TUNES, &cur_hwt))), window, cx));
         // 推流地址：按后端返回数组顺序生成，标签中性化（推流1/推流2...），不暴露厂商名
         let streams: Vec<StreamItem> = push_urls.0.iter().enumerate().map(|(i, e)| {
             StreamItem {
@@ -1088,14 +1141,20 @@ impl SettingsWindow {
         }).collect();
         let mut this = Self {
             tab: 0,
+            stream_subtab: 0,
             main_app,
             streams,
-            enc_format, resolution, fps_sel,
-            bitrate_input: Some(bitrate_input),
+            video_encoder, rate_control,
+            video_bitrate_input: Some(video_bitrate_input),
+            keyframe_input: Some(keyframe_input),
+            cpu_preset, video_profile, video_tune,
+            x264_options_input: Some(x264_options_input),
+            audio_encoder, audio_bitrate_input: Some(audio_bitrate_input),
             rec_format, rec_path_input: Some(rec_path_input), rec_quality,
             hotkeys: hk_defaults(),
             language,
             video_res_sel, video_fps_sel, audio_sr_sel, audio_ch_sel,
+            hw_preset, hw_tune,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
             app_sub: None,
         };
@@ -1160,11 +1219,29 @@ impl SettingsWindow {
     }
 
     fn save(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
-        let _bitrate = self.bitrate_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        // 推流编码参数（视频编码参数 + 音频编码设置），从子标签控件读取
+        let video_encoder = self.video_encoder.read(cx).selected_value().copied().unwrap_or("libx264").to_string();
+        let rate_control = self.rate_control.read(cx).selected_value().copied().unwrap_or("CBR").to_string();
+        let keyframe_interval = self.keyframe_input.as_ref()
+            .map(|e| e.read(cx).value().trim().parse::<u32>().unwrap_or(2))
+            .unwrap_or(2);
+        let cpu_preset = self.cpu_preset.read(cx).selected_value().copied().unwrap_or("medium").to_string();
+        let video_profile = self.video_profile.read(cx).selected_value().copied().unwrap_or("main").to_string();
+        let video_tune = self.video_tune.read(cx).selected_value().copied().unwrap_or("film").to_string();
+        let x264_options = self.x264_options_input.as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        let audio_encoder = self.audio_encoder.read(cx).selected_value().copied().unwrap_or("aac").to_string();
+        let video_bitrate_kbps = self.video_bitrate_input.as_ref()
+            .map(|e| e.read(cx).value().trim().parse::<u32>().unwrap_or(2500))
+            .unwrap_or(2500);
+        let audio_bitrate_kbps = self.audio_bitrate_input.as_ref()
+            .map(|e| e.read(cx).value().trim().parse::<u32>().unwrap_or(48))
+            .unwrap_or(48);
+        let hw_preset = self.hw_preset.read(cx).selected_value().copied().unwrap_or("p4（默认）").to_string();
+        let hw_tune = self.hw_tune.read(cx).selected_value().copied().unwrap_or("hq").to_string();
         let _rec_path = self.rec_path_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-        let _enc = self.enc_format.read(cx).selected_value().copied();
-        let _res = self.resolution.read(cx).selected_value().copied();
-        let _fps = self.fps_sel.read(cx).selected_value().copied();
+        // 推流编码参数从子标签控件读取（帧率仍取左侧「视频」菜单）。
         let _rec_fmt = self.rec_format.read(cx).selected_value().copied();
         let _rec_q = self.rec_quality.read(cx).selected_value().copied();
         let _lang = self.language.read(cx).selected_value().copied();
@@ -1205,21 +1282,32 @@ impl SettingsWindow {
     let (vw, vh, vfps) = {
         let r = self.video_res_sel.read(cx).selected_value().copied().unwrap_or("1280×720");
         let f = self.video_fps_sel.read(cx).selected_value().copied().unwrap_or("30 fps");
-        let (w, h) = if r.starts_with("1920") { (1920u32, 1080u32) } else if r.starts_with("3840") { (3840u32, 2160u32) } else { (1280u32, 720u32) };
+        let (w, h) = {
+            let mut it = r.split('×');
+            let w = it.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(1280);
+            let h = it.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(720);
+            (w, h)
+        };
         let fps = if f.starts_with("60") { 60u32 } else { 30u32 };
         (w, h, fps)
     };
     let (asr, ach) = {
         let r = self.audio_sr_sel.read(cx).selected_value().copied().unwrap_or("44100 Hz");
-        let c = self.audio_ch_sel.read(cx).selected_value().copied().unwrap_or("立体声 (2)");
+        let c = self.audio_ch_sel.read(cx).selected_value().copied().unwrap_or("双声道");
         let sr = if r.starts_with("48000") { 48000u32 } else { 44100u32 };
-        let ch = if c.starts_with("单") { 1u16 } else { 2u16 };
+        let ch = if c.starts_with("单") { 1u16 } else if c.starts_with("5.1") { 6u16 } else { 2u16 };
         (sr, ch)
     };
     if let Some(app) = &self.main_app {
-        app.update(cx, |a, _cx| {
+        app.update(cx, move |a, _cx| {
             a.apply_video_settings(vw, vh, vfps);
             a.apply_audio_settings(asr, ach);
+            a.apply_encoding_settings(
+                video_encoder, rate_control, keyframe_interval,
+                cpu_preset, video_profile, video_tune, x264_options,
+                audio_encoder, video_bitrate_kbps, audio_bitrate_kbps,
+                hw_preset, hw_tune,
+            );
         }).ok();
     }
 }
@@ -1244,14 +1332,43 @@ impl Render for SettingsWindow {
                             .bg(rgb(BG_SECONDARY)).border_r_1().border_color(rgb(BORDER))
                             .child(nav_btn("\u{63a8}\u{6d41}\u{8bbe}\u{7f6e}", 0, tab, cx))
                             .child(nav_btn("\u{5f55}\u{5236}\u{8bbe}\u{7f6e}", 1, tab, cx))
-                            .child(nav_btn("\u{70ed}\u{952e}\u{8bbe}\u{7f6e}", 2, tab, cx))
-                            .child(nav_btn("\u{901a}\u{7528}\u{8bbe}\u{7f6e}", 3, tab, cx))
                             .child(nav_btn("音频", 4, tab, cx))
                             .child(nav_btn("视频", 5, tab, cx))
+                            .child(nav_btn("\u{70ed}\u{952e}\u{8bbe}\u{7f6e}", 2, tab, cx))
+                            .child(nav_btn("\u{901a}\u{7528}\u{8bbe}\u{7f6e}", 3, tab, cx))
                     )
                     .child(
                         div().flex_1().flex().flex_col().p(px(16.0)).overflow_hidden()
-                            .child(if tab == 0 { stream_tab(self.streams.clone(), &self.enc_format, &self.resolution, &self.fps_sel, self.bitrate_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 0 {
+                                div().flex().flex_col().gap(px(10.0))
+                                    .child(
+                                        div().flex().flex_row().gap(px(2.0)).border_b_1().border_color(rgb(BORDER)).pb(px(10.0)).mb(px(4.0))
+                                            .child(subtab_btn("推流设置", 0, self.stream_subtab, cx))
+                                            .child(subtab_btn("视频编码参数", 1, self.stream_subtab, cx))
+                                            .child(subtab_btn("音频编码设置", 2, self.stream_subtab, cx))
+                                    )
+                                    .child(match self.stream_subtab {
+                                        0 => stream_push_tab(self.streams.clone(), cx),
+                                        1 => {
+                                            let is_sw = {
+                                                let v = self.video_encoder.read(cx).selected_value().copied().unwrap_or("libx264");
+                                                v == "libx264" || v == "libx265"
+                                            };
+                                            stream_video_tab(
+                                                &self.video_encoder, &self.video_res_sel, &self.rate_control,
+                                                self.video_bitrate_input.as_ref().unwrap().clone(),
+                                                self.keyframe_input.as_ref().unwrap().clone(),
+                                                &self.cpu_preset, &self.video_profile, &self.video_tune,
+                                                self.x264_options_input.as_ref().unwrap().clone(),
+                                                &self.hw_preset, &self.hw_tune,
+                                                is_sw, cx,
+                                            )
+                                        }
+                                        2 => stream_audio_tab(&self.audio_encoder, self.audio_bitrate_input.as_ref().unwrap().clone(), &self.audio_ch_sel, cx),
+                                        _ => div().into_any_element(),
+                                    })
+                                    .into_any_element()
+                            } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 1 { record_tab(&self.rec_format, &self.rec_quality, self.rec_path_input.as_ref().unwrap().clone(), cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 2 { hotkey_tab(self.hotkeys.clone()) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 3 { general_tab(&self.language, crash, auto_s, auto_v, hw, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
@@ -1329,6 +1446,221 @@ fn check_row(label: &str, checked: bool, hint: Option<&str>, cx: &mut Context<Se
 
 // ── Tab 0: Stream ──
 
+// ── 编码器候选 / 速率控制 / 预设 等静态枚举（非 live 构建给静态候选，推流启动再校验）──
+const VIDEO_ENCODERS: &[&'static str] = &[
+    "libx264", "libx265",
+    "h264_nvenc", "hevc_nvenc",
+    "h264_qsv", "hevc_qsv",
+    "h264_amf",
+    "h264_mf", "h264_videotoolbox",
+];
+const RATE_CONTROLS: &[&'static str] = &["CBR", "ABR", "VBR", "CRF"];
+const CPU_PRESETS: &[&'static str] = &[
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow",
+];
+const VIDEO_PROFILES: &[&'static str] = &["baseline", "main", "high"];
+const VIDEO_TUNES: &[&'static str] = &[
+    "film", "animation", "grain", "stillimage", "fastdecode", "zerolatency",
+];
+const AUDIO_ENCODERS: &[&'static str] = &["aac"];
+const HW_PRESETS: &[&'static str] = &[
+    "p1（最快）", "p2", "p3", "p4（默认）", "p5", "p6", "p7（最佳画质）",
+];
+const HW_TUNES: &[&'static str] = &["hq", "ll（低延迟）", "ull（超低延迟）", "lossless"];
+
+/// 在候选列表中按当前值求索引（找不到回退 0），用于初始化下拉选中项。
+fn idx_of(list: &[&'static str], val: &str) -> usize {
+    list.iter().position(|x| *x == val).unwrap_or(0)
+}
+
+/// 推流设置内的 3 个顶部子标签切换按钮。
+fn subtab_btn(label: &str, idx: usize, current: usize, cx: &mut Context<SettingsWindow>) -> AnyElement {
+    div().px(px(12.0)).py(px(6.0)).rounded_sm()
+        .bg(if idx == current { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
+        .text_color(if idx == current { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
+        .text_xs().cursor_pointer().child(label.to_string())
+        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| { v.stream_subtab = idx; cx.notify(); }))
+        .into_any_element()
+}
+
+// ── Tab 0 · 子标签1：推流地址（仅地址管理，编码项已移出）──
+fn stream_push_tab(
+    streams: Vec<StreamItem>,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    div().flex().flex_col().gap(px(10.0))
+        .child(sec_title("推流地址"))
+        .child(
+            div().flex().flex_col().gap(px(6.0))
+                .children(streams.iter().enumerate().map(|(_idx, s)| {
+                    let sid = s.id.clone();
+                    let copy_ent = s.url_input.clone();
+                    let copy_url = s.url.clone();
+                    div().flex().flex_row().items_center().gap(px(5.0))
+                        .child(
+                            div().flex_shrink_0().text_xs().text_color(rgb(TEXT_MUTED))
+                                .child(s.label.clone())
+                        )
+                        .child(
+                            if let Some(ref ent) = s.url_input {
+                                Input::new(ent).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        )
+                        .child(div().text_xs().text_color(rgb(0x21a366)).child("● 正常"))
+                        .child(
+                            div().px(px(8.0)).py(px(4.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+                                .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("复制")
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, _w, cx| {
+                                    let text = copy_ent.as_ref()
+                                        .map(|ent| ent.read(cx).value().to_string())
+                                        .unwrap_or_else(|| copy_url.clone());
+                                    if !text.is_empty() {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                    }
+                                }))
+                        )
+                        .child(
+                            div().px(px(6.0)).py(px(2.0)).rounded_sm()
+                                .text_color(rgb(BG_DANGER)).text_xs().cursor_pointer().child("×")
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
+                                    v.streams.retain(|x| x.id != sid);
+                                    cx.notify();
+                                }))
+                        )
+                }))
+                .child(
+                    div().px(px(10.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+                        .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer()
+                        .child("+ 添加自定义推流")
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| {
+                            let next = v.streams.iter()
+                                .filter_map(|s| s.label.strip_prefix("推流").and_then(|n| n.parse::<usize>().ok()))
+                                .max()
+                                .map(|m| m + 1)
+                                .unwrap_or(1);
+                            v.streams.push(StreamItem { id: gen_id(), label: format!("推流{}", next), url: String::new(), url_input: None, provider: String::new(), is_custom: true });
+                            cx.notify();
+                        }))
+                )
+        )
+        .child(div().mt(px(4.0)).text_xs().text_color(rgb(TEXT_MUTED)).child("本页只管推流地址；编码相关参数已移至「视频编码参数 / 音频编码设置」。"))
+        .into_any_element()
+}
+
+// ── Tab 0 · 子标签2：视频编码参数（OBS 风格）──
+fn stream_video_tab(
+    enc: &Entity<SelectState<Vec<&'static str>>>,
+    res: &Entity<SelectState<Vec<&'static str>>>,
+    rc: &Entity<SelectState<Vec<&'static str>>>,
+    bitrate_ent: Entity<InputState>,
+    kf_ent: Entity<InputState>,
+    cp: &Entity<SelectState<Vec<&'static str>>>,
+    prof: &Entity<SelectState<Vec<&'static str>>>,
+    tune: &Entity<SelectState<Vec<&'static str>>>,
+    x264_ent: Entity<InputState>,
+    hw_preset: &Entity<SelectState<Vec<&'static str>>>,
+    hw_tune: &Entity<SelectState<Vec<&'static str>>>,
+    is_sw: bool,
+    _cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let mut body = div().flex().flex_col().gap(px(10.0))
+        .child(sec_title("视频编码参数"))
+        .child(
+            div().flex().flex_col().gap(px(4.0))
+                .child(opt_label("编码器"))
+                .child(Select::new(enc).menu_width(px(220.0)))
+        )
+        .child(
+            div().flex().flex_row().gap(px(12.0))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("输出分辨率"))
+                    .child(Select::new(res)))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("码率 (kbps)"))
+                    .child(Input::new(&bitrate_ent)))
+        )
+        .child(
+            div().flex().flex_row().gap(px(12.0))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("速率控制"))
+                    .child(Select::new(rc).menu_width(px(100.0))))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("关键帧间隔 (0=自动)"))
+                    .child(Input::new(&kf_ent)))
+        );
+    // 软件编码器（x264/x265）：显示 CPU 预设 / profile / tune / x264 选项；
+    // 硬件编码器（NVENC/QSV/AMF/MF/VideoToolbox）：无上述子项，仅留速率控制 + 码率 + 关键帧。
+    if is_sw {
+        body = body
+            .child(
+                div().flex().flex_row().gap(px(12.0))
+                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("CPU 使用预设"))
+                        .child(Select::new(cp).menu_width(px(120.0))))
+                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("profile"))
+                        .child(Select::new(prof).menu_width(px(100.0))))
+            )
+            .child(
+                div().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("tune"))
+                    .child(Select::new(tune).menu_width(px(120.0)))
+            )
+            .child(
+                div().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("x264 选项（空格分隔键值，置于末尾）"))
+                    .child(Input::new(&x264_ent))
+            );
+    } else {
+        body = body
+            .child(
+                div().flex().flex_row().gap(px(12.0))
+                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("预设（硬件）"))
+                        .child(Select::new(hw_preset).menu_width(px(140.0))))
+                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                        .child(opt_label("调优（tune）"))
+                        .child(Select::new(hw_tune).menu_width(px(140.0))))
+            )
+            .child(
+                div().flex().flex_col().gap(px(4.0))
+                    .child(div().text_xs().text_color(rgb(0xb9782f)).child("硬件编码器无 CPU 预设 / profile / tune(x264) / x264 选项，显示各家专属项。"))
+            );
+    }
+    body.into_any_element()
+}
+
+// ── Tab 0 · 子标签3：音频编码设置 ──
+fn stream_audio_tab(
+    enc: &Entity<SelectState<Vec<&'static str>>>,
+    bitrate_ent: Entity<InputState>,
+    ch: &Entity<SelectState<Vec<&'static str>>>,
+    _cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    div().flex().flex_col().gap(px(10.0))
+        .child(sec_title("音频编码设置"))
+        .child(
+            div().flex().flex_col().gap(px(4.0))
+                .child(opt_label("编码器"))
+                .child(Select::new(enc).menu_width(px(120.0)))
+        )
+        .child(
+            div().flex().flex_row().gap(px(12.0))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("码率 (kbps)"))
+                    .child(Input::new(&bitrate_ent)))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("声道"))
+                    .child(Select::new(ch).menu_width(px(120.0))))
+        )
+        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("声道复用左侧「音频」菜单的混音声道设置（下次开播生效）。"))
+        .into_any_element()
+}
+
+#[allow(dead_code)]
 fn stream_tab(
     streams: Vec<StreamItem>,
     enc: &Entity<SelectState<Vec<&'static str>>>,

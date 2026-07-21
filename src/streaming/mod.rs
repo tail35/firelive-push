@@ -120,6 +120,9 @@ pub struct StreamingConfig {
     pub fps: u32,
     pub video_bitrate_kbps: u32,
 
+    /// 视频编码精细化参数（编码器 / 速率控制 / 关键帧 / preset / profile / tune / x264选项）
+    pub video_encoding: VideoEncodingSettings,
+
     pub microphone_device: Option<String>,
     pub desktop_audio: bool,
     pub audio_sample_rate: u32,
@@ -152,16 +155,37 @@ impl Default for StreamingConfig {
             output_height: 720,
             fps: 30,
             video_bitrate_kbps: 2500,
+            video_encoding: VideoEncodingSettings::default(),
             microphone_device: None,
             desktop_audio: true,
             audio_sample_rate: 44100,
             audio_channels: 2,
-            audio_bitrate_kbps: 128,
+            audio_bitrate_kbps: 48,
             rtmp_primary_url: String::new(),
             rtmp_backup_url: None,
             test_tone: false,
         }
     }
+}
+
+/// 推流视频编码参数（视频编码参数页 → VideoEncoder::new）
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct VideoEncodingSettings {
+    /// 编码器名（libx264 / libx265 / h264_nvenc / hevc_nvenc / h264_qsv / hevc_qsv /
+    /// h264_amf / hevc_amf / h264_mf / h264_videotoolbox ...）
+    pub encoder: String,
+    /// 速率控制：CBR / ABR / VBR / CRF
+    pub rate_control: String,
+    /// 关键帧间隔（秒）；0=自动（退化为 fps*2）
+    pub keyframe_interval: u32,
+    /// 软件编码 CPU 预设（ultrafast→veryslow）；硬件编码器忽略
+    pub cpu_preset: String,
+    /// profile（baseline / main / high）；仅软编码
+    pub profile: String,
+    /// tune（film / animation / grain / stillimage / fastdecode / zerolatency）；仅软编码
+    pub tune: String,
+    /// x264 选项（空格分隔 k=v），如 `bframes=0 tune=zerolatency`
+    pub x264_options: String,
 }
 
 /// Stream statistics
@@ -380,6 +404,7 @@ impl StreamingEngine {
             config.output_width,
             config.output_height,
             config.fps,
+            config.video_encoding.clone(),
             config.video_bitrate_kbps,
         ) {
             Ok(e) => e,
