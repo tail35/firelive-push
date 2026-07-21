@@ -1535,7 +1535,6 @@ fn audio_tab(
                         .child(Select::new(ch))
                 )
         )
-        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("主音量在混音器面板的「主」推子调节。"))
         .into_any_element()
 }
 

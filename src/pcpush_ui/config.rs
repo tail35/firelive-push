@@ -21,7 +21,6 @@ fn def_out_h() -> u32 { 720 }
 fn def_stream_fps() -> u32 { 30 }
 fn def_audio_mix_rate() -> u32 { 44100 }
 fn def_audio_mix_channels() -> u16 { 2 }
-fn def_master_volume() -> f32 { 100.0 }
 
 /// 登录会话（持久化到 appdata/firepush/config/login.json）
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -50,7 +49,6 @@ pub struct Session {
     #[serde(default = "def_stream_fps")] pub stream_fps: u32,
     #[serde(default = "def_audio_mix_rate")] pub audio_mix_rate: u32,
     #[serde(default = "def_audio_mix_channels")] pub audio_mix_channels: u16,
-    #[serde(default = "def_master_volume")] pub master_volume: f32,
 }
 
 impl Default for Session {
@@ -77,7 +75,6 @@ impl Default for Session {
             stream_fps: def_stream_fps(),
             audio_mix_rate: def_audio_mix_rate(),
             audio_mix_channels: def_audio_mix_channels(),
-            master_volume: def_master_volume(),
         }
     }
 }
@@ -212,17 +209,16 @@ pub fn save_window_geom(x: f64, y: f64, w: f64, h: f64) {
     save_session(&s);
 }
 
-/// 持久化视频/音频输出设置（画布分辨率、帧率、混音采样率/声道、主音量）。
+/// 持久化视频/音频输出设置（画布分辨率、帧率、混音采样率/声道）。
 /// 与 `save_session` 不同：只更新这 6 个字段，保留会话其它信息
 /// （登录态、推流地址、窗口几何等），避免覆盖登录凭据。
-pub fn save_output_audio(w: u32, h: u32, fps: u32, rate: u32, channels: u16, master: f32) {
+pub fn save_output_audio(w: u32, h: u32, fps: u32, rate: u32, channels: u16) {
     let mut s = load_session().unwrap_or_default();
     s.out_w = w;
     s.out_h = h;
     s.stream_fps = fps;
     s.audio_mix_rate = rate;
     s.audio_mix_channels = channels;
-    s.master_volume = master;
     save_session(&s);
 }
 

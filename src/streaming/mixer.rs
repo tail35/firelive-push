@@ -1,11 +1,11 @@
-//! 混音总线：把多路原始 PCM 音频源按各自增益求和成一条总线，再乘主音量输出。
+//! 混音总线：把多路原始 PCM 音频源按各自增益求和成一条总线后输出。
 //!
 //! 设计要点：
 //! - 各源 `grab_packets()` 返回交错 f32 PCM（见 `traits::AudioGrabber`）。
 //! - 不同源可能以不同采样率采集（麦克风走设备原生率，系统声音被钳到混音率），
 //!   求和前必须统一到混音率 → 这里用纯 Rust 线性插值重采样（避开 ffmpeg 重采样 API 风险）。
 //! - 各源音量(0..100)/静音在 UI 侧已存在，经 `AudioGainState` 传入，在此相乘。
-//! - 主音量在求和之后乘，控制整条混音输出的总响度（嵌套乘法，见 README 设计稿）。
+//! - 各源音量(0..100)/静音在 UI 侧已存在，经 AudioGainState 传入，在此相乘；无混音后主音量（整体响度由各源自行调节）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,11 +15,9 @@ use bytemuck;
 
 /// 混音增益状态（UI 实时更新，引擎线程读取）。
 /// - `per_source`: 源 id -> (音量 0..100, 是否静音)
-/// - `master`: 主音量 0..1
 #[derive(Default, Clone)]
 pub struct AudioGainState {
     pub per_source: HashMap<String, (f32, bool)>,
-    pub master: f32,
 }
 
 /// 跨线程共享的混音增益状态句柄。
@@ -78,11 +76,10 @@ impl MixerBus {
             return None;
         }
         let encodable = acc.len() - acc.len() % step;
-        // 主音量在求和之后施加；clamp 防止多源叠加削波爆音（硬限幅，非软削波）
-        let master = gains.master.clamp(0.0, 1.0);
+        // clamp 防止多源叠加削波爆音（硬限幅，非软削波）
         let out: Vec<f32> = acc[..encodable]
             .iter()
-            .map(|s| (s * master).clamp(-1.0, 1.0))
+            .map(|s| s.clamp(-1.0, 1.0))
             .collect();
         self.residual = acc[encodable..].to_vec();
         Some(bytemuck::cast_slice(&out).to_vec())

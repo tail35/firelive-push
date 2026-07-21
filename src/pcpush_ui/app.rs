@@ -653,12 +653,8 @@ pub struct PcpushApp {
     pub audio_mix_rate: u32,
     /// 混音声道数，音频项设置。
     pub audio_mix_channels: u16,
-    /// 主音量（0..100），混音面板「主」推子。
-    master_volume: f32,
-    /// 混音增益状态（实时供引擎线程读取：各源音量/静音 + 主音量）。
+    /// 混音增益状态（实时供引擎线程读取：各源音量/静音）。
     audio_gain: Arc<Mutex<AudioGainState>>,
-    /// 主音量推子实体（混音面板 Master 条）。
-    master_slider: Entity<SliderState>,
 }
 
 impl PcpushApp {
@@ -725,7 +721,6 @@ impl PcpushApp {
         let out_fps = session.as_ref().map(|s| s.stream_fps).unwrap_or(30);
         let out_sr = session.as_ref().map(|s| s.audio_mix_rate).unwrap_or(44100);
         let out_ch = session.as_ref().map(|s| s.audio_mix_channels).unwrap_or(2);
-        let out_mv = session.as_ref().map(|s| s.master_volume).unwrap_or(100.0);
 
         let mut app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
@@ -785,18 +780,15 @@ impl PcpushApp {
             stream_fps: out_fps,
             audio_mix_rate: out_sr,
             audio_mix_channels: out_ch,
-            master_volume: out_mv,
             audio_gain: Arc::new(Mutex::new(AudioGainState::default())),
-            master_slider: cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(out_mv)),
         };
 
-        // 用默认通道初始化混音增益表（引擎实时读取：各源音量/静音 + 主音量）
+        // 用默认通道初始化混音增益表（引擎实时读取：各源音量/静音）
         {
             let mut g = app_self.audio_gain.lock().unwrap();
             for c in &app_self.audio_channels {
                 g.per_source.insert(c.id.clone(), (c.volume, c.muted));
             }
-            g.master = app_self.master_volume / 100.0;
         }
 
         // 启动单一低频后台心跳（摄像头取帧 + 音频监控编排 + CPU 采样）。
@@ -1062,9 +1054,6 @@ impl PcpushApp {
         for (id, v) in vols {
             self.set_audio_volume(&id, v);
         }
-        // 主音量推子同步到增益表 + 持久化（与每源音量同一同步点）
-        let mv = self.master_slider.read(cx).value().start();
-        self.set_master_volume(mv);
         // 电平表刷新：不再由根 app 每帧 notify 重绘整窗。改为把共享电平句柄注入各通道的
         // 独立 AudioMeterView 实体，由实体内部低速定时器自驱刷新（仅重绘自身那一小块）。
         // 因此这里完全不调用 cx.notify()——主线程/整窗可在无交互时彻底空闲。
@@ -1153,22 +1142,6 @@ impl PcpushApp {
         cx.notify();
     }
 
-    /// 混音面板「主」推子：设置主音量（0..100）并实时同步到引擎增益表 + 持久化。
-    fn set_master_volume(&mut self, v: f32) {
-        self.master_volume = v;
-        if let Ok(mut g) = self.audio_gain.lock() {
-            g.master = v / 100.0;
-        }
-        save_output_audio(
-            self.stream_out_w,
-            self.stream_out_h,
-            self.stream_fps,
-            self.audio_mix_rate,
-            self.audio_mix_channels,
-            self.master_volume,
-        );
-    }
-
     /// 视频项：设置画布分辨率 + 帧率（下次开播生效），并持久化。
     pub fn apply_video_settings(&mut self, w: u32, h: u32, fps: u32) {
         self.stream_out_w = w;
@@ -1180,7 +1153,6 @@ impl PcpushApp {
             self.stream_fps,
             self.audio_mix_rate,
             self.audio_mix_channels,
-            self.master_volume,
         );
     }
 
@@ -1194,7 +1166,6 @@ impl PcpushApp {
             self.stream_fps,
             self.audio_mix_rate,
             self.audio_mix_channels,
-            self.master_volume,
         );
     }
 
@@ -2215,12 +2186,7 @@ fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
                         }
                         let meter = app.audio_meter_views.get(&id).cloned().unwrap();
                         mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), meter, slider, cx)
-                    }))))).child(div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(8.0))
-            .border_t_1().border_color(rgb(BORDER)).bg(rgb(BG_SECONDARY))
-            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(ACCENT)).child("主"))
-            .child(div().flex_1().min_w(px(0.0)).child(Slider::new(&app.master_slider).horizontal().bg(rgb(SLIDER_BAR))))
-            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).w(px(36.0)).flex_shrink_0().text_right()
-                .child(format!("{:.0}%", app.master_slider.read(cx).value().start()))))
+                    })))))
 
 }
 
