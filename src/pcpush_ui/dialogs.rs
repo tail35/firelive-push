@@ -1490,7 +1490,6 @@ fn stream_push_tab(
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     div().flex().flex_col().gap(px(10.0))
-        .child(sec_title("推流地址"))
         .child(
             div().flex().flex_col().gap(px(6.0))
                 .children(streams.iter().enumerate().map(|(_idx, s)| {
@@ -1546,7 +1545,6 @@ fn stream_push_tab(
                         }))
                 )
         )
-        .child(div().mt(px(4.0)).text_xs().text_color(rgb(TEXT_MUTED)).child("本页只管推流地址；编码相关参数已移至「视频编码参数 / 音频编码设置」。"))
         .into_any_element()
 }
 
