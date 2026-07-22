@@ -1404,6 +1404,26 @@ fn opt_label(text: &str) -> impl IntoElement {
     div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(text.to_string())
 }
 
+// 半宽双列：左标签+控件 | 右标签+控件（用于视频编码参数两列网格）
+fn pair_row<L: IntoElement, R: IntoElement>(
+    l_label: &str,
+    l_node: L,
+    r_label: &str,
+    r_node: R,
+) -> impl IntoElement {
+    div().flex().flex_row().gap(px(12.0))
+        .child(
+            div().flex_1().flex().flex_col().gap(px(4.0))
+                .child(opt_label(l_label))
+                .child(l_node)
+        )
+        .child(
+            div().flex_1().flex().flex_col().gap(px(4.0))
+                .child(opt_label(r_label))
+                .child(r_node)
+        )
+}
+
 fn toggle_btn(label: &str, active: bool, cx: &mut Context<SettingsWindow>, f: impl Fn(&mut SettingsWindow) + 'static) -> AnyElement {
     div().px(px(12.0)).py(px(6.0)).rounded_sm()
         .bg(if active { rgb(ACCENT) } else { rgb(BG_INPUT) })
@@ -1566,47 +1586,29 @@ fn stream_video_tab(
 ) -> AnyElement {
     let mut body = div().flex().flex_col().gap(px(10.0))
         .child(sec_title("视频编码参数"))
-        .child(
-            div().flex().flex_col().gap(px(4.0))
-                .child(opt_label("编码器"))
-                .child(Select::new(enc).menu_width(px(220.0)))
-        )
-        .child(
-            div().flex().flex_row().gap(px(12.0))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(opt_label("输出分辨率"))
-                    .child(Select::new(res)))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(opt_label("码率 (kbps)"))
-                    .child(Input::new(&bitrate_ent)))
-        )
-        .child(
-            div().flex().flex_row().gap(px(12.0))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(opt_label("速率控制"))
-                    .child(Select::new(rc).menu_width(px(100.0))))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(opt_label("关键帧间隔 (0=自动)"))
-                    .child(Input::new(&kf_ent)))
-        );
-    // 软件编码器（x264/x265）：显示 CPU 预设 / profile / tune / x264 选项；
-    // 硬件编码器（NVENC/QSV/AMF/MF/VideoToolbox）：无上述子项，仅留速率控制 + 码率 + 关键帧。
+        // 行1：编码器 | 输出分辨率
+        .child(pair_row(
+            "编码器", Select::new(enc).menu_width(px(220.0)),
+            "输出分辨率", Select::new(res),
+        ))
+        // 行2：码率 | 速率控制
+        .child(pair_row(
+            "码率 (kbps)", Input::new(&bitrate_ent),
+            "速率控制", Select::new(rc).menu_width(px(100.0)),
+        ));
     if is_sw {
         body = body
-            .child(
-                div().flex().flex_row().gap(px(12.0))
-                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                        .child(opt_label("CPU 使用预设"))
-                        .child(Select::new(cp).menu_width(px(120.0))))
-                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                        .child(opt_label("profile"))
-                        .child(Select::new(prof).menu_width(px(100.0))))
-            )
-            .child(
-                div().flex().flex_col().gap(px(4.0))
-                    .child(opt_label("tune"))
-                    .child(Select::new(tune).menu_width(px(120.0)))
-            )
+            // 行3：关键帧间隔 | CPU 使用预设
+            .child(pair_row(
+                "关键帧间隔 (0=自动)", Input::new(&kf_ent),
+                "CPU 使用预设", Select::new(cp).menu_width(px(120.0)),
+            ))
+            // 行4：profile | tune
+            .child(pair_row(
+                "profile", Select::new(prof).menu_width(px(100.0)),
+                "tune", Select::new(tune).menu_width(px(120.0)),
+            ))
+            // 行5：x264 选项（整行）
             .child(
                 div().flex().flex_col().gap(px(4.0))
                     .child(opt_label("x264 选项（空格分隔键值，置于末尾）"))
@@ -1614,15 +1616,16 @@ fn stream_video_tab(
             );
     } else {
         body = body
-            .child(
-                div().flex().flex_row().gap(px(12.0))
-                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                        .child(opt_label("预设（硬件）"))
-                        .child(Select::new(hw_preset).menu_width(px(140.0))))
-                    .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                        .child(opt_label("调优（tune）"))
-                        .child(Select::new(hw_tune).menu_width(px(140.0))))
-            )
+            // 行3：关键帧间隔 | 预设（硬件）
+            .child(pair_row(
+                "关键帧间隔 (0=自动)", Input::new(&kf_ent),
+                "预设（硬件）", Select::new(hw_preset).menu_width(px(140.0)),
+            ))
+            // 行4：调优（tune） | （空）
+            .child(pair_row(
+                "调优（tune）", Select::new(hw_tune).menu_width(px(140.0)),
+                "", div(),
+            ))
             .child(
                 div().flex().flex_col().gap(px(4.0))
                     .child(div().text_xs().text_color(rgb(0xb9782f)).child("硬件编码器无 CPU 预设 / profile / tune(x264) / x264 选项，显示各家专属项。"))
