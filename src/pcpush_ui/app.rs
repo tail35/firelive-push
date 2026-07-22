@@ -23,7 +23,7 @@ use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
 #[cfg(feature = "live")]
-use crate::streaming::{StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
+use crate::streaming::{RecordingParams, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
 use crate::streaming::mixer::AudioGainState;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -684,6 +684,8 @@ pub struct PcpushApp {
     pub rec_audio_bitrate_kbps: u32,
     pub rec_hw_preset: String,
     pub rec_hw_tune: String,
+    /// 录制开关（与直播引擎线程共享；true=录制中）。UI 的 is_recording 与之同步。
+    pub rec_flag: Arc<AtomicBool>,
     /// 混音增益状态（实时供引擎线程读取：各源音量/静音）。
     audio_gain: Arc<Mutex<AudioGainState>>,
 }
@@ -769,7 +771,7 @@ impl PcpushApp {
 
         // 录制设置（持久化于 Session，缺省回退；录制默认「自定义编码」，与直播编码参数相互独立）
         let rec_format = session.as_ref().map(|s| s.rec_format.clone()).unwrap_or_else(|| "MP4".to_string());
-        let rec_path = session.as_ref().map(|s| s.rec_path.clone()).unwrap_or_else(|| "D:\\Videos\\Recordings".to_string());
+        let rec_path = session.as_ref().map(|s| s.rec_path.clone()).unwrap_or_else(|| crate::pcpush_ui::config::default_rec_dir());
         let rec_enc_mode = session.as_ref().map(|s| s.rec_enc_mode.clone()).unwrap_or_else(|| "自定义编码".to_string());
         let rec_video_encoder = session.as_ref().map(|s| s.rec_video_encoder.clone()).unwrap_or_else(|| "libx264".to_string());
         let rec_rate_control = session.as_ref().map(|s| s.rec_rate_control.clone()).unwrap_or_else(|| "CBR".to_string());
@@ -870,6 +872,7 @@ impl PcpushApp {
             rec_audio_bitrate_kbps: rec_audio_bitrate,
             rec_hw_preset,
             rec_hw_tune,
+            rec_flag: Arc::new(AtomicBool::new(false)),
             audio_gain: Arc::new(Mutex::new(AudioGainState::default())),
         };
 
@@ -894,8 +897,34 @@ impl PcpushApp {
         #[cfg(feature = "live")]
         {
             if self.is_streaming {
+                // 构造录制参数快照（录制绑定在直播会话内，随引擎启动传入；
+                // 录制开关由共享原子标志 rec_flag 驱动，可中途开关）。
+                let rec_dir = if self.rec_path.trim().is_empty() {
+                    crate::pcpush_ui::config::default_rec_dir()
+                } else {
+                    self.rec_path.clone()
+                };
+                let rec_video = crate::streaming::VideoEncodingSettings {
+                    encoder: self.rec_video_encoder.clone(),
+                    rate_control: self.rec_rate_control.clone(),
+                    keyframe_interval: self.rec_keyframe_interval,
+                    cpu_preset: self.rec_cpu_preset.clone(),
+                    profile: self.rec_video_profile.clone(),
+                    tune: self.rec_video_tune.clone(),
+                    x264_options: self.rec_x264_options.clone(),
+                };
+                let rec_params = RecordingParams {
+                    flag: self.rec_flag.clone(),
+                    out_dir: std::path::PathBuf::from(rec_dir),
+                    target_format: self.rec_format.clone(),
+                    enc_mode: self.rec_enc_mode.clone(),
+                    video: rec_video,
+                    video_bitrate_kbps: self.rec_video_bitrate_kbps,
+                    audio_encoder: self.rec_audio_encoder.clone(),
+                    audio_bitrate_kbps: self.rec_audio_bitrate_kbps,
+                };
                 match self.build_stream_config() {
-                    Some(cfg) => match StreamingEngine::start(cfg, self.live_canvas.clone(), self.audio_gain.clone()) {
+                    Some(cfg) => match StreamingEngine::start(cfg, self.live_canvas.clone(), self.audio_gain.clone(), Some(rec_params)) {
                         Ok(eng) => {
                             let st = eng.status.clone();
                             self.stream_engine = Some(eng);
@@ -1013,7 +1042,12 @@ impl PcpushApp {
             test_tone: false,
         })
     }
-    fn toggle_record(&mut self, _cx: &mut Context<Self>) { self.is_recording = !self.is_recording; _cx.notify(); }
+    fn toggle_record(&mut self, _cx: &mut Context<Self>) {
+        self.is_recording = !self.is_recording;
+        // 录制开关同步到与直播引擎共享的原子标志（引擎线程据此启动/停止录制）。
+        self.rec_flag.store(self.is_recording, AOrdering::Relaxed);
+        _cx.notify();
+    }
     fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); cx.notify(); }
     fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); cx.notify(); }
     /// 读取源的配置（供源属性对话框初始化）。返回 (类型, 名称, config, x, y, w, h)。

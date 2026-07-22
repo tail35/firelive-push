@@ -1099,7 +1099,7 @@ impl SettingsWindow {
             None => ("libx264".to_string(), "CBR".to_string(), 2u32, "medium".to_string(),
                      "main".to_string(), "film".to_string(), "bframes=0".to_string(),
                      "aac".to_string(), 2500u32, 48u32,
-                     "MP4".to_string(), "D:\\Videos\\Recordings".to_string(), "自定义编码".to_string(),
+                     "MP4".to_string(), crate::pcpush_ui::config::default_rec_dir(), "自定义编码".to_string(),
                      "libx264".to_string(), "CBR".to_string(), 2u32, "medium".to_string(),
                      "main".to_string(), "film".to_string(), "bframes=0".to_string(),
                      "aac".to_string(), 2500u32, 48u32, "p4（默认）".to_string(), "hq".to_string()),
@@ -1120,7 +1120,7 @@ impl SettingsWindow {
         let audio_encoder = cx.new(|cx| SelectState::new(aencs.clone(), Some(IndexPath::new(idx_of(&aencs, &ae))), window, cx));
         let audio_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("48"));
         audio_bitrate_input.update(cx, |st, inner_cx| st.set_value(ab.to_string(), window, inner_cx));
-        let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("D:\\Videos\\Recordings"));
+        let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder(&crate::pcpush_ui::config::default_rec_dir()));
         rec_path_input.update(cx, |st, inner_cx| st.set_value(rpath.clone(), window, inner_cx));
         // 注：已移除 enc_format / resolution / fps_sel。
         // 分辨率与码率移至「视频编码参数」(Tab2)，帧率仍留左侧「视频」菜单。

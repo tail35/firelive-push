@@ -17,8 +17,13 @@ pub mod desktop_audio;
 pub mod mixer;
 #[cfg(feature = "live")]
 pub mod preview;
+#[cfg(feature = "live")]
+pub mod recorder;
 
 pub use error::StreamingError;
+
+#[cfg(feature = "live")]
+use std::path::PathBuf;
 
 #[cfg(feature = "live")]
 use crate::streaming::traits::AudioGrabber;
@@ -107,6 +112,26 @@ impl LiveCanvas {
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Relaxed)
     }
+}
+
+/// 录制参数（随直播引擎启动一次性快照；录制开关由 `flag` 在引擎线程内实时读取）。
+///
+/// 说明：录制复用直播已转码流，因此录制生命周期绑定在直播会话内——开始直播后才可录制。
+#[cfg(feature = "live")]
+pub struct RecordingParams {
+    /// 录制开关（与主线程 PcpushApp::rec_flag 共享；true=录制中）。
+    pub flag: Arc<AtomicBool>,
+    /// 录制输出目录（默认系统视频库下的 firepush 子目录）。
+    pub out_dir: PathBuf,
+    /// 目标封装格式显示名（MP4 / MKV / FLV / TS）。
+    pub target_format: String,
+    /// 编码模式：自定义编码 | 使用直播编码器。
+    pub enc_mode: String,
+    /// 自定义编码时的视频编码参数（使用直播编码器时忽略）。
+    pub video: VideoEncodingSettings,
+    pub video_bitrate_kbps: u32,
+    pub audio_encoder: String,
+    pub audio_bitrate_kbps: u32,
 }
 
 /// Streaming configuration
@@ -294,6 +319,7 @@ impl StreamingEngine {
         config: StreamingConfig,
         canvas: Arc<LiveCanvas>,
         audio_gain: Arc<Mutex<AudioGainState>>,
+        recording: Option<RecordingParams>,
     ) -> Result<Self, StreamingError> {
         init_ffmpeg()?;
         let running = Arc::new(AtomicBool::new(true));
@@ -306,7 +332,7 @@ impl StreamingEngine {
         // 编码器/音源/推流连接在子线程 main_loop 内创建（编码器含 ffmpeg 非 Send 的
         // sws/scaler 原始指针，必须在子线程内出生，不能跨线程 move）。
         let handle = std::thread::spawn(move || {
-            Self::main_loop(config, r, canvas, st, ctr, audio_gain);
+            Self::main_loop(config, r, canvas, st, ctr, audio_gain, recording);
         });
 
         Ok(Self {
@@ -351,6 +377,7 @@ impl StreamingEngine {
         status: Arc<Mutex<StreamStatus>>,
         counters: Arc<StreamCounters>,
         audio_gain: Arc<Mutex<AudioGainState>>,
+        recording: Option<RecordingParams>,
     ) {
         *status.lock().unwrap() = StreamStatus::Connecting;
         let start_time = Instant::now();
@@ -364,6 +391,13 @@ impl StreamingEngine {
             input_w, input_h
         );
         let mut last_canvas_version: u64 = 0;
+
+        // ── 录制状态：旁路把已编码包写入 .ts 中间文件，停止时 remux 到目标格式 ──
+        // 录制生命周期绑定在直播会话内（复用直播已转码流），故随引擎一起创建。
+        let mut recorder: Option<recorder::Recorder> = None;
+        let mut rec_video_enc2: Option<encoder::VideoEncoder> = None;
+        let mut rec_audio_enc2: Option<encoder::AudioEncoder> = None;
+        let mut was_recording = false;
 
         // init mic
         let mut mic = match MicCapture::new(
@@ -514,6 +548,28 @@ impl StreamingEngine {
         while running.load(Ordering::Relaxed) {
             let now = Instant::now();
 
+            // ── 录制开关边沿检测：上升沿启动录制，下降沿停止并 remux ──
+            let rec_on = recording
+                .as_ref()
+                .map(|r| r.flag.load(Ordering::Relaxed))
+                .unwrap_or(false);
+            if rec_on && !was_recording {
+                if let Some(r) = recording.as_ref() {
+                    match start_recording(r, &config, &video_enc, &audio_enc) {
+                        Ok((rec, v2, a2)) => {
+                            recorder = Some(rec);
+                            rec_video_enc2 = v2;
+                            rec_audio_enc2 = a2;
+                            log::info!("[Recorder] 录制已启动（模式：{}）", r.enc_mode);
+                        }
+                        Err(e) => log::error!("[Recorder] 启动失败：{}", e),
+                    }
+                }
+            } else if !rec_on && was_recording {
+                finalize_recording(&mut recorder, &mut rec_video_enc2, &mut rec_audio_enc2);
+            }
+            was_recording = rec_on;
+
             // video: 从共享画布读取（绝不二次采集设备）
             if now >= next_frame_time {
                 let ver = canvas.version();
@@ -547,6 +603,25 @@ impl StreamingEngine {
                                     }
                                     if let Some(s) = secondary.as_mut() {
                                         let _ = s.push_video(data, ts, kf);
+                                    }
+                                }
+                                // 录制：旁路写视频包到 .ts（自定义编码模式则对录制专属编码器二次编码）
+                                if let Some(rec) = recorder.as_mut() {
+                                    let use_live = recording
+                                        .as_ref()
+                                        .map(|r| r.enc_mode == "使用直播编码器")
+                                        .unwrap_or(true);
+                                    if use_live {
+                                        for pkt in &packets {
+                                            let _ = rec.write_video(&pkt.data, pkt.timestamp_ms as u32, pkt.is_keyframe);
+                                        }
+                                    } else if let Some(v2) = rec_video_enc2.as_mut() {
+                                        match v2.encode(&frame) {
+                                            Ok(rp) => for p in &rp {
+                                                let _ = rec.write_video(&p.data, p.timestamp_ms as u32, p.is_keyframe);
+                                            },
+                                            Err(e) => log::error!("[Recorder] 自定义视频编码失败：{}", e),
+                                        }
                                     }
                                 }
                                 frame_count += 1;
@@ -590,6 +665,25 @@ impl StreamingEngine {
                                     let _ = s.push_audio(&apkt.data, apkt.timestamp_ms as u32);
                                 }
                             }
+                            // 录制：旁路写音频包到 .ts（自定义编码模式则用录制专属音频编码器）
+                            if let Some(rec) = recorder.as_mut() {
+                                let use_live = recording
+                                    .as_ref()
+                                    .map(|r| r.enc_mode == "使用直播编码器")
+                                    .unwrap_or(true);
+                                if use_live {
+                                    for apkt in &aac_packets {
+                                        let _ = rec.write_audio(&apkt.data, apkt.timestamp_ms as u32);
+                                    }
+                                } else if let Some(a2) = rec_audio_enc2.as_mut() {
+                                    match a2.encode_raw_aac(&mixed) {
+                                        Ok(rap) => for p in &rap {
+                                            let _ = rec.write_audio(&p.data, p.timestamp_ms as u32);
+                                        },
+                                        Err(e) => log::error!("[Recorder] 自定义音频编码失败：{}", e),
+                                    }
+                                }
+                            }
                             audio_packet_count += 1;
                         }
                         Err(e) => log::error!("[AudioEncoder] {}", e),
@@ -619,6 +713,10 @@ impl StreamingEngine {
         log::info!("[StreamingEngine] Stopping...");
         let _ = video_enc.flush();
         let _ = audio_enc.flush();
+        // 若停止直播时仍在录制，收尾录制（flush 自定义编码器并 remux 到目标格式）
+        if recorder.is_some() {
+            finalize_recording(&mut recorder, &mut rec_video_enc2, &mut rec_audio_enc2);
+        }
         if let Some(m) = mic.as_mut() {
             m.stop();
         }
@@ -647,5 +745,112 @@ impl StreamingEngine {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+}
+
+/// 启动录制：创建 .ts 中间文件 muxer。
+/// - 「使用直播编码器」：直接复用直播已转码流（用直播编码器上下文）。
+/// - 「自定义编码」：创建录制专属第二套编码器（失败则回退使用直播编码器）。
+#[cfg(feature = "live")]
+fn start_recording(
+    r: &RecordingParams,
+    config: &StreamingConfig,
+    video_enc: &encoder::VideoEncoder,
+    audio_enc: &encoder::AudioEncoder,
+) -> Result<
+    (
+        recorder::Recorder,
+        Option<encoder::VideoEncoder>,
+        Option<encoder::AudioEncoder>,
+    ),
+    StreamingError,
+> {
+    let (ts_path, target_path) = recorder::make_recording_paths(&r.out_dir, &r.target_format);
+    let ffmt = recorder::ffmpeg_format_of(&r.target_format);
+    // 注意：先以编码器上下文开 .ts muxer（借用 v/a 的 context），再把 v/a 整体 move 出去
+    // 作为第二套编码器（自定义编码模式用）。这样避免「先借 context 再 move 自身」的冲突。
+    let (rec, v2, a2) = if r.enc_mode == "使用直播编码器" {
+        let rec = recorder::Recorder::start(
+            &ts_path,
+            &target_path,
+            ffmt,
+            video_enc.context(),
+            Some(audio_enc.context()),
+        )?;
+        (rec, None, None)
+    } else {
+        let v = encoder::VideoEncoder::new(
+            config.output_width,
+            config.output_height,
+            config.output_width,
+            config.output_height,
+            config.fps,
+            r.video.clone(),
+            r.video_bitrate_kbps,
+        );
+        let a = encoder::AudioEncoder::new(
+            config.audio_sample_rate,
+            config.audio_channels,
+            r.audio_bitrate_kbps,
+        );
+        match (v, a) {
+            (Ok(v), Ok(a)) => {
+                log::info!(
+                    "[Recorder] 自定义编码：视频={} 音频={}",
+                    r.video.encoder,
+                    r.audio_encoder
+                );
+                let rec = recorder::Recorder::start(
+                    &ts_path,
+                    &target_path,
+                    ffmt,
+                    v.context(),
+                    Some(a.context()),
+                )?;
+                (rec, Some(v), Some(a))
+            }
+            _ => {
+                log::warn!("[Recorder] 自定义编码创建失败，回退使用直播编码器");
+                let rec = recorder::Recorder::start(
+                    &ts_path,
+                    &target_path,
+                    ffmt,
+                    video_enc.context(),
+                    Some(audio_enc.context()),
+                )?;
+                (rec, None, None)
+            }
+        }
+    };
+    Ok((rec, v2, a2))
+}
+
+/// 停止录制：flush 自定义编码器尾部包后，写 trailer 并 remux 到目标格式、删除中间 .ts。
+#[cfg(feature = "live")]
+fn finalize_recording(
+    recorder: &mut Option<recorder::Recorder>,
+    rec_video_enc2: &mut Option<encoder::VideoEncoder>,
+    rec_audio_enc2: &mut Option<encoder::AudioEncoder>,
+) {
+    if let Some(mut rec) = recorder.take() {
+        if let Some(v2) = rec_video_enc2.as_mut() {
+            if let Ok(rp) = v2.flush() {
+                for p in &rp {
+                    let _ = rec.write_video(&p.data, p.timestamp_ms as u32, p.is_keyframe);
+                }
+            }
+        }
+        if let Some(a2) = rec_audio_enc2.as_mut() {
+            if let Ok(rap) = a2.flush() {
+                for p in &rap {
+                    let _ = rec.write_audio(&p.data, p.timestamp_ms as u32);
+                }
+            }
+        }
+        if let Err(e) = rec.finalize() {
+            log::error!("[Recorder] 停止/转换失败：{}", e);
+        }
+        *rec_video_enc2 = None;
+        *rec_audio_enc2 = None;
     }
 }
