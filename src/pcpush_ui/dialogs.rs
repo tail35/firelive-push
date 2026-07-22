@@ -1347,7 +1347,7 @@ impl Render for SettingsWindow {
                                         div().flex().flex_row().gap(px(2.0)).border_b_1().border_color(rgb(BORDER)).pb(px(10.0)).mb(px(4.0))
                                             .child(subtab_btn("推流设置", 0, self.stream_subtab, cx))
                                             .child(subtab_btn("视频编码参数", 1, self.stream_subtab, cx))
-                                            .child(subtab_btn("音频编码设置", 2, self.stream_subtab, cx))
+                                            .child(subtab_btn("音频编码参数", 2, self.stream_subtab, cx))
                                     )
                                     .child(match self.stream_subtab {
                                         0 => stream_push_tab(self.streams.clone(), cx),
@@ -1637,7 +1637,6 @@ fn stream_video_tab(
     _cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let mut body = div().flex().flex_col().gap(px(10.0))
-        .child(sec_title("视频编码参数"))
         // 行1：编码器 | 输出分辨率
         .child(pair_row(
             "编码器", Select::new(enc).menu_width(px(220.0)),
@@ -1694,7 +1693,6 @@ fn stream_audio_tab(
     _cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     div().flex().flex_col().gap(px(10.0))
-        .child(sec_title("音频编码设置"))
         .child(
             div().flex().flex_col().gap(px(4.0))
                 .child(opt_label("编码器"))
