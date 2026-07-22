@@ -59,7 +59,9 @@ pub struct Recorder {
     target_path: PathBuf,
     /// ffmpeg 封装格式名（mp4/matroska/flv/mpegts）
     target_ffmt: String,
-    last_dts: i64,
+    /// 视频/音频各自维护独立的最新 DTS，避免两路互相顶高导致单流内部非单调。
+    last_video_dts: i64,
+    last_audio_dts: i64,
 }
 
 impl Recorder {
@@ -73,7 +75,9 @@ impl Recorder {
         audio_ctx: Option<&codec::Context>,
     ) -> Result<Self, StreamingError> {
         if let Some(parent) = ts_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                log::warn!("[Recorder] 创建目录 {:?} 失败: {}", parent, e);
+            }
         }
         ffmpeg::init().map_err(|e| StreamingError::Pusher(format!("[Recorder] ffmpeg::init: {}", e)))?;
         let mut output = format::output_as(ts_path, TS_FORMAT)
@@ -109,7 +113,8 @@ impl Recorder {
             ts_path: ts_path.to_path_buf(),
             target_path: target_path.to_path_buf(),
             target_ffmt: target_ffmt.to_string(),
-            last_dts: 0,
+            last_video_dts: 0,
+            last_audio_dts: 0,
         })
     }
 
@@ -119,8 +124,8 @@ impl Recorder {
         }
         let mut pkt = Packet::copy(data);
         pkt.set_stream(self.video_index);
-        let ts = (ts_ms as i64).max(self.last_dts);
-        self.last_dts = ts;
+        let ts = (ts_ms as i64).max(self.last_video_dts);
+        self.last_video_dts = ts;
         pkt.set_pts(Some(ts));
         pkt.set_dts(Some(ts));
         let tb = self
@@ -147,8 +152,8 @@ impl Recorder {
         }
         let mut pkt = Packet::copy(data);
         pkt.set_stream(idx);
-        let ts = (ts_ms as i64).max(self.last_dts);
-        self.last_dts = ts;
+        let ts = (ts_ms as i64).max(self.last_audio_dts);
+        self.last_audio_dts = ts;
         pkt.set_pts(Some(ts));
         pkt.set_dts(Some(ts));
         let tb = self.muxer.stream(idx).expect("audio stream").time_base();

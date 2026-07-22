@@ -41,11 +41,15 @@ fn def_rec_enc_mode() -> String { "自定义编码".to_string() }
 
 /// 默认录制目录：系统视频库下的 firepush 子目录（跨平台，运行时解析）。
 /// 无视频库时回退到当前目录下的 Recordings。
+/// 主动创建目录（B 方案）：路径确定即建，确保录制前 Videos/firepush 已存在、可被用户直接看到。
 pub fn default_rec_dir() -> String {
-    dirs::video_dir()
+    let dir: std::path::PathBuf = dirs::video_dir()
         .map(|p| p.join("firepush"))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Recordings".to_string())
+        .unwrap_or_else(|| std::path::PathBuf::from("Recordings"));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("[config] 创建默认录制目录失败 {}: {}", dir.display(), e);
+    }
+    dir.to_string_lossy().into_owned()
 }
 
 /// 登录会话（持久化到 appdata/firepush/config/login.json）

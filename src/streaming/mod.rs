@@ -19,6 +19,8 @@ pub mod mixer;
 pub mod preview;
 #[cfg(feature = "live")]
 pub mod recorder;
+#[cfg(feature = "live")]
+pub mod recorder_engine;
 
 pub use error::StreamingError;
 
