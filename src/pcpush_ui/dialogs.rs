@@ -1077,7 +1077,9 @@ impl SettingsWindow {
                      "main".to_string(), "film".to_string(), "bframes=0".to_string(),
                      "aac".to_string(), 2500u32, 48u32),
         };
-        let video_encoder = cx.new(|cx| SelectState::new(VIDEO_ENCODERS.to_vec(), Some(IndexPath::new(idx_of(VIDEO_ENCODERS, &ve))), window, cx));
+        let vencs = probe_video_encoders();
+        let aencs = probe_audio_encoders();
+        let video_encoder = cx.new(|cx| SelectState::new(vencs.clone(), Some(IndexPath::new(idx_of(&vencs, &ve))), window, cx));
         let rate_control = cx.new(|cx| SelectState::new(RATE_CONTROLS.to_vec(), Some(IndexPath::new(idx_of(RATE_CONTROLS, &rc))), window, cx));
         let video_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("2500"));
         video_bitrate_input.update(cx, |st, inner_cx| st.set_value(vb.to_string(), window, inner_cx));
@@ -1088,7 +1090,7 @@ impl SettingsWindow {
         let video_tune = cx.new(|cx| SelectState::new(VIDEO_TUNES.to_vec(), Some(IndexPath::new(idx_of(VIDEO_TUNES, &vt))), window, cx));
         let x264_options_input = cx.new(|cx| InputState::new(window, cx).placeholder("bframes=0"));
         x264_options_input.update(cx, |st, inner_cx| st.set_value(xo.clone(), window, inner_cx));
-        let audio_encoder = cx.new(|cx| SelectState::new(AUDIO_ENCODERS.to_vec(), Some(IndexPath::new(idx_of(AUDIO_ENCODERS, &ae))), window, cx));
+        let audio_encoder = cx.new(|cx| SelectState::new(aencs.clone(), Some(IndexPath::new(idx_of(&aencs, &ae))), window, cx));
         let audio_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("48"));
         audio_bitrate_input.update(cx, |st, inner_cx| st.set_value(ab.to_string(), window, inner_cx));
         let rec_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("D:\\Videos\\Recordings"));
@@ -1488,6 +1490,56 @@ const HW_PRESETS: &[&'static str] = &[
     "p1（最快）", "p2", "p3", "p4（默认）", "p5", "p6", "p7（最佳画质）",
 ];
 const HW_TUNES: &[&'static str] = &["hq", "ll（低延迟）", "ull（超低延迟）", "lossless"];
+
+/// 读取启动后台探测写入的编码器缓存（打开级：已验证硬件真实存在）。
+/// 在 `#[cfg(feature = "live")]` 下从 %APPDATA%/firepush/config/encoders_cache.json 读取；
+/// 缓存缺失/损坏则回退静态候选，保证下拉始终可用。
+#[cfg(feature = "live")]
+use crate::streaming::probe::EncodersCache;
+
+#[cfg(feature = "live")]
+fn read_encoders_cache() -> Option<EncodersCache> {
+    let path = crate::pcpush_ui::config::encoders_cache_path()?;
+    let s = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<EncodersCache>(&s).ok()
+}
+
+/// 视频编码器下拉项：读启动探测缓存，只保留本机真能打开的编码器。
+/// 缓存缺失/为空（如冷启动尚未探测完，或 ffmpeg 不可用）则回退静态候选。
+#[cfg(feature = "live")]
+fn probe_video_encoders() -> Vec<&'static str> {
+    match read_encoders_cache() {
+        Some(c) if !c.video.is_empty() => {
+            let set: std::collections::HashSet<&str> =
+                c.video.iter().map(|s| s.as_str()).collect();
+            VIDEO_ENCODERS.iter().copied().filter(|e| set.contains(e)).collect()
+        }
+        _ => VIDEO_ENCODERS.to_vec(),
+    }
+}
+
+#[cfg(not(feature = "live"))]
+fn probe_video_encoders() -> Vec<&'static str> {
+    VIDEO_ENCODERS.to_vec()
+}
+
+/// 同 `probe_video_encoders`，针对音频编码器。
+#[cfg(feature = "live")]
+fn probe_audio_encoders() -> Vec<&'static str> {
+    match read_encoders_cache() {
+        Some(c) if !c.audio.is_empty() => {
+            let set: std::collections::HashSet<&str> =
+                c.audio.iter().map(|s| s.as_str()).collect();
+            AUDIO_ENCODERS.iter().copied().filter(|e| set.contains(e)).collect()
+        }
+        _ => AUDIO_ENCODERS.to_vec(),
+    }
+}
+
+#[cfg(not(feature = "live"))]
+fn probe_audio_encoders() -> Vec<&'static str> {
+    AUDIO_ENCODERS.to_vec()
+}
 
 /// 在候选列表中按当前值求索引（找不到回退 0），用于初始化下拉选中项。
 fn idx_of(list: &[&'static str], val: &str) -> usize {

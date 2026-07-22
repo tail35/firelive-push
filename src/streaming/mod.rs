@@ -8,6 +8,8 @@ pub mod audio_level;
 #[cfg(feature = "live")]
 pub mod encoder;
 #[cfg(feature = "live")]
+pub mod probe;
+#[cfg(feature = "live")]
 pub mod pusher;
 #[cfg(target_os = "windows")]
 pub mod desktop_audio;

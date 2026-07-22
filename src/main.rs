@@ -117,6 +117,16 @@ fn init_file_logger() {
 
 fn main() {
     init_file_logger();
+
+    // 打开 exe 即异步探测本机真实可用的编码器（打开级：真打开一次验证显卡存在），
+    // 结果写入 %APPDATA%/firepush/config/encoders_cache.json；设置对话框只读取该缓存。
+    #[cfg(feature = "live")]
+    {
+        std::thread::spawn(|| {
+            crate::streaming::probe::probe_and_cache_encoders();
+        });
+    }
+
     gpui_platform::application()
         .with_assets(FirepushAssets)
         .run(move |cx: &mut App| {

@@ -223,6 +223,12 @@ fn config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("firepush").join("config"))
 }
 
+/// 编码器探测缓存文件路径（%APPDATA%/firepush/config/encoders_cache.json）。
+/// 由启动时后台线程（`crate::streaming::probe`）写入，设置对话框只读。
+pub fn encoders_cache_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("encoders_cache.json"))
+}
+
 /// 启动时读取上次保存的会话（自动恢复登录态）
 pub fn load_session() -> Option<Session> {
     let dir = config_dir()?;
