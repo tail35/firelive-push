@@ -11,7 +11,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
+use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, save_recording_settings, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -667,6 +667,23 @@ pub struct PcpushApp {
     // ── 硬件编码器专属参数（仅硬件编码器生效）──
     pub hw_preset: String,
     pub hw_tune: String,
+    // ── 录制设置（录制参数 / 视频编码参数 / 音频编码参数；下次录制生效）──
+    pub rec_format: String,
+    pub rec_path: String,
+    // 录制编码模式：自定义编码 | 使用直播编码器（不二次编码，直接封装直播输出流）
+    pub rec_enc_mode: String,
+    pub rec_video_encoder: String,
+    pub rec_rate_control: String,
+    pub rec_keyframe_interval: u32,
+    pub rec_cpu_preset: String,
+    pub rec_video_profile: String,
+    pub rec_video_tune: String,
+    pub rec_x264_options: String,
+    pub rec_audio_encoder: String,
+    pub rec_video_bitrate_kbps: u32,
+    pub rec_audio_bitrate_kbps: u32,
+    pub rec_hw_preset: String,
+    pub rec_hw_tune: String,
     /// 混音增益状态（实时供引擎线程读取：各源音量/静音）。
     audio_gain: Arc<Mutex<AudioGainState>>,
 }
@@ -750,6 +767,23 @@ impl PcpushApp {
         let hw_preset = session.as_ref().map(|s| s.hw_preset.clone()).unwrap_or_else(|| "p4（默认）".to_string());
         let hw_tune = session.as_ref().map(|s| s.hw_tune.clone()).unwrap_or_else(|| "hq".to_string());
 
+        // 录制设置（持久化于 Session，缺省回退；录制默认「自定义编码」，与直播编码参数相互独立）
+        let rec_format = session.as_ref().map(|s| s.rec_format.clone()).unwrap_or_else(|| "MP4".to_string());
+        let rec_path = session.as_ref().map(|s| s.rec_path.clone()).unwrap_or_else(|| "D:\\Videos\\Recordings".to_string());
+        let rec_enc_mode = session.as_ref().map(|s| s.rec_enc_mode.clone()).unwrap_or_else(|| "自定义编码".to_string());
+        let rec_video_encoder = session.as_ref().map(|s| s.rec_video_encoder.clone()).unwrap_or_else(|| "libx264".to_string());
+        let rec_rate_control = session.as_ref().map(|s| s.rec_rate_control.clone()).unwrap_or_else(|| "CBR".to_string());
+        let rec_keyframe_interval = session.as_ref().map(|s| s.rec_keyframe_interval).unwrap_or(2);
+        let rec_cpu_preset = session.as_ref().map(|s| s.rec_cpu_preset.clone()).unwrap_or_else(|| "medium".to_string());
+        let rec_video_profile = session.as_ref().map(|s| s.rec_video_profile.clone()).unwrap_or_else(|| "main".to_string());
+        let rec_video_tune = session.as_ref().map(|s| s.rec_video_tune.clone()).unwrap_or_else(|| "film".to_string());
+        let rec_x264_options = session.as_ref().map(|s| s.rec_x264_options.clone()).unwrap_or_else(|| "bframes=0".to_string());
+        let rec_audio_encoder = session.as_ref().map(|s| s.rec_audio_encoder.clone()).unwrap_or_else(|| "aac".to_string());
+        let rec_video_bitrate = session.as_ref().map(|s| s.rec_video_bitrate_kbps).unwrap_or(2500);
+        let rec_audio_bitrate = session.as_ref().map(|s| s.rec_audio_bitrate_kbps).unwrap_or(48);
+        let rec_hw_preset = session.as_ref().map(|s| s.rec_hw_preset.clone()).unwrap_or_else(|| "p4（默认）".to_string());
+        let rec_hw_tune = session.as_ref().map(|s| s.rec_hw_tune.clone()).unwrap_or_else(|| "hq".to_string());
+
         let mut app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
             scene_w: layout.2, source_w: layout.3, control_w: layout.4,
@@ -820,6 +854,22 @@ impl PcpushApp {
             audio_bitrate_kbps: audio_bitrate,
             hw_preset,
             hw_tune,
+            // ── 录制设置 ──
+            rec_format,
+            rec_path,
+            rec_enc_mode,
+            rec_video_encoder,
+            rec_rate_control,
+            rec_keyframe_interval,
+            rec_cpu_preset,
+            rec_video_profile,
+            rec_video_tune,
+            rec_x264_options,
+            rec_audio_encoder,
+            rec_video_bitrate_kbps: rec_video_bitrate,
+            rec_audio_bitrate_kbps: rec_audio_bitrate,
+            rec_hw_preset,
+            rec_hw_tune,
             audio_gain: Arc::new(Mutex::new(AudioGainState::default())),
         };
 
@@ -1259,6 +1309,59 @@ impl PcpushApp {
             self.audio_bitrate_kbps,
             &self.hw_preset,
             &self.hw_tune,
+        );
+    }
+
+    /// 录制设置：录制参数 + 视频编码参数 + 音频编码参数（下次录制生效），并持久化。
+    pub fn apply_recording_settings(
+        &mut self,
+        rec_format: String,
+        rec_path: String,
+        rec_enc_mode: String,
+        rec_video_encoder: String,
+        rec_rate_control: String,
+        rec_keyframe_interval: u32,
+        rec_cpu_preset: String,
+        rec_video_profile: String,
+        rec_video_tune: String,
+        rec_x264_options: String,
+        rec_audio_encoder: String,
+        rec_video_bitrate_kbps: u32,
+        rec_audio_bitrate_kbps: u32,
+        rec_hw_preset: String,
+        rec_hw_tune: String,
+    ) {
+        self.rec_format = rec_format;
+        self.rec_path = rec_path;
+        self.rec_enc_mode = rec_enc_mode;
+        self.rec_video_encoder = rec_video_encoder;
+        self.rec_rate_control = rec_rate_control;
+        self.rec_keyframe_interval = rec_keyframe_interval;
+        self.rec_cpu_preset = rec_cpu_preset;
+        self.rec_video_profile = rec_video_profile;
+        self.rec_video_tune = rec_video_tune;
+        self.rec_x264_options = rec_x264_options;
+        self.rec_audio_encoder = rec_audio_encoder;
+        self.rec_video_bitrate_kbps = rec_video_bitrate_kbps;
+        self.rec_audio_bitrate_kbps = rec_audio_bitrate_kbps;
+        self.rec_hw_preset = rec_hw_preset;
+        self.rec_hw_tune = rec_hw_tune;
+        save_recording_settings(
+            &self.rec_format,
+            &self.rec_path,
+            &self.rec_enc_mode,
+            &self.rec_video_encoder,
+            &self.rec_rate_control,
+            self.rec_keyframe_interval,
+            &self.rec_cpu_preset,
+            &self.rec_video_profile,
+            &self.rec_video_tune,
+            &self.rec_x264_options,
+            &self.rec_audio_encoder,
+            self.rec_video_bitrate_kbps,
+            self.rec_audio_bitrate_kbps,
+            &self.rec_hw_preset,
+            &self.rec_hw_tune,
         );
     }
 

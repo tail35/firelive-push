@@ -34,6 +34,10 @@ fn def_video_bitrate() -> u32 { 2500 }
 fn def_audio_bitrate() -> u32 { 48 }
 fn def_hw_preset() -> String { "p4（默认）".to_string() }
 fn def_hw_tune() -> String { "hq".to_string() }
+// ── 录制设置默认值（录制参数 / 视频编码参数 / 音频编码参数）──
+fn def_rec_format() -> String { "MP4".to_string() }
+fn def_rec_path() -> String { "D:\\Videos\\Recordings".to_string() }
+fn def_rec_enc_mode() -> String { "自定义编码".to_string() }
 
 /// 登录会话（持久化到 appdata/firepush/config/login.json）
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -76,6 +80,23 @@ pub struct Session {
     // ── 硬件编码器专属参数（仅硬件编码器生效）──
     #[serde(default = "def_hw_preset")] pub hw_preset: String,
     #[serde(default = "def_hw_tune")] pub hw_tune: String,
+    // ── 录制设置（录制参数 / 视频编码参数 / 音频编码参数；下次录制生效）──
+    #[serde(default = "def_rec_format")] pub rec_format: String,
+    #[serde(default = "def_rec_path")] pub rec_path: String,
+    // 录制编码模式：自定义编码 | 使用直播编码器（使用直播编码器时不二次编码，直接封装直播输出流）
+    #[serde(default = "def_rec_enc_mode")] pub rec_enc_mode: String,
+    #[serde(default = "def_video_encoder")] pub rec_video_encoder: String,
+    #[serde(default = "def_rate_control")] pub rec_rate_control: String,
+    #[serde(default = "def_keyframe_interval")] pub rec_keyframe_interval: u32,
+    #[serde(default = "def_cpu_preset")] pub rec_cpu_preset: String,
+    #[serde(default = "def_video_profile")] pub rec_video_profile: String,
+    #[serde(default = "def_video_tune")] pub rec_video_tune: String,
+    #[serde(default = "def_x264_options")] pub rec_x264_options: String,
+    #[serde(default = "def_audio_encoder")] pub rec_audio_encoder: String,
+    #[serde(default = "def_video_bitrate")] pub rec_video_bitrate_kbps: u32,
+    #[serde(default = "def_audio_bitrate")] pub rec_audio_bitrate_kbps: u32,
+    #[serde(default = "def_hw_preset")] pub rec_hw_preset: String,
+    #[serde(default = "def_hw_tune")] pub rec_hw_tune: String,
 }
 
 impl Default for Session {
@@ -114,6 +135,21 @@ impl Default for Session {
             audio_bitrate_kbps: def_audio_bitrate(),
             hw_preset: def_hw_preset(),
             hw_tune: def_hw_tune(),
+            rec_format: def_rec_format(),
+            rec_path: def_rec_path(),
+            rec_enc_mode: def_rec_enc_mode(),
+            rec_video_encoder: def_video_encoder(),
+            rec_rate_control: def_rate_control(),
+            rec_keyframe_interval: def_keyframe_interval(),
+            rec_cpu_preset: def_cpu_preset(),
+            rec_video_profile: def_video_profile(),
+            rec_video_tune: def_video_tune(),
+            rec_x264_options: def_x264_options(),
+            rec_audio_encoder: def_audio_encoder(),
+            rec_video_bitrate_kbps: def_video_bitrate(),
+            rec_audio_bitrate_kbps: def_audio_bitrate(),
+            rec_hw_preset: def_hw_preset(),
+            rec_hw_tune: def_hw_tune(),
         }
     }
 }
@@ -297,6 +333,45 @@ pub fn save_encoding_settings(
     s.audio_bitrate_kbps = audio_bitrate_kbps;
     s.hw_preset = hw_preset.to_string();
     s.hw_tune = hw_tune.to_string();
+    save_session(&s);
+}
+
+/// 持久化录制设置（录制参数 / 视频编码参数 / 音频编码参数；下次录制生效）。
+/// 只更新录制相关字段，保留会话其它信息（登录态、推流地址、窗口几何、布局、
+/// 视频/音频输出设置、推流编码参数等），避免覆盖。
+pub fn save_recording_settings(
+    rec_format: &str,
+    rec_path: &str,
+    rec_enc_mode: &str,
+    rec_video_encoder: &str,
+    rec_rate_control: &str,
+    rec_keyframe_interval: u32,
+    rec_cpu_preset: &str,
+    rec_video_profile: &str,
+    rec_video_tune: &str,
+    rec_x264_options: &str,
+    rec_audio_encoder: &str,
+    rec_video_bitrate_kbps: u32,
+    rec_audio_bitrate_kbps: u32,
+    rec_hw_preset: &str,
+    rec_hw_tune: &str,
+) {
+    let mut s = load_session().unwrap_or_default();
+    s.rec_format = rec_format.to_string();
+    s.rec_path = rec_path.to_string();
+    s.rec_enc_mode = rec_enc_mode.to_string();
+    s.rec_video_encoder = rec_video_encoder.to_string();
+    s.rec_rate_control = rec_rate_control.to_string();
+    s.rec_keyframe_interval = rec_keyframe_interval;
+    s.rec_cpu_preset = rec_cpu_preset.to_string();
+    s.rec_video_profile = rec_video_profile.to_string();
+    s.rec_video_tune = rec_video_tune.to_string();
+    s.rec_x264_options = rec_x264_options.to_string();
+    s.rec_audio_encoder = rec_audio_encoder.to_string();
+    s.rec_video_bitrate_kbps = rec_video_bitrate_kbps;
+    s.rec_audio_bitrate_kbps = rec_audio_bitrate_kbps;
+    s.rec_hw_preset = rec_hw_preset.to_string();
+    s.rec_hw_tune = rec_hw_tune.to_string();
     save_session(&s);
 }
 
