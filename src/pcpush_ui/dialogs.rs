@@ -1366,7 +1366,7 @@ impl Render for SettingsWindow {
                                                 is_sw, cx,
                                             )
                                         }
-                                        2 => stream_audio_tab(&self.audio_encoder, self.audio_bitrate_input.as_ref().unwrap().clone(), &self.audio_ch_sel, cx),
+                                        2 => stream_audio_tab(&self.audio_encoder, self.audio_bitrate_input.as_ref().unwrap().clone(), cx),
                                         _ => div().into_any_element(),
                                     })
                                     .into_any_element()
@@ -1689,25 +1689,14 @@ fn stream_video_tab(
 fn stream_audio_tab(
     enc: &Entity<SelectState<Vec<&'static str>>>,
     bitrate_ent: Entity<InputState>,
-    ch: &Entity<SelectState<Vec<&'static str>>>,
     _cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     div().flex().flex_col().gap(px(10.0))
-        .child(
-            div().flex().flex_col().gap(px(4.0))
-                .child(opt_label("编码器"))
-                .child(Select::new(enc).menu_width(px(120.0)))
-        )
-        .child(
-            div().flex().flex_row().gap(px(12.0))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(opt_label("码率 (kbps)"))
-                    .child(Input::new(&bitrate_ent)))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(opt_label("声道"))
-                    .child(Select::new(ch).menu_width(px(120.0))))
-        )
-        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("声道复用左侧「音频」菜单的混音声道设置（下次开播生效）。"))
+        // 编码器 | 码率，各占一半
+        .child(pair_row(
+            "编码器", Select::new(enc).menu_width(px(120.0)),
+            "码率 (kbps)", Input::new(&bitrate_ent),
+        ))
         .into_any_element()
 }
 
