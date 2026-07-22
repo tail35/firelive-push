@@ -1332,7 +1332,7 @@ impl Render for SettingsWindow {
                     .child(
                         div().w(px(120.0)).flex_shrink_0().flex().flex_col().gap(px(1.0)).p(px(6.0))
                             .bg(rgb(BG_SECONDARY)).border_r_1().border_color(rgb(BORDER))
-                            .child(nav_btn("\u{63a8}\u{6d41}\u{8bbe}\u{7f6e}", 0, tab, cx))
+                            .child(nav_btn("\u{76f4}\u{64ad}\u{8bbe}\u{7f6e}", 0, tab, cx))
                             .child(nav_btn("\u{5f55}\u{5236}\u{8bbe}\u{7f6e}", 1, tab, cx))
                             .child(nav_btn("音频", 4, tab, cx))
                             .child(nav_btn("视频", 5, tab, cx))
