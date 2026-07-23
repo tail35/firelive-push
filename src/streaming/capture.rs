@@ -80,15 +80,10 @@ pub fn strip_row_padding(raw: &[u8], width: usize, height: usize, row_pitch: usi
     tight
 }
 
-/// 屏幕采集诊断：追加一行到 exe 目录下的 firepush_screen.log，便于无控制台时排查黑屏。
-#[allow(dead_code)]
+/// 屏幕采集诊断：改走统一日志（tracing / log::），自动带时间戳与级别，
+/// 集中在 %APPDATA%/firepush/logs，便于无控制台时排查黑屏。
 fn screen_diag(msg: impl AsRef<str>) {
-    use std::io::Write;
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("firepush_screen.log")
-        .and_then(|mut f| writeln!(f, "{}", msg.as_ref()));
+    log::warn!("{}", msg.as_ref());
 }
 
 // ═══════ Monitor Enumeration (multi-display) ═══════

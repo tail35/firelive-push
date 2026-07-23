@@ -2,10 +2,10 @@ use gpui::*;
 use gpui::AssetSource;
 use gpui_component_assets::Assets as BaseAssets;
 use std::borrow::Cow;
-use std::io::Write;
 mod pcpush_ui;
 mod config;
 mod streaming;
+mod logging;
 use pcpush_ui::app::PcpushApp;
 use pcpush_ui::config::load_session;
 use config::AppConfig;
@@ -68,55 +68,8 @@ impl AssetSource for FirepushAssets {
     }
 }
 
-struct FileLogger {
-    file: std::sync::Mutex<std::fs::File>,
-}
-
-impl log::Log for FileLogger {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
-        true
-    }
-    fn log(&self, record: &log::Record) {
-        if let Ok(mut f) = self.file.lock() {
-            let t = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let _ = writeln!(
-                f,
-                "[{}.{:03}] {:>5} {}",
-                t.as_secs(),
-                t.subsec_millis(),
-                record.level(),
-                record.args()
-            );
-        }
-    }
-    fn flush(&self) {
-        let _ = self.file.lock().map(|mut f| f.flush());
-    }
-}
-
-/// 初始化文件日志（GUI 程序无控制台，必须把日志落盘才能事后排查推流问题）。
-/// 写到 %APPDATA%/firepush/firepush.log。仅首次调用生效（重复调用被忽略）。
-fn init_file_logger() {
-    if let Some(dir) = dirs::config_dir() {
-        let dir = dir.join("firepush");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("firepush.log"))
-        {
-            let _ = log::set_boxed_logger(Box::new(FileLogger {
-                file: std::sync::Mutex::new(f),
-            }))
-            .map(|()| log::set_max_level(log::LevelFilter::Info));
-        }
-    }
-}
-
 fn main() {
-    init_file_logger();
+    logging::init_logging();
 
     // 打开 exe 即异步探测本机真实可用的编码器（打开级：真打开一次验证显卡存在），
     // 结果写入 %APPDATA%/firepush/config/encoders_cache.json；设置对话框只读取该缓存。
@@ -284,10 +237,10 @@ mod rtmp_self_test {
                         ));
                     }
                 } else {
-                    println!("[SELFTEST] 解析 login.json 失败");
+                    log::warn!("[SELFTEST] 解析 login.json 失败");
                 }
             } else {
-                println!("[SELFTEST] 未找到 login.json（请先在 GUI 登录）");
+                log::warn!("[SELFTEST] 未找到 login.json（请先在 GUI 登录）");
             }
         }
         None
@@ -295,20 +248,17 @@ mod rtmp_self_test {
 
     #[test]
     fn push_to_rtmp_url() {
-        // 初始化日志：让引擎的 log::info!/error! 在 --nocapture 下可见（GUI 里走 FileLogger）
-        let _ = env_logger::builder()
-            .filter_level(log::LevelFilter::Info)
-            .is_test(true)
-            .try_init();
+        // 初始化日志：挂上统一日志后端（文件 + 测试态 stdout），让 engine 与自测的 log:: 输出可见
+        crate::logging::init_logging();
 
         let (url, source) = match obtain_push_url() {
             Some(x) => x,
             None => {
-                println!("[SELFTEST] 未找到可用推流地址：请设置 RTMP_PUSH_URL 或在 GUI 登录后重试");
+                log::warn!("[SELFTEST] 未找到可用推流地址：请设置 RTMP_PUSH_URL 或在 GUI 登录后重试");
                 return;
             }
         };
-        println!(
+        log::info!(
             "[SELFTEST] 使用推流地址来源: {} | 地址: {}",
             source,
             mask_secret(&url)
@@ -360,12 +310,12 @@ mod rtmp_self_test {
                 panic!("[SELFTEST] start 失败: {:?}", e);
             }
         };
-        println!(
+        log::info!(
             "[SELFTEST] 引擎已启动，等待与服务器建立 RTMP 连接 (最多 15s) -> {}",
             mask_secret(&url)
         );
         match engine.wait_connected(Duration::from_secs(15)) {
-            Ok(()) => println!("[SELFTEST] ✅ 已与服务器建立 RTMP 连接 (write_header 成功)"),
+            Ok(()) => log::info!("[SELFTEST] ✅ 已与服务器建立 RTMP 连接 (write_header 成功)"),
             Err(e) => {
                 let _ = engine.stop();
                 let _ = pub_thread.join();
@@ -379,20 +329,20 @@ mod rtmp_self_test {
         let v = engine.video_packets();
         let a = engine.audio_packets();
         let errs = engine.push_error_count();
-        println!(
+        log::info!(
             "[SELFTEST] 推流 {}s: video_packets={} audio_packets={} push_errors={}",
             push_secs, v, a, errs
         );
         let _ = engine.stop();
         let _ = pub_thread.join();
-        println!("[SELFTEST] 总耗时 {:.1}s", start.elapsed().as_secs_f64());
+        log::info!("[SELFTEST] 总耗时 {:.1}s", start.elapsed().as_secs_f64());
         if v == 0 || a == 0 || errs > 0 {
             panic!(
                 "[SELFTEST] ❌ 推流未真正写出数据 (video_packets={}, audio_packets={}, push_errors={})",
                 v, a, errs
             );
         }
-        println!(
+        log::info!(
             "[SELFTEST] ✅ 推流成功：服务器已接收视频包 {} 个，写包错误 {} 个",
             v, errs
         );

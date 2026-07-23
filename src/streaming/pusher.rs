@@ -221,12 +221,14 @@ mod tests {
     fn open_rtmp_output_never_surfaces_unknown_error() {
         let _ = ffmpeg::init();
         ffmpeg::format::network::init();
+        // 挂上统一日志后端，使本测试的 log:: 输出可见
+        crate::logging::init_logging();
 
         // 无效协议：output_as_with 与回退的 output_as 都会立即报「协议不存在」，不触网。
         let url = "bogusproto://127.0.0.1/live/test";
         let r = open_rtmp_output(url);
         let err = format!("{:?}", r.err().unwrap());
-        println!("[SELFTEST] open_rtmp_output(无效协议) 错误: {}", err);
+        log::info!("[SELFTEST] open_rtmp_output(无效协议) 错误: {}", err);
         assert!(
             !err.contains("Unknown error"),
             "open_rtmp_output 不应把选项伪失败（Unknown error）暴露给上层: {}",

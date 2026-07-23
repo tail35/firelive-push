@@ -25,8 +25,13 @@ flume = "0.11"
 thiserror = "2"
 directories = "5"
 bytemuck = "1"
-env_logger = "0.11"
 dirs = "5"
+# 统一日志（tracing 生态）：替代自写 FileLogger，支持大小滚动 + 启动清理
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["std", "registry", "fmt"] }
+tracing-appender = "0.2"
+tracing-log = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util"] }
 toml = "0.8"
@@ -63,7 +68,11 @@ bytemuck.workspace = true
 bytes.workspace = true
 ringbuf.workspace = true
 thiserror.workspace = true
-env_logger.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+tracing-log.workspace = true
+chrono.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
