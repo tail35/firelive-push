@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 /// 独立录制引擎（后台线程）。`running` 为 false 时线程在收尾后退出。
 pub struct RecorderEngine {
     running: Arc<AtomicBool>,
-    _handle: JoinHandle<()>,
+    _handle: Option<JoinHandle<()>>,
 }
 
 impl RecorderEngine {
@@ -41,12 +41,18 @@ impl RecorderEngine {
         let handle = thread::spawn(move || {
             recorder_main_loop(canvas, audio_gain, rec, config, r);
         });
-        Ok(Self { running, _handle: handle })
+        Ok(Self { running, _handle: Some(handle) })
     }
 
-    /// 请求停止：线程会在 finalize（flush 尾部包 + remux）后退出。handle 丢弃即线程分离。
-    pub fn stop(&mut self) {
+    /// 请求停止并在超时内 join 工作线程，返回是否成功回收（false=超时）。
+    /// 回收成功才会释放录制线程持有的 .ts muxer / 编码器 / 音源等内存。
+    pub fn stop_and_join(&mut self, timeout: Duration) -> bool {
         self.running.store(false, Ordering::Relaxed);
+        if let Some(h) = self._handle.take() {
+            crate::streaming::join_with_timeout(h, timeout)
+        } else {
+            true
+        }
     }
 }
 

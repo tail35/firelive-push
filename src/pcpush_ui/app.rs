@@ -922,9 +922,13 @@ impl PcpushApp {
         #[cfg(feature = "live")]
         {
             if self.is_streaming {
+                // 防御：若上一次推流引擎因异常未回收，先强制回收，避免重复打开 ffmpeg muxer 导致内存翻倍
+                if let Some(mut old) = self.stream_engine.take() {
+                    old.stop_and_join(std::time::Duration::from_secs(5));
+                }
                 // 若独立录制正在跑，开播前先停掉，避免音源（麦克风/系统声音）被两边重复打开。
                 if let Some(mut reng) = self.rec_engine.take() {
-                    reng.stop();
+                    reng.stop_and_join(std::time::Duration::from_secs(5));
                     self.is_recording = false;
                     self.rec_flag.store(false, AOrdering::Relaxed);
                     self.rec_start = None;
@@ -995,15 +999,15 @@ impl PcpushApp {
                     }
                 }
             } else if let Some(mut eng) = self.stream_engine.take() {
-                eng.stop();
-                log::info!("[toggle_stream] 推流已停止");
+                eng.stop_and_join(std::time::Duration::from_secs(5));
+                log::info!("[toggle_stream] 推流已停止并回收线程");
                 // 停止直播时若录制在跑（托管于直播引擎），一并复位录制 UI 状态与计时；
                 // 并防御性停掉任何遗留的独立录制引擎（不应发生，但保证状态干净）。
                 self.is_recording = false;
                 self.rec_flag.store(false, AOrdering::Relaxed);
                 self.rec_start = None;
                 if let Some(mut reng) = self.rec_engine.take() {
-                    reng.stop();
+                    reng.stop_and_join(std::time::Duration::from_secs(5));
                 }
             }
         }
@@ -1097,10 +1101,10 @@ impl PcpushApp {
             }
         } else if let Some(mut eng) = self.rec_engine.take() {
             // 未开播 + 下降沿：停止独立录制引擎（线程内 flush+remux 后退出）。
-            eng.stop();
+            eng.stop_and_join(std::time::Duration::from_secs(5));
             self.rec_start = None;
             self.notice = None;
-            log::info!("[toggle_record] 独立录制已停止");
+            log::info!("[toggle_record] 独立录制已停止并回收线程");
         }
         cx.notify();
     }

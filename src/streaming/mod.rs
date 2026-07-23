@@ -265,7 +265,7 @@ pub struct StreamingEngine {
     pub status: Arc<Mutex<StreamStatus>>,
     /// 推流计数（自测/状态展示用）
     pub counters: Arc<StreamCounters>,
-    _handle: std::thread::JoinHandle<()>,
+    _handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Initialize FFmpeg DLL with search paths
@@ -341,7 +341,7 @@ impl StreamingEngine {
             running,
             status,
             counters,
-            _handle: handle,
+            _handle: Some(handle),
         })
     }
 
@@ -537,6 +537,7 @@ impl StreamingEngine {
         let mut audio_err_log: u32 = 0;
         let mut last_stats = Instant::now();
         let mut first_video = true;
+        let mut consecutive_write_errors: u32 = 0; // 连续写失败计数：超阈值判定链路断开并主动退出
 
         log::info!(
             "[StreamingEngine] Starting {}x{} -> {}x{} @{}fps",
@@ -592,6 +593,7 @@ impl StreamingEngine {
                                     let kf = pkt.is_keyframe;
                                     match primary.push_video(data, ts, kf) {
                                         Ok(()) => {
+                                            consecutive_write_errors = 0;
                                             counters.video.fetch_add(1, Ordering::Relaxed);
                                             if first_video {
                                                 log::info!("[RTMP] 首个视频包写出成功");
@@ -601,6 +603,11 @@ impl StreamingEngine {
                                         Err(e) => {
                                             counters.errors.fetch_add(1, Ordering::Relaxed);
                                             log_push_err(&mut video_err_log, &format!("push_video: {}", e));
+                                            consecutive_write_errors += 1;
+                                            if consecutive_write_errors >= 8 {
+                                                log::error!("[push] 连续写失败超阈值，主动终止推流");
+                                                running.store(false, Ordering::Relaxed);
+                                            }
                                         }
                                     }
                                     if let Some(s) = secondary.as_mut() {
@@ -656,11 +663,17 @@ impl StreamingEngine {
                             for apkt in &aac_packets {
                                 match primary.push_audio(&apkt.data, apkt.timestamp_ms as u32) {
                                     Ok(()) => {
+                                        consecutive_write_errors = 0;
                                         counters.audio.fetch_add(1, Ordering::Relaxed);
                                     }
                                     Err(e) => {
                                         counters.errors.fetch_add(1, Ordering::Relaxed);
                                         log_push_err(&mut audio_err_log, &format!("push_audio: {}", e));
+                                        consecutive_write_errors += 1;
+                                        if consecutive_write_errors >= 8 {
+                                            log::error!("[push] 连续写失败超阈值，主动终止推流");
+                                            running.store(false, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                                 if let Some(s) = secondary.as_mut() {
@@ -745,8 +758,42 @@ impl StreamingEngine {
         self.running.store(false, Ordering::Relaxed);
     }
 
+    /// 请求停止并在超时内 join 工作线程。返回是否成功回收（false=超时，线程可能仍阻塞）。
+    /// 回收成功意味着引擎持有的 ffmpeg muxer / 编码器 / 画布 Arc 等内存被释放——这是修复
+    /// 「停止推流后内存不下降」的关键：若不 join，drop(JoinHandle) 只是 detach 线程，
+    /// 线程函数未返回则内部内存常驻。
+    pub fn stop_and_join(&mut self, timeout: Duration) -> bool {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(h) = self._handle.take() {
+            join_with_timeout(h, timeout)
+        } else {
+            true
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+}
+
+/// 在超时内 join 一个线程（std 的 `JoinHandle` 无超时，用 watch 线程 + channel 实现）。
+/// 返回 true=线程已结束；false=超时（线程可能仍阻塞，依靠 rw_timeout 让清理最终返回）。
+pub(crate) fn join_with_timeout(handle: std::thread::JoinHandle<()>, dur: Duration) -> bool {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let _ = handle.join();
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(dur) {
+        Ok(_) => {
+            let _ = watcher.join();
+            true
+        }
+        Err(_) => {
+            log::warn!("[engine] join 超时，线程可能仍阻塞（依赖 rw_timeout 释放内存）");
+            false
+        }
     }
 }
 

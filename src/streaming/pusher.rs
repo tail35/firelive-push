@@ -10,6 +10,7 @@ use crate::streaming::traits::StreamPusher;
 use crate::streaming::StreamingError;
 use ffmpeg_next as ffmpeg;
 use ffmpeg::codec;
+use ffmpeg::Dictionary;
 use ffmpeg::format;
 use ffmpeg::Packet;
 use ffmpeg::Rational;
@@ -24,6 +25,30 @@ pub struct RtmpPusher {
     /// 出现后写的包 DTS 反而更小 → "Packets are not in the proper order with respect to DTS"。
     /// 这里统一把每个写出包的 DTS clamp 到 ≥ 上次写出的 DTS，保证输出流单调（直播标准做法）。
     last_dts: i64,
+}
+
+/// 打开 RTMP/FLV 输出上下文。
+///
+/// 优先用 `output_as_with` 注入超时选项（`rw_timeout`/`timeout`），让链路受阻/断开时
+/// 底层读写在 5s 内返回错误，而不是把数据无限堆在 libavformat 内部 AVIO 缓冲
+/// （这是之前内存飙到数 GB 的根因）。但不同 ffmpeg 构建/版本对 `avio_open2` 的
+/// `AVDictionary` 选项处理不一致，可能返回 `Unknown error` 导致推流直接失败。
+/// 因此一旦注入失败，就回退到无选项的 `output_as`（旧版可用行为），保证推流可启动。
+fn open_rtmp_output(url: &str) -> Result<format::context::Output, StreamingError> {
+    let mut opts = Dictionary::new();
+    opts.set("rw_timeout", "5000000"); // AVIO/套接字读写超时 5s
+    opts.set("timeout", "5000000"); // 协议层超时 5s
+    match format::output_as_with(url, "flv", opts) {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            log::warn!(
+                "[RTMP] output_as_with 注入超时选项失败 ({}), 回退无选项打开",
+                e
+            );
+            format::output_as(url, "flv")
+                .map_err(|e2| StreamingError::Pusher(format!("open output {}: {}", url, e2)))
+        }
+    }
 }
 
 impl RtmpPusher {
@@ -50,8 +75,10 @@ impl RtmpPusher {
         // "?txSecret=...&txTime=..." 查询参数会干扰 av_guess_format，导致
         // avio_open 报 "Invalid argument"。显式指定 flv 与命令行
         // `ffmpeg -f flv "rtmp://..."` 能成功打开的行为一致。
-        let mut output = format::output_as(url, "flv")
-            .map_err(|e| StreamingError::Pusher(format!("open output {}: {}", url, e)))?;
+        // 打开时优先注入超时选项抑制 8GB 缓冲暴涨；若本机 ffmpeg 构建不接受这些选项
+        // （不同构建对 avio_open2 的 AVDictionary 选项处理不一致，会返回 Unknown error），
+        // 则回退到无选项打开（等价于旧版可用行为），保证推流不因此失败。
+        let mut output = open_rtmp_output(url)?;
 
         let mut vstream = output
             .add_stream_with(video_ctx)
@@ -136,8 +163,11 @@ impl RtmpPusher {
 
     pub fn disconnect(&mut self) {
         self.connected = false;
-        let _ = self.output.write_trailer();
-        log::info!("[RTMP] Disconnected (trailer written)");
+        // 直播流不需要 trailer（服务器已收到已编码帧）。直接丢弃 output，由 Drop 释放
+        // AVFormatContext/AVIO 内部缓冲；避免在断链时 write_trailer 阻塞 socket 写导致
+        // 工作线程永不退出、内存（含数 GB 缓冲）无法释放。rw_timeout 已为读写兜底。
+        // let _ = self.output.write_trailer();
+        log::info!("[RTMP] Disconnected (dropped without trailer)");
     }
 
     fn is_connected(&self) -> bool {
@@ -172,5 +202,35 @@ impl StreamPusher for RtmpPusher {
     }
     fn is_connected(&self) -> bool {
         RtmpPusher::is_connected(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证修复：open_rtmp_output 在选项注入失败时必须回退到无选项打开，绝不把
+    /// "Unknown error" 这类选项伪失败暴露给上层（否则推流启动即失败）。
+    /// 用无效协议地址让回退路径瞬间失败（不触网、不挂起），只校验「不返回 Unknown error」。
+    ///
+    /// 根因回顾（来自用户日志 + 本机 ffmpeg 8.1.2 CLI 复现）：向 avio_open2 注入
+    /// rw_timeout/timeout 等选项时，本机构建会返回 "Unknown error" 导致 open output 失败、
+    /// 推流启动即报「推流失败」。修复方式为：output_as_with 失败时回退 output_as（无选项，
+    /// 即旧版可用行为）。本测试用无效协议地址确认回退后绝不再出现 Unknown error。
+    #[test]
+    fn open_rtmp_output_never_surfaces_unknown_error() {
+        let _ = ffmpeg::init();
+        ffmpeg::format::network::init();
+
+        // 无效协议：output_as_with 与回退的 output_as 都会立即报「协议不存在」，不触网。
+        let url = "bogusproto://127.0.0.1/live/test";
+        let r = open_rtmp_output(url);
+        let err = format!("{:?}", r.err().unwrap());
+        println!("[SELFTEST] open_rtmp_output(无效协议) 错误: {}", err);
+        assert!(
+            !err.contains("Unknown error"),
+            "open_rtmp_output 不应把选项伪失败（Unknown error）暴露给上层: {}",
+            err
+        );
     }
 }

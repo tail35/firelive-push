@@ -196,7 +196,8 @@ fn main() {
 // 未设置地址且无登录态时测试自动跳过，避免污染默认 `cargo test`。
 #[cfg(all(test, feature = "live"))]
 mod rtmp_self_test {
-    use crate::streaming::{LiveCanvas, StreamingConfig, StreamingEngine, VideoSource};
+    use crate::streaming::mixer::AudioGainState;
+    use crate::streaming::{LiveCanvas, RecordingParams, StreamingConfig, StreamingEngine, VideoSource};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -351,7 +352,8 @@ mod rtmp_self_test {
         cfg.test_tone = true; // 无真实音源时注入合成正弦波，验证音频整链
 
         let start = Instant::now();
-        let mut engine = match StreamingEngine::start(cfg, canvas.clone()) {
+        let audio_gain = std::sync::Arc::new(std::sync::Mutex::new(AudioGainState::default()));
+        let mut engine = match StreamingEngine::start(cfg, canvas.clone(), audio_gain, None) {
             Ok(e) => e,
             Err(e) => {
                 let _ = pub_thread.join();
