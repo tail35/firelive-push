@@ -1,0 +1,3 @@
+# 本文件当前无 cargo 配置。
+# Windows GUI 子系统链接（不弹控制台）改由 build.rs 仅对最终 exe 注入，
+# 避免全局 rustflags 误伤 proc-macro / dylib 依赖的链接入口。
