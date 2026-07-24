@@ -229,6 +229,39 @@ pub struct StreamStats {
     pub secondary_connected: bool,
 }
 
+/// 单路推流的实时遥测（供状态栏按路显示）。
+#[derive(Debug, Clone, Default)]
+pub struct StreamStat {
+    /// 显示名：推流1 / 推流2 …
+    pub name: String,
+    /// 实时帧率（编码器实际产出）
+    pub fps: f64,
+    /// 累计丢帧总数
+    pub dropped_total: u64,
+    /// 丢帧率（%）= 丢帧 / (产出 + 丢帧)
+    pub drop_rate: f64,
+    /// 该路是否已连接
+    pub connected: bool,
+}
+
+/// 转码（旁路录制）片段的实时显示信息。
+#[derive(Debug, Clone, Default)]
+pub struct RecordingStat {
+    pub bitrate_kbps: u32,
+    pub format: String,
+}
+
+/// 引擎实时快照：状态栏每 1Hz 从 UI 侧读取它来渲染。
+#[derive(Debug, Clone, Default)]
+pub struct StreamSnapshot {
+    /// 每路推流（主 + 备）
+    pub streams: Vec<StreamStat>,
+    /// 转码片段（仅录制激活时 Some）
+    pub recording: Option<RecordingStat>,
+    /// 实际生效的视频编码器名（如 libx264）
+    pub encoder: String,
+}
+
 /// 推流引擎实时状态（供 UI 轮询，避免"按钮变停止直播但实际没推流"的误导）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamStatus {
@@ -265,6 +298,8 @@ pub struct StreamingEngine {
     pub status: Arc<Mutex<StreamStatus>>,
     /// 推流计数（自测/状态展示用）
     pub counters: Arc<StreamCounters>,
+    /// 实时遥测快照（状态栏读取）
+    pub stats: Arc<Mutex<StreamSnapshot>>,
     _handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -327,20 +362,23 @@ impl StreamingEngine {
         let running = Arc::new(AtomicBool::new(true));
         let status = Arc::new(Mutex::new(StreamStatus::Connecting));
         let counters = Arc::new(StreamCounters::default());
+        let stats = Arc::new(Mutex::new(StreamSnapshot::default()));
         let r = running.clone();
         let st = status.clone();
         let ctr = counters.clone();
+        let st_snap = stats.clone();
 
         // 编码器/音源/推流连接在子线程 main_loop 内创建（编码器含 ffmpeg 非 Send 的
         // sws/scaler 原始指针，必须在子线程内出生，不能跨线程 move）。
         let handle = std::thread::spawn(move || {
-            Self::main_loop(config, r, canvas, st, ctr, audio_gain, recording);
+            Self::main_loop(config, r, canvas, st, ctr, audio_gain, recording, st_snap);
         });
 
         Ok(Self {
             running,
             status,
             counters,
+            stats,
             _handle: Some(handle),
         })
     }
@@ -380,6 +418,7 @@ impl StreamingEngine {
         counters: Arc<StreamCounters>,
         audio_gain: Arc<Mutex<AudioGainState>>,
         recording: Option<RecordingParams>,
+        stats: Arc<Mutex<StreamSnapshot>>,
     ) {
         *status.lock().unwrap() = StreamStatus::Connecting;
         let start_time = Instant::now();
@@ -531,13 +570,22 @@ impl StreamingEngine {
         let frame_interval =
             std::time::Duration::from_nanos(1_000_000_000 / config.fps as u64);
         let mut next_frame_time = Instant::now();
-        let mut frame_count: u64 = 0;
         let mut audio_packet_count: u64 = 0;
         let mut video_err_log: u32 = 0;
         let mut audio_err_log: u32 = 0;
         let mut last_stats = Instant::now();
         let mut first_video = true;
         let mut consecutive_write_errors: u32 = 0; // 连续写失败计数：超阈值判定链路断开并主动退出
+
+        // 实时遥测累计（供状态栏按路显示帧率/丢帧）
+        let backup_connected = secondary.is_some();
+        let mut window_expected: u64 = 0; // 本窗口内「应推帧槽」数（按 fps 节奏）
+        let mut window_encoded: u64 = 0; // 本窗口内实际编码并推送成功的帧数
+        let mut encoded_total: u64 = 0; // 累计已编码帧数（算丢帧率分母）
+        let mut drop_primary_total: u64 = 0; // 主推流累计丢帧（画布卡顿 + 主写失败）
+        let mut drop_secondary_total: u64 = 0; // 备推流累计丢帧
+        let mut window_prim_err: u64 = 0; // 本窗口主推流写失败次数
+        let mut window_sec_err: u64 = 0; // 本窗口备推流写失败次数
 
         log::info!(
             "[StreamingEngine] Starting {}x{} -> {}x{} @{}fps",
@@ -575,6 +623,7 @@ impl StreamingEngine {
 
             // video: 从共享画布读取（绝不二次采集设备）
             if now >= next_frame_time {
+                window_expected += 1;
                 let ver = canvas.version();
                 if ver != last_canvas_version {
                     last_canvas_version = ver;
@@ -602,16 +651,22 @@ impl StreamingEngine {
                                         }
                                         Err(e) => {
                                             counters.errors.fetch_add(1, Ordering::Relaxed);
+                                            window_prim_err += 1;
                                             log_push_err(&mut video_err_log, &format!("push_video: {}", e));
                                             consecutive_write_errors += 1;
                                             if consecutive_write_errors >= 8 {
                                                 log::error!("[push] 连续写失败超阈值，主动终止推流");
+                                                *status.lock().unwrap() = StreamStatus::Failed(
+                                                    "连续推流写失败超过阈值，已主动终止推流（链路可能已断开）".into(),
+                                                );
                                                 running.store(false, Ordering::Relaxed);
                                             }
                                         }
                                     }
                                     if let Some(s) = secondary.as_mut() {
-                                        let _ = s.push_video(data, ts, kf);
+                                        if s.push_video(data, ts, kf).is_err() {
+                                            window_sec_err += 1;
+                                        }
                                     }
                                 }
                                 // 录制：旁路写视频包到 .ts（自定义编码模式则对录制专属编码器二次编码）
@@ -633,7 +688,7 @@ impl StreamingEngine {
                                         }
                                     }
                                 }
-                                frame_count += 1;
+                                window_encoded += 1;
                             }
                             Err(e) => log::error!("[VideoEncoder] {}", e),
                         }
@@ -672,6 +727,9 @@ impl StreamingEngine {
                                         consecutive_write_errors += 1;
                                         if consecutive_write_errors >= 8 {
                                             log::error!("[push] 连续写失败超阈值，主动终止推流");
+                                            *status.lock().unwrap() = StreamStatus::Failed(
+                                                "连续推流写失败超过阈值，已主动终止推流（链路可能已断开）".into(),
+                                            );
                                             running.store(false, Ordering::Relaxed);
                                         }
                                     }
@@ -706,16 +764,67 @@ impl StreamingEngine {
                 }
             }
 
-            // log stats
+            // log stats + 更新实时遥测快照（状态栏读取）
             let elapsed = last_stats.elapsed().as_secs_f64();
             if elapsed >= 2.0 {
+                let fps = window_encoded as f64 / elapsed;
+                let canvas_drop = window_expected.saturating_sub(window_encoded);
+                let prim_drop = canvas_drop + window_prim_err;
+                let sec_drop = canvas_drop + window_sec_err;
+                drop_primary_total += prim_drop;
+                drop_secondary_total += sec_drop;
+                encoded_total += window_encoded;
+                let prim_rate = if encoded_total + drop_primary_total > 0 {
+                    drop_primary_total as f64 / (encoded_total + drop_primary_total) as f64 * 100.0
+                } else {
+                    0.0
+                };
+                let sec_rate = if encoded_total + drop_secondary_total > 0 {
+                    drop_secondary_total as f64 / (encoded_total + drop_secondary_total) as f64 * 100.0
+                } else {
+                    0.0
+                };
                 log::info!(
-                    "[StreamingEngine] Video: {:.1}fps | Audio: {:.1}/s | Elapsed {}s",
-                    frame_count as f64 / elapsed,
+                    "[StreamingEngine] Video: {:.1}fps | Audio: {:.1}/s | 丢帧(主/备): {}/{} | Elapsed {}s",
+                    fps,
                     audio_packet_count as f64 / elapsed,
+                    drop_primary_total,
+                    drop_secondary_total,
                     start_time.elapsed().as_secs(),
                 );
-                frame_count = 0;
+                // 写入状态栏快照
+                let mut snap = StreamSnapshot::default();
+                snap.encoder = config.video_encoding.encoder.clone();
+                let mut streams = vec![StreamStat {
+                    name: "推流1".to_string(),
+                    fps,
+                    dropped_total: drop_primary_total,
+                    drop_rate: prim_rate,
+                    connected: true,
+                }];
+                if backup_connected {
+                    streams.push(StreamStat {
+                        name: "推流2".to_string(),
+                        fps,
+                        dropped_total: drop_secondary_total,
+                        drop_rate: sec_rate,
+                        connected: true,
+                    });
+                }
+                snap.streams = streams;
+                if rec_on {
+                    if let Some(r) = recording.as_ref() {
+                        snap.recording = Some(RecordingStat {
+                            bitrate_kbps: r.video_bitrate_kbps,
+                            format: r.target_format.clone(),
+                        });
+                    }
+                }
+                *stats.lock().unwrap() = snap;
+                window_expected = 0;
+                window_encoded = 0;
+                window_prim_err = 0;
+                window_sec_err = 0;
                 audio_packet_count = 0;
                 last_stats = Instant::now();
             }

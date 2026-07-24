@@ -23,7 +23,7 @@ use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
 #[cfg(feature = "live")]
-use crate::streaming::{RecordingParams, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
+use crate::streaming::{RecordingParams, StreamSnapshot, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
 use crate::streaming::mixer::AudioGainState;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -408,6 +408,30 @@ fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
                             }
                         }
                     }
+                    // 推流计时走字（状态栏 stream_dur）。
+                    match app.stream_start {
+                        Some(start) if app.is_streaming => {
+                            let secs = start.elapsed().as_secs();
+                            app.stream_dur = format!(
+                                "{:02}:{:02}:{:02}",
+                                secs / 3600,
+                                (secs % 3600) / 60,
+                                secs % 60
+                            );
+                        }
+                        _ => {
+                            if app.stream_dur != "00:00:00" {
+                                app.stream_dur = "00:00:00".into();
+                            }
+                        }
+                    }
+                    // 同步直播引擎实时遥测快照（状态栏渲染用）。
+                    #[cfg(feature = "live")]
+                    if let Some(st) = &app.live_stats {
+                        if let Ok(s) = st.lock() {
+                            app.live_snapshot = Some(s.clone());
+                        }
+                    }
                     cx.notify();
                 }
                 // ~2Hz 节流：持久化主窗口位置/尺寸（下次启动恢复，避免每次开在屏幕左上角）。
@@ -608,9 +632,14 @@ pub struct PcpushApp {
     messages: Vec<ChatMessage>, announcement: String,
     chat_input: Option<Entity<InputState>>,
     online: usize, msg_count: usize,
-    stream_n: usize, total_n: usize,
-    cpu: f64, mem: f64, fps_drop: u32,
+    cpu: f64, mem: f64,
     stream_dur: String, record_dur: String,
+    /// 推流开始时刻（用于状态栏 stream_dur 走字；None=未在推流）
+    stream_start: Option<std::time::Instant>,
+    /// 直播引擎实时遥测快照（引擎 Arc，供 1Hz 心跳读取；非 live 构建下恒为 None）
+    live_stats: Option<Arc<Mutex<StreamSnapshot>>>,
+    /// 状态栏渲染用的遥测克隆副本（每 1Hz 从 live_stats 同步）
+    live_snapshot: Option<StreamSnapshot>,
     /// 源面板「+」添加菜单是否展开
     src_menu_open: bool,
     /// 「+」点击处的屏幕坐标，用作浮层锚点
@@ -832,9 +861,12 @@ impl PcpushApp {
                 ChatMessage { id: "m3".into(), msg_type: MessageType::Chat, user: "观众002".into(), content: "画质清晰".into(), time: "12:32".into() },
             ],
             announcement: String::new(), chat_input: None,
-            online: 128, msg_count: 3, stream_n: 0, total_n: 2,
-            cpu: 0.0, mem: 0.0, fps_drop: 0,
+            online: 128, msg_count: 3,
+            cpu: 0.0, mem: 0.0,
             stream_dur: "00:00:00".into(), record_dur: "00:00:00".into(),
+            stream_start: None,
+            live_stats: None,
+            live_snapshot: None,
             src_menu_open: false,
             src_menu_pos: Point::default(),
             ctx_menu: None,
@@ -940,7 +972,10 @@ impl PcpushApp {
                     Some(cfg) => match StreamingEngine::start(cfg, self.live_canvas.clone(), self.audio_gain.clone(), Some(rec_params)) {
                         Ok(eng) => {
                             let st = eng.status.clone();
+                            let stats = eng.stats.clone();
                             self.stream_engine = Some(eng);
+                            self.stream_start = Some(std::time::Instant::now());
+                            self.live_stats = Some(stats);
                             self.notice = None;
                             log::info!("[toggle_stream] 推流已启动，等待服务器连接确认...");
                             // 后台轮询真实连接状态：连上则提示"已连接"，失败则回退按钮并提示原因。
@@ -1001,6 +1036,9 @@ impl PcpushApp {
             } else if let Some(mut eng) = self.stream_engine.take() {
                 eng.stop_and_join(std::time::Duration::from_secs(5));
                 log::info!("[toggle_stream] 推流已停止并回收线程");
+                self.stream_start = None;
+                self.live_stats = None;
+                self.live_snapshot = None;
                 // 停止直播时若录制在跑（托管于直播引擎），一并复位录制 UI 状态与计时；
                 // 并防御性停掉任何遗留的独立录制引擎（不应发生，但保证状态干净）。
                 self.is_recording = false;
@@ -1536,6 +1574,7 @@ impl PcpushApp {
     #[cfg(target_os = "windows")]
     fn sample_cpu(&mut self) {
         use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
         use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
         let mut _c = FILETIME::default();
         let mut _e = FILETIME::default();
@@ -1555,6 +1594,12 @@ impl PcpushApp {
                     }
                 }
                 self.cpu_last = Some((now_cpu, now));
+            }
+            // 进程自身内存占用（工作集，单位 MB）：firepush.exe 自身，非整机
+            let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
+                self.mem = pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
             }
         }
     }
@@ -2736,31 +2781,99 @@ fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
 
 // ════════════ STATUS BAR ════════════
 fn status_bar(app: &PcpushApp) -> impl IntoElement {
-    let sd = if app.is_streaming { rgb(0xef4444) } else { rgb(0x6b7280) };
-    let rd = if app.is_recording { rgb(0xef4444) } else { rgb(0x6b7280) };
-    let nd = if app.is_streaming { if app.fps_drop > 5 { rgb(0xf59e0b) } else { rgb(0x22c55e) } } else { rgb(0x6b7280) };
-    div().h(px(STATUSBAR_H)).flex().items_center().px(px(6.0)).gap(px(3.0)).flex_shrink_0()
+    let live = app.is_streaming;
+    // 健康直播用绿色；空闲/已停止用灰
+    let sd = if live { rgb(0x3ba55d) } else { rgb(0x6b7280) };
+    let status_text = if live {
+        "LIVE"
+    } else if app.is_recording {
+        "转码中"
+    } else {
+        "就绪"
+    };
+    let dur = if live {
+        app.stream_dur.clone()
+    } else if app.is_recording {
+        app.record_dur.clone()
+    } else {
+        String::new()
+    };
+
+    // 转码片段（仅录制激活时）：直播场景取引擎实时快照，仅转码场景取 UI 设置
+    let rec_seg: Option<(u32, String)> = if app.is_recording {
+        if let Some(snap) = app.live_snapshot.as_ref() {
+            if let Some(r) = &snap.recording {
+                Some((r.bitrate_kbps, r.format.clone()))
+            } else {
+                Some((app.rec_video_bitrate_kbps, app.rec_format.clone()))
+            }
+        } else {
+            Some((app.rec_video_bitrate_kbps, app.rec_format.clone()))
+        }
+    } else {
+        None
+    };
+
+    let sep = || {
+        div().text_color(rgba(0xffffff33))
+            .text_xs()
+            .child("|")
+    };
+
+    let mut bar = div()
+        .h(px(STATUSBAR_H))
+        .flex()
+        .items_center()
+        .px(px(6.0))
+        .gap(px(6.0))
+        .flex_shrink_0()
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(sd))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("推流:{}", app.stream_dur)))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rd))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("录制:{}", app.record_dur)))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("推流{}/{}", app.stream_n, app.total_n)))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
+        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(status_text.to_string()));
+    if !dur.is_empty() {
+        bar = bar
+            .child(sep())
+            .child(div().text_color(rgba(0xffffff8c)).text_sm().child(dur));
+    }
+
+    // 每路推流的实时帧率 / 丢帧总数 / 丢帧率（仅直播态）
+    if let Some(snap) = app.live_snapshot.as_ref() {
+        for s in &snap.streams {
+            let drop_color = if s.drop_rate > 10.0 {
+                rgb(0xed4245)
+            } else {
+                rgba(0xffffff8c)
+            };
+            bar = bar
+                .child(sep())
+                .child(
+                    div().text_color(rgba(0xffffff8c)).text_sm().child(format!(
+                        "{} 实时帧率 {:.0}fps",
+                        s.name, s.fps
+                    )),
+                )
+                .child(
+                    div().text_color(drop_color).text_sm().child(format!(
+                        "丢帧总数 {} 丢帧率 {:.0}%",
+                        s.dropped_total, s.drop_rate
+                    )),
+                );
+        }
+    }
+
+    // 转码片段
+    if let Some((br, fmt)) = rec_seg {
+        bar = bar
+            .child(sep())
+            .child(
+                div().text_color(rgba(0xffffff8c)).text_sm().child(format!("转码 {}kbps {}", br, fmt)),
+            );
+    }
+
+    // 进程自身 CPU / 内存
+    bar.child(sep())
         .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("CPU:{:.0}%", app.cpu)))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("丢帧:{}%", app.fps_drop)))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("内存:{:.0}%", app.mem)))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child("H.264"))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child("1920×1080"))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child("60fps"))
-        .child(div().text_color(rgba(0xffffff33)).text_xs().child("|"))
-        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(nd))
+        .child(sep())
+        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(format!("内存:{:.0}MB", app.mem)))
 }
 
 // ════════════ CHAT PANEL ════════════
