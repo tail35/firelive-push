@@ -1574,8 +1574,12 @@ impl PcpushApp {
     #[cfg(target_os = "windows")]
     fn sample_cpu(&mut self) {
         use windows::Win32::Foundation::FILETIME;
-        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+        };
+        use windows::Win32::System::Threading::{
+            GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, ALL_PROCESSOR_GROUPS,
+        };
         let mut _c = FILETIME::default();
         let mut _e = FILETIME::default();
         let mut k = FILETIME::default();
@@ -1586,20 +1590,28 @@ impl PcpushApp {
                 let ut = ((u.dwHighDateTime as i64) << 32) | u.dwLowDateTime as i64;
                 let now_cpu = kt + ut; // 单位 100ns
                 let now = std::time::Instant::now();
+                let num_cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS).max(1) as f64;
                 if let Some((prev_cpu, prev_t)) = self.cpu_last {
                     let dt_cpu = (now_cpu - prev_cpu) as f64 / 10_000_000.0;
                     let dt_wall = now.saturating_duration_since(prev_t).as_secs_f64();
                     if dt_wall > 0.05 {
-                        self.cpu = (dt_cpu / dt_wall * 100.0).clamp(0.0, 100.0);
+                        // 归一化到整机所有逻辑核心，使其与任务管理器「详细信息」CPU 列一致
+                        self.cpu = (dt_cpu / dt_wall * 100.0 / num_cores).clamp(0.0, 100.0);
                     }
                 }
                 self.cpu_last = Some((now_cpu, now));
             }
-            // 进程自身内存占用（工作集，单位 MB）：firepush.exe 自身，非整机
-            let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
-                self.mem = pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+            // 进程自身内存占用（专用工作集 PrivateWorkingSetSize，单位 MB）：与任务管理器「详细信息」内存列一致
+            let mut pmc = PROCESS_MEMORY_COUNTERS_EX2::default();
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+            if GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                pmc.cb,
+            )
+            .is_ok()
+            {
+                self.mem = pmc.PrivateWorkingSetSize as f64 / (1024.0 * 1024.0);
             }
         }
     }
