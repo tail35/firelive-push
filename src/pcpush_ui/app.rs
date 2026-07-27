@@ -2170,7 +2170,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
 fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>) -> Vec<AnyElement> {
     let mut v: Vec<AnyElement> = Vec::new();
     if srcs.is_empty() {
-        v.push(div().text_color(rgb(TEXT_MUTED)).text_xs().child("等待摄像头/D3D11 帧数据注入...").into_any_element());
+        // 空场景：零占位文字，预览区只显示深底。
         return v;
     }
     for s in srcs.iter().rev() {
@@ -2574,7 +2574,8 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
         .child(panel_header("源"))
         .child(div().flex_1().overflow_hidden().p(px(4.0))
             .children(if srcs.is_empty() {
-                vec![div().flex().items_center().justify_center().text_color(rgb(TEXT_MUTED)).text_xs().child("无源").into_any_element()]
+                // 空列表：零占位文字，保持空白面板。
+                Vec::new()
             } else {
                 let rename_ent = app.rename_ent.clone();
                 srcs.iter().map(|s| {
