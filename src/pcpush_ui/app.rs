@@ -11,7 +11,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, save_recording_settings, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
+use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, save_recording_settings, load_custom_push_urls, save_custom_push_urls, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -626,7 +626,7 @@ pub struct PcpushApp {
     pub is_streaming: bool, pub is_recording: bool,
     pub is_logged_in: bool, pub user_name: String,
     pub account: String, pub token: String,
-    pub active_room: Option<ActiveRoom>, pub push_urls: PushUrls, pub push_env: String,
+    pub active_room: Option<ActiveRoom>, pub push_urls: PushUrls, pub custom_push_urls: Vec<PushUrlEntry>, pub push_env: String,
     chat_tab: u8,
     scenes: Vec<PcpushScene>, active_scene_id: String, active_source_id: Option<String>,
     messages: Vec<ChatMessage>, announcement: String,
@@ -764,6 +764,8 @@ impl PcpushApp {
             ),
             None => (false, String::new(), String::new(), String::new(), None, PushUrls::default(), "production".into()),
         };
+        // 本地自定义推流地址（与登录态解耦，未登录也持久化）
+        let custom_push_urls = load_custom_push_urls();
         // 预览画布（合成器单图）实体：整条预览流水线只有一个，自驱 ~8fps 合成各视频源。
         let app_weak = cx.entity().downgrade();
         // 内联重命名：回车提交 / Esc 取消（仅当处于重命名态）。与「失焦提交」互补，
@@ -845,7 +847,7 @@ impl PcpushApp {
             is_streaming: false, is_recording: false,
             is_logged_in, user_name,
             account, token,
-            active_room, push_urls, push_env,
+            active_room, push_urls, custom_push_urls: custom_push_urls.clone(), push_env,
             chat_tab: 0,
             scenes: vec![
                 PcpushScene { id: "s1".into(), name: "场景 1".into(), sources: vec![
@@ -1059,10 +1061,25 @@ impl PcpushApp {
         cx.notify();
     }
 
+    /// 有效的推流地址 = 服务端系统地址 ∪ 本地自定义地址（去重）。
+    /// 显示与开播均应使用此合并结果，确保未登录添加的自定义地址可用、可见。
+    pub fn effective_push_urls(&self) -> PushUrls {
+        let mut v = self.push_urls.0.clone();
+        for c in &self.custom_push_urls {
+            if !v.iter().any(|e| e.url == c.url) {
+                let mut e = c.clone();
+                e.is_custom = true; // 合并时强制打标，兼容旧 custom_push_urls.json（缺省为 false）
+                v.push(e);
+            }
+        }
+        PushUrls(v)
+    }
+
     /// 由当前 push_urls 与输出分辨率构建引擎配置（live 专用）。
     #[cfg(feature = "live")]
     fn build_stream_config(&self) -> Option<StreamingConfig> {
-        let urls = &self.push_urls.0;
+        let eff = self.effective_push_urls();
+        let urls = &eff.0;
         if urls.is_empty() || urls[0].url.is_empty() {
             return None;
         }

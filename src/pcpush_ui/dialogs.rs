@@ -31,8 +31,8 @@ pub(crate) fn dialog_bounds(size: Size<Pixels>, cx: &mut App) -> WindowBounds {
     }
 }
 
-/// 保存会话时，从磁盘旧会话继承用户已拖拽的布局尺寸，
-/// 避免登录/选房/保存设置时把布局重置为默认值。
+/// 保存会话时，从磁盘旧会话继承全部本地偏好（布局/窗口/编码/录制），
+/// 仅替换传入的鉴权与推流地址，避免登录/选房/保存设置时把本地偏好重置为默认值。
 pub(crate) fn save_session_keep_layout(mut s: super::config::Session) {
     if let Some(old) = super::config::load_session() {
         s.right_width = old.right_width;
@@ -40,6 +40,42 @@ pub(crate) fn save_session_keep_layout(mut s: super::config::Session) {
         s.scene_w = old.scene_w;
         s.source_w = old.source_w;
         s.control_w = old.control_w;
+        s.win_x = old.win_x;
+        s.win_y = old.win_y;
+        s.win_w = old.win_w;
+        s.win_h = old.win_h;
+        s.out_w = old.out_w;
+        s.out_h = old.out_h;
+        s.stream_fps = old.stream_fps;
+        s.audio_mix_rate = old.audio_mix_rate;
+        s.audio_mix_channels = old.audio_mix_channels;
+        s.video_encoder = old.video_encoder;
+        s.rate_control = old.rate_control;
+        s.keyframe_interval = old.keyframe_interval;
+        s.cpu_preset = old.cpu_preset;
+        s.video_profile = old.video_profile;
+        s.video_tune = old.video_tune;
+        s.x264_options = old.x264_options;
+        s.audio_encoder = old.audio_encoder;
+        s.video_bitrate_kbps = old.video_bitrate_kbps;
+        s.audio_bitrate_kbps = old.audio_bitrate_kbps;
+        s.hw_preset = old.hw_preset;
+        s.hw_tune = old.hw_tune;
+        s.rec_format = old.rec_format;
+        s.rec_path = old.rec_path;
+        s.rec_enc_mode = old.rec_enc_mode;
+        s.rec_video_encoder = old.rec_video_encoder;
+        s.rec_rate_control = old.rec_rate_control;
+        s.rec_keyframe_interval = old.rec_keyframe_interval;
+        s.rec_cpu_preset = old.rec_cpu_preset;
+        s.rec_video_profile = old.rec_video_profile;
+        s.rec_video_tune = old.rec_video_tune;
+        s.rec_x264_options = old.rec_x264_options;
+        s.rec_audio_encoder = old.rec_audio_encoder;
+        s.rec_video_bitrate_kbps = old.rec_video_bitrate_kbps;
+        s.rec_audio_bitrate_kbps = old.rec_audio_bitrate_kbps;
+        s.rec_hw_preset = old.rec_hw_preset;
+        s.rec_hw_tune = old.rec_hw_tune;
     }
     super::config::save_session(&s);
 }
@@ -273,7 +309,7 @@ pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
     let ma = main_app.clone();
     cx.defer(move |cx| {
         let push_urls = ma
-            .update(cx, |app, _cx| app.push_urls.clone())
+            .update(cx, |app, _cx| app.effective_push_urls())
             .unwrap_or_default();
         let ma2 = ma.clone();
         let wb = dialog_bounds(Size { width: px(660.0), height: px(520.0) }, cx);
@@ -549,7 +585,7 @@ fn account_history_overlay(win: &LoginWindow, cm: &CtxMenuState, cx: &mut Contex
             .child(
                 div().id("login-history-menu").occlude()
                     .on_mouse_down_out(cx.listener(|v, _e, _w, cx| { v.account_menu = None; cx.notify(); }))
-                    .min_w(px(220.0)).popover_style(cx).p_1().rounded_sm().text_color(rgb(TEXT_SECONDARY))
+                    .min_w(px(220.0)).popover_style(cx).p_1().rounded_sm().text_color(rgb(0x000000))
                     .children(win.history.iter().map(|c| {
                         let acc = c.account.clone();
                         let pwd = c.password.clone();
@@ -1183,7 +1219,7 @@ impl SettingsWindow {
                 url: e.url.clone(),
                 url_input: None,
                 provider: e.provider.clone(),
-                is_custom: false,
+                is_custom: e.is_custom,
             }
         }).collect();
         let mut this = Self {
@@ -1233,20 +1269,25 @@ impl SettingsWindow {
     fn sync_streams(&mut self, cx: &mut Context<Self>) {
         let live = match &self.main_app {
             Some(ma) => match ma.upgrade() {
-                Some(e) => e.read(cx).push_urls.clone(),
+                Some(e) => e.read(cx).effective_push_urls(),
                 None => return,
             },
             None => return,
         };
+        // 保留本次编辑会话中新增/修改、但尚未来得及落盘的自定义项（避免 app 通知触发 sync 时丢失）
         let custom: Vec<StreamItem> = self.streams.iter().filter(|s| s.is_custom).cloned().collect();
         let mut streams: Vec<StreamItem> = Vec::new();
         for (i, e) in live.0.iter().enumerate() {
-            // 找已存在的同名 provider 项；若其输入框当前值与基线 url 不同，说明用户改过 → 保留用户值
-            let existing = self.streams.iter()
-                .find(|s| !s.is_custom && s.provider == e.provider && s.url_input.is_some());
+            // 系统地址按 provider 匹配；自定义地址按 url 匹配（其 provider 往往为空）。
+            // 命中已存在输入框 → 保留输入框实体，避免重建导致光标/滚动位置被重置。
+            let existing = self.streams.iter().find(|s| {
+                if e.is_custom {
+                    s.is_custom && s.url == e.url && s.url_input.is_some()
+                } else {
+                    !s.is_custom && s.provider == e.provider && s.url_input.is_some()
+                }
+            });
             let (url, url_input) = if let Some(ex) = existing {
-                // 始终保留已存在的输入框实体，避免重建导致光标/滚动位置被重置，
-                // 让用户能稳定用 End 键 / 鼠标拖动查看完整推流地址
                 (e.url.clone(), ex.url_input.clone())
             } else {
                 (e.url.clone(), None)
@@ -1257,10 +1298,15 @@ impl SettingsWindow {
                 url,
                 url_input,
                 provider: e.provider.clone(),
-                is_custom: false,
+                is_custom: e.is_custom,
             });
         }
-        streams.extend(custom);
+        // 仅追加尚未出现在 live 中的自定义项，避免与上面主循环重建出的自定义项重复
+        for c in custom {
+            if !live.0.iter().any(|e| e.url == c.url) {
+                streams.push(c);
+            }
+        }
         self.streams = streams;
     }
 
@@ -1322,18 +1368,21 @@ impl SettingsWindow {
         let rec_hw_tune = self.rec_hw_tune.read(cx).selected_value().copied().unwrap_or("hq").to_string();
         let _lang = self.language.read(cx).selected_value().copied();
 
-        // 读取推流地址（按 streams 顺序重建，自定义地址不持久化）并写回主应用 + 持久化
-        let mut entries: Vec<PushUrlEntry> = Vec::new();
+        // 读取推流地址：系统地址（服务端下发/可编辑）写回 login.json，
+        // 自定义地址（用户添加）独立持久化到 custom_push_urls.json，与登录态完全解耦。
+        let mut system_entries: Vec<PushUrlEntry> = Vec::new();
+        let mut custom_entries: Vec<PushUrlEntry> = Vec::new();
         for s in &self.streams {
-            if s.is_custom {
-                continue;
-            }
             let v = if let Some(ent) = &s.url_input {
                 ent.read(cx).value().to_string()
             } else {
                 s.url.clone()
             };
-            entries.push(PushUrlEntry { provider: s.provider.clone(), url: v });
+            if s.is_custom {
+                custom_entries.push(PushUrlEntry { provider: s.provider.clone(), url: v, is_custom: true });
+            } else {
+                system_entries.push(PushUrlEntry { provider: s.provider.clone(), url: v, is_custom: false });
+            }
         }
         if let Some(app) = &self.main_app {
             let info = app.update(cx, |a, _cx| (
@@ -1344,8 +1393,12 @@ impl SettingsWindow {
                 a.push_env.clone(),
             )).ok();
             if let Some((account, token, room_id, room_name, env)) = info {
-                let push = PushUrls(entries);
-                app.update(cx, |a, _cx| { a.push_urls = push.clone(); }).ok();
+                let push = PushUrls(system_entries);
+                app.update(cx, |a, _cx| {
+                    a.push_urls = push.clone();
+                    a.custom_push_urls = custom_entries.clone();
+                }).ok();
+                super::config::save_custom_push_urls(&custom_entries);
                 save_session_keep_layout(super::config::Session {
                     account, token, status: true,
                     room_id, room_name, env,

@@ -4,7 +4,7 @@ use serde_json::Value;
 use base64::Engine;
 use std::path::PathBuf;
 
-use super::types::PushUrls;
+use super::types::{PushUrls, PushUrlEntry};
 
 /// 后端默认基址（当 exe 目录没有 firepush.toml 时回退）
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:5630/api/v1";
@@ -167,6 +167,197 @@ impl Default for Session {
     }
 }
 
+/// 登录态（持久化到 appdata/firepush/config/login.json）
+/// 仅含鉴权信息 + 服务端推流地址快照（离线启动回退用）。
+/// 与本地偏好（Prefs）、自定义推流地址（custom_push_urls.json）三者分离存储。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct LoginSession {
+    #[serde(default)] pub account: String,
+    #[serde(default)] pub token: String,
+    #[serde(default)] pub status: bool,
+    #[serde(default)] pub room_id: i64,
+    #[serde(default)] pub room_name: String,
+    #[serde(default)] pub env: String,
+    #[serde(default)] pub push_urls: PushUrls,
+}
+
+/// 本地偏好（持久化到 appdata/firepush/config/prefs.json）
+/// 布局尺寸、窗口几何、视频/音频输出、推流编码、录制设置——
+/// 机器相关、账号无关，与登录态解耦（换账号不丢布局/编码设置）。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Prefs {
+    #[serde(default = "def_right_width")] pub right_width: f32,
+    #[serde(default = "def_bottom_height")] pub bottom_height: f32,
+    #[serde(default = "def_scene_w")] pub scene_w: f32,
+    #[serde(default = "def_source_w")] pub source_w: f32,
+    #[serde(default = "def_control_w")] pub control_w: f32,
+    #[serde(default)] pub win_x: f64,
+    #[serde(default)] pub win_y: f64,
+    #[serde(default)] pub win_w: f64,
+    #[serde(default)] pub win_h: f64,
+    #[serde(default = "def_out_w")] pub out_w: u32,
+    #[serde(default = "def_out_h")] pub out_h: u32,
+    #[serde(default = "def_stream_fps")] pub stream_fps: u32,
+    #[serde(default = "def_audio_mix_rate")] pub audio_mix_rate: u32,
+    #[serde(default = "def_audio_mix_channels")] pub audio_mix_channels: u16,
+    #[serde(default = "def_video_encoder")] pub video_encoder: String,
+    #[serde(default = "def_rate_control")] pub rate_control: String,
+    #[serde(default = "def_keyframe_interval")] pub keyframe_interval: u32,
+    #[serde(default = "def_cpu_preset")] pub cpu_preset: String,
+    #[serde(default = "def_video_profile")] pub video_profile: String,
+    #[serde(default = "def_video_tune")] pub video_tune: String,
+    #[serde(default = "def_x264_options")] pub x264_options: String,
+    #[serde(default = "def_audio_encoder")] pub audio_encoder: String,
+    #[serde(default = "def_video_bitrate")] pub video_bitrate_kbps: u32,
+    #[serde(default = "def_audio_bitrate")] pub audio_bitrate_kbps: u32,
+    #[serde(default = "def_hw_preset")] pub hw_preset: String,
+    #[serde(default = "def_hw_tune")] pub hw_tune: String,
+    #[serde(default = "def_rec_format")] pub rec_format: String,
+    #[serde(default = "def_rec_path")] pub rec_path: String,
+    #[serde(default = "def_rec_enc_mode")] pub rec_enc_mode: String,
+    #[serde(default = "def_video_encoder")] pub rec_video_encoder: String,
+    #[serde(default = "def_rate_control")] pub rec_rate_control: String,
+    #[serde(default = "def_keyframe_interval")] pub rec_keyframe_interval: u32,
+    #[serde(default = "def_cpu_preset")] pub rec_cpu_preset: String,
+    #[serde(default = "def_video_profile")] pub rec_video_profile: String,
+    #[serde(default = "def_video_tune")] pub rec_video_tune: String,
+    #[serde(default = "def_x264_options")] pub rec_x264_options: String,
+    #[serde(default = "def_audio_encoder")] pub rec_audio_encoder: String,
+    #[serde(default = "def_video_bitrate")] pub rec_video_bitrate_kbps: u32,
+    #[serde(default = "def_audio_bitrate")] pub rec_audio_bitrate_kbps: u32,
+    #[serde(default = "def_hw_preset")] pub rec_hw_preset: String,
+    #[serde(default = "def_hw_tune")] pub rec_hw_tune: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            right_width: def_right_width(),
+            bottom_height: def_bottom_height(),
+            scene_w: def_scene_w(),
+            source_w: def_source_w(),
+            control_w: def_control_w(),
+            win_x: 0.0, win_y: 0.0, win_w: 0.0, win_h: 0.0,
+            out_w: def_out_w(), out_h: def_out_h(), stream_fps: def_stream_fps(),
+            audio_mix_rate: def_audio_mix_rate(), audio_mix_channels: def_audio_mix_channels(),
+            video_encoder: def_video_encoder(), rate_control: def_rate_control(),
+            keyframe_interval: def_keyframe_interval(), cpu_preset: def_cpu_preset(),
+            video_profile: def_video_profile(), video_tune: def_video_tune(),
+            x264_options: def_x264_options(), audio_encoder: def_audio_encoder(),
+            video_bitrate_kbps: def_video_bitrate(), audio_bitrate_kbps: def_audio_bitrate(),
+            hw_preset: def_hw_preset(), hw_tune: def_hw_tune(),
+            rec_format: def_rec_format(), rec_path: def_rec_path(), rec_enc_mode: def_rec_enc_mode(),
+            rec_video_encoder: def_video_encoder(), rec_rate_control: def_rate_control(),
+            rec_keyframe_interval: def_keyframe_interval(), rec_cpu_preset: def_cpu_preset(),
+            rec_video_profile: def_video_profile(), rec_video_tune: def_video_tune(),
+            rec_x264_options: def_x264_options(), rec_audio_encoder: def_audio_encoder(),
+            rec_video_bitrate_kbps: def_video_bitrate(), rec_audio_bitrate_kbps: def_audio_bitrate(),
+            rec_hw_preset: def_hw_preset(), rec_hw_tune: def_hw_tune(),
+        }
+    }
+}
+
+/// 由 LoginSession + Prefs 还原内存中的合并 Session。
+fn session_from(ls: LoginSession, pf: Prefs) -> Session {
+    Session {
+        account: ls.account,
+        token: ls.token,
+        status: ls.status,
+        room_id: ls.room_id,
+        room_name: ls.room_name,
+        env: ls.env,
+        push_urls: ls.push_urls,
+        right_width: pf.right_width,
+        bottom_height: pf.bottom_height,
+        scene_w: pf.scene_w,
+        source_w: pf.source_w,
+        control_w: pf.control_w,
+        win_x: pf.win_x,
+        win_y: pf.win_y,
+        win_w: pf.win_w,
+        win_h: pf.win_h,
+        out_w: pf.out_w,
+        out_h: pf.out_h,
+        stream_fps: pf.stream_fps,
+        audio_mix_rate: pf.audio_mix_rate,
+        audio_mix_channels: pf.audio_mix_channels,
+        video_encoder: pf.video_encoder,
+        rate_control: pf.rate_control,
+        keyframe_interval: pf.keyframe_interval,
+        cpu_preset: pf.cpu_preset,
+        video_profile: pf.video_profile,
+        video_tune: pf.video_tune,
+        x264_options: pf.x264_options,
+        audio_encoder: pf.audio_encoder,
+        video_bitrate_kbps: pf.video_bitrate_kbps,
+        audio_bitrate_kbps: pf.audio_bitrate_kbps,
+        hw_preset: pf.hw_preset,
+        hw_tune: pf.hw_tune,
+        rec_format: pf.rec_format,
+        rec_path: pf.rec_path,
+        rec_enc_mode: pf.rec_enc_mode,
+        rec_video_encoder: pf.rec_video_encoder,
+        rec_rate_control: pf.rec_rate_control,
+        rec_keyframe_interval: pf.rec_keyframe_interval,
+        rec_cpu_preset: pf.rec_cpu_preset,
+        rec_video_profile: pf.rec_video_profile,
+        rec_video_tune: pf.rec_video_tune,
+        rec_x264_options: pf.rec_x264_options,
+        rec_audio_encoder: pf.rec_audio_encoder,
+        rec_video_bitrate_kbps: pf.rec_video_bitrate_kbps,
+        rec_audio_bitrate_kbps: pf.rec_audio_bitrate_kbps,
+        rec_hw_preset: pf.rec_hw_preset,
+        rec_hw_tune: pf.rec_hw_tune,
+    }
+}
+
+/// 从内存 Session 抽取本地偏好部分（用于写 prefs.json）。
+fn prefs_from(s: &Session) -> Prefs {
+    Prefs {
+        right_width: s.right_width,
+        bottom_height: s.bottom_height,
+        scene_w: s.scene_w,
+        source_w: s.source_w,
+        control_w: s.control_w,
+        win_x: s.win_x,
+        win_y: s.win_y,
+        win_w: s.win_w,
+        win_h: s.win_h,
+        out_w: s.out_w,
+        out_h: s.out_h,
+        stream_fps: s.stream_fps,
+        audio_mix_rate: s.audio_mix_rate,
+        audio_mix_channels: s.audio_mix_channels,
+        video_encoder: s.video_encoder.clone(),
+        rate_control: s.rate_control.clone(),
+        keyframe_interval: s.keyframe_interval,
+        cpu_preset: s.cpu_preset.clone(),
+        video_profile: s.video_profile.clone(),
+        video_tune: s.video_tune.clone(),
+        x264_options: s.x264_options.clone(),
+        audio_encoder: s.audio_encoder.clone(),
+        video_bitrate_kbps: s.video_bitrate_kbps,
+        audio_bitrate_kbps: s.audio_bitrate_kbps,
+        hw_preset: s.hw_preset.clone(),
+        hw_tune: s.hw_tune.clone(),
+        rec_format: s.rec_format.clone(),
+        rec_path: s.rec_path.clone(),
+        rec_enc_mode: s.rec_enc_mode.clone(),
+        rec_video_encoder: s.rec_video_encoder.clone(),
+        rec_rate_control: s.rec_rate_control.clone(),
+        rec_keyframe_interval: s.rec_keyframe_interval,
+        rec_cpu_preset: s.rec_cpu_preset.clone(),
+        rec_video_profile: s.rec_video_profile.clone(),
+        rec_video_tune: s.rec_video_tune.clone(),
+        rec_x264_options: s.rec_x264_options.clone(),
+        rec_audio_encoder: s.rec_audio_encoder.clone(),
+        rec_video_bitrate_kbps: s.rec_video_bitrate_kbps,
+        rec_audio_bitrate_kbps: s.rec_audio_bitrate_kbps,
+        rec_hw_preset: s.rec_hw_preset.clone(),
+        rec_hw_tune: s.rec_hw_tune.clone(),
+    }
+}
+
 /// 本地解码 JWT 的 `exp` 字段，判断 token 是否已过期。
 /// 解码 / 解析失败一律视为已过期（安全侧），由调用方弹框提示用户重新登录。
 pub fn token_is_expired(token: &str) -> bool {
@@ -278,42 +469,126 @@ pub fn encoders_cache_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("encoders_cache.json"))
 }
 
-/// 启动时读取上次保存的会话（自动恢复登录态）
+/// 启动时读取上次保存的会话（自动恢复登录态）。
+///
+/// 存储布局（自 v 起）：
+/// - login.json   → LoginSession（鉴权 + 服务端推流地址快照）
+/// - prefs.json   → Prefs（本地偏好：布局/窗口/编码/录制）
+/// - custom_push_urls.json → 用户自定义推流地址（与登录态解耦）
+///
+/// 兼容旧版：若 login.json 仍是完整 Session（含 right_width 等本地偏好字段），
+/// 则在读取时自动拆分为新格式并落盘，之后按新格式加载。
 pub fn load_session() -> Option<Session> {
     let dir = config_dir()?;
     let p = dir.join("login.json");
     let s = std::fs::read_to_string(&p).ok()?;
-    serde_json::from_str::<Session>(&s).ok()
+    // 旧格式（含 right_width）→ 迁移为 login.json + prefs.json
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+        if v.get("right_width").is_some() {
+            if let Ok(old) = serde_json::from_str::<Session>(&s) {
+                save_session(&old); // 拆分成新格式落盘
+                return Some(old);
+            }
+        }
+    }
+    // 新格式：login.json = LoginSession
+    if let Ok(ls) = serde_json::from_str::<LoginSession>(&s) {
+        return Some(session_from(ls, load_prefs()));
+    }
+    None
 }
 
-/// 写出会话到 appdata/firepush/config/login.json
+/// 写出会话：login.json（鉴权+系统推流地址）+ prefs.json（本地偏好）。
+/// 自定义推流地址走独立的 custom_push_urls.json，不在此处。
 pub fn save_session(s: &Session) {
     if let Some(dir) = config_dir() {
         let _ = std::fs::create_dir_all(&dir);
-        if let Ok(s) = serde_json::to_string_pretty(s) {
-            let _ = std::fs::write(dir.join("login.json"), s);
+        let ls = LoginSession {
+            account: s.account.clone(),
+            token: s.token.clone(),
+            status: s.status,
+            room_id: s.room_id,
+            room_name: s.room_name.clone(),
+            env: s.env.clone(),
+            push_urls: s.push_urls.clone(),
+        };
+        if let Ok(t) = serde_json::to_string_pretty(&ls) {
+            let _ = std::fs::write(dir.join("login.json"), t);
+        }
+        let pf = prefs_from(s);
+        if let Ok(t) = serde_json::to_string_pretty(&pf) {
+            let _ = std::fs::write(dir.join("prefs.json"), t);
+        }
+    }
+}
+
+// ── 本地偏好（prefs.json）读写 ──
+
+fn load_prefs() -> Prefs {
+    if let Some(dir) = config_dir() {
+        let p = dir.join("prefs.json");
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(pf) = serde_json::from_str::<Prefs>(&s) {
+                return pf;
+            }
+        }
+    }
+    Prefs::default()
+}
+
+fn save_prefs(pf: &Prefs) {
+    if let Some(dir) = config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(t) = serde_json::to_string_pretty(pf) {
+            let _ = std::fs::write(dir.join("prefs.json"), t);
+        }
+    }
+}
+
+// ── 自定义推流地址（custom_push_urls.json）读写 ──
+// 与登录态/服务端地址完全解耦：未登录也能持久化，服务端刷新也不会被冲掉。
+
+/// 读取本地自定义推流地址（无则返回空）。
+pub fn load_custom_push_urls() -> Vec<PushUrlEntry> {
+    if let Some(dir) = config_dir() {
+        let p = dir.join("custom_push_urls.json");
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<Vec<PushUrlEntry>>(&s) {
+                return v;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// 写出本地自定义推流地址（整体覆盖）。
+pub fn save_custom_push_urls(urls: &[PushUrlEntry]) {
+    if let Some(dir) = config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(t) = serde_json::to_string_pretty(urls) {
+            let _ = std::fs::write(dir.join("custom_push_urls.json"), t);
         }
     }
 }
 
 /// 持久化主窗口位置/尺寸（下次启动恢复）。坐标为屏幕像素（f64）。
 pub fn save_window_geom(x: f64, y: f64, w: f64, h: f64) {
-    let mut s = load_session().unwrap_or_default();
-    s.win_x = x; s.win_y = y; s.win_w = w; s.win_h = h;
-    save_session(&s);
+    let mut pf = load_prefs();
+    pf.win_x = x; pf.win_y = y; pf.win_w = w; pf.win_h = h;
+    save_prefs(&pf);
 }
 
 /// 持久化视频/音频输出设置（画布分辨率、帧率、混音采样率/声道）。
 /// 与 `save_session` 不同：只更新这 6 个字段，保留会话其它信息
 /// （登录态、推流地址、窗口几何等），避免覆盖登录凭据。
 pub fn save_output_audio(w: u32, h: u32, fps: u32, rate: u32, channels: u16) {
-    let mut s = load_session().unwrap_or_default();
-    s.out_w = w;
-    s.out_h = h;
-    s.stream_fps = fps;
-    s.audio_mix_rate = rate;
-    s.audio_mix_channels = channels;
-    save_session(&s);
+    let mut pf = load_prefs();
+    pf.out_w = w;
+    pf.out_h = h;
+    pf.stream_fps = fps;
+    pf.audio_mix_rate = rate;
+    pf.audio_mix_channels = channels;
+    save_prefs(&pf);
 }
 
 /// 持久化推流编码参数（视频编码参数 / 音频编码设置；下次开播生效）。
@@ -333,20 +608,20 @@ pub fn save_encoding_settings(
     hw_preset: &str,
     hw_tune: &str,
 ) {
-    let mut s = load_session().unwrap_or_default();
-    s.video_encoder = video_encoder.to_string();
-    s.rate_control = rate_control.to_string();
-    s.keyframe_interval = keyframe_interval;
-    s.cpu_preset = cpu_preset.to_string();
-    s.video_profile = video_profile.to_string();
-    s.video_tune = video_tune.to_string();
-    s.x264_options = x264_options.to_string();
-    s.audio_encoder = audio_encoder.to_string();
-    s.video_bitrate_kbps = video_bitrate_kbps;
-    s.audio_bitrate_kbps = audio_bitrate_kbps;
-    s.hw_preset = hw_preset.to_string();
-    s.hw_tune = hw_tune.to_string();
-    save_session(&s);
+    let mut pf = load_prefs();
+    pf.video_encoder = video_encoder.to_string();
+    pf.rate_control = rate_control.to_string();
+    pf.keyframe_interval = keyframe_interval;
+    pf.cpu_preset = cpu_preset.to_string();
+    pf.video_profile = video_profile.to_string();
+    pf.video_tune = video_tune.to_string();
+    pf.x264_options = x264_options.to_string();
+    pf.audio_encoder = audio_encoder.to_string();
+    pf.video_bitrate_kbps = video_bitrate_kbps;
+    pf.audio_bitrate_kbps = audio_bitrate_kbps;
+    pf.hw_preset = hw_preset.to_string();
+    pf.hw_tune = hw_tune.to_string();
+    save_prefs(&pf);
 }
 
 /// 持久化录制设置（录制参数 / 视频编码参数 / 音频编码参数；下次录制生效）。
@@ -369,23 +644,23 @@ pub fn save_recording_settings(
     rec_hw_preset: &str,
     rec_hw_tune: &str,
 ) {
-    let mut s = load_session().unwrap_or_default();
-    s.rec_format = rec_format.to_string();
-    s.rec_path = rec_path.to_string();
-    s.rec_enc_mode = rec_enc_mode.to_string();
-    s.rec_video_encoder = rec_video_encoder.to_string();
-    s.rec_rate_control = rec_rate_control.to_string();
-    s.rec_keyframe_interval = rec_keyframe_interval;
-    s.rec_cpu_preset = rec_cpu_preset.to_string();
-    s.rec_video_profile = rec_video_profile.to_string();
-    s.rec_video_tune = rec_video_tune.to_string();
-    s.rec_x264_options = rec_x264_options.to_string();
-    s.rec_audio_encoder = rec_audio_encoder.to_string();
-    s.rec_video_bitrate_kbps = rec_video_bitrate_kbps;
-    s.rec_audio_bitrate_kbps = rec_audio_bitrate_kbps;
-    s.rec_hw_preset = rec_hw_preset.to_string();
-    s.rec_hw_tune = rec_hw_tune.to_string();
-    save_session(&s);
+    let mut pf = load_prefs();
+    pf.rec_format = rec_format.to_string();
+    pf.rec_path = rec_path.to_string();
+    pf.rec_enc_mode = rec_enc_mode.to_string();
+    pf.rec_video_encoder = rec_video_encoder.to_string();
+    pf.rec_rate_control = rec_rate_control.to_string();
+    pf.rec_keyframe_interval = rec_keyframe_interval;
+    pf.rec_cpu_preset = rec_cpu_preset.to_string();
+    pf.rec_video_profile = rec_video_profile.to_string();
+    pf.rec_video_tune = rec_video_tune.to_string();
+    pf.rec_x264_options = rec_x264_options.to_string();
+    pf.rec_audio_encoder = rec_audio_encoder.to_string();
+    pf.rec_video_bitrate_kbps = rec_video_bitrate_kbps;
+    pf.rec_audio_bitrate_kbps = rec_audio_bitrate_kbps;
+    pf.rec_hw_preset = rec_hw_preset.to_string();
+    pf.rec_hw_tune = rec_hw_tune.to_string();
+    save_prefs(&pf);
 }
 
 // ── 登录凭据历史（本地加密存储，仅本机，避免明文落盘）──

@@ -368,10 +368,13 @@ pub struct LiveRoomUrls {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PushUrls(pub Vec<PushUrlEntry>);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PushUrlEntry {
     pub provider: String,
     pub url: String,
+    /// 是否为用户本地自定义地址（与登录态解耦）。旧 JSON 缺少该字段时反序列化为 false。
+    #[serde(default)]
+    pub is_custom: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
