@@ -289,7 +289,16 @@ impl ScreenPreview {
 /// - 单次遍历完成采样 + alpha=255 兜底（windows-capture 的 D3D 帧 alpha 可能为 0 → 黑屏）。
 /// - 整张图只上传 GPU **1 次**，预览区只重绘这一块，主界面其余部分因 GPUI 保留模式缓存复用而零重绘。
 ///   这正是 OBS 预览低功耗的核心：N 路视频 → 1 张图 → 1 次上传/帧（此前是 N 路各自上传）。
-pub fn composite_preview(app: &PcpushApp) -> Option<Arc<RenderImage>> {
+
+impl PcpushApp {
+    /// 场景结构发生变化时调用：递增版本号，使预览合成器在「结构变化」时也重合成。
+    /// 集中在此一处自增，避免散落 `scene_rev = ...` 导致漏置脏（回归风险）。
+    fn bump_scene_rev(&mut self) {
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+}
+
+pub fn composite_preview(app: &mut PcpushApp) -> Option<Arc<RenderImage>> {
     let scene = app.scenes.iter().find(|sc| sc.id == app.active_scene_id)?;
     // 收集视频源（含布局），并消费 updated 标志探测是否有新帧
     let mut video_srcs: Vec<(Arc<Mutex<Option<Arc<VideoFrame>>>>, f32, f32, f32, f32)> = Vec::new();
@@ -311,51 +320,80 @@ pub fn composite_preview(app: &PcpushApp) -> Option<Arc<RenderImage>> {
         if updated.swap(false, AOrdering::Relaxed) { any_updated = true; }
         video_srcs.push((latest, s.x, s.y, s.width as f32, s.height as f32));
     }
-    if !any_updated { return None; } // 无新帧 → 不重绘、不重上传，省 CPU
+    // 空场景（删空源 / 全部隐藏）：标记 empty 且不合成、不渲染，让预览区显示深底。
+    let empty = video_srcs.is_empty();
+    app.last_composite_empty = empty;
+    // 仅当「场景结构有变化」或「有源且有新帧」时才重合成；否则省 CPU 不重绘。
+    if app.scene_rev == app.last_composite_rev && !any_updated {
+        return None;
+    }
+    if empty {
+        app.last_composite_rev = app.scene_rev;
+        return None;
+    }
 
     // 输出尺寸固定为推流输出分辨率：预览与推流共用同一张画布（所见即所推，OBS 式单次合成）。
     let W = app.stream_out_w.max(1);
     let H = app.stream_out_h.max(1);
-    let mut buf: Vec<u8> = vec![0u8; (W * H * 4) as usize];
-    for px in buf.chunks_mut(4) { px[3] = 255; } // 不透明黑底
-
-    // 自底向上合成（场景源顺序 index 大者在上层）
-    for (latest, x, y, w, h) in video_srcs.iter().rev() {
-        let Some(vf) = latest.lock().ok().and_then(|g| g.clone()) else { continue };
-        let (sw, sh) = (vf.width as i32, vf.height as i32);
-        if sw <= 0 || sh <= 0 || vf.data.len() < (sw * sh * 4) as usize { continue; }
-        let bx = (x / 1920.0 * W as f32).round().clamp(0.0, W as f32) as i32;
-        let by = (y / 1080.0 * H as f32).round().clamp(0.0, H as f32) as i32;
-        let bw = (w / 1920.0 * W as f32).round().clamp(1.0, W as f32) as i32;
-        let bh = (h / 1080.0 * H as f32).round().clamp(1.0, H as f32) as i32;
-        let x0 = bx.max(0);
-        let y0 = by.max(0);
-        let x1 = (bx + bw).min(W as i32);
-        let y1 = (by + bh).min(H as i32);
-        for ty in y0..y1 {
-            let sy = ((ty - by) as f32 / bh as f32 * sh as f32)
-                .clamp(0.0, (sh - 1) as f32) as i32;
-            let src_row = (sy * sw) as usize;
-            let dst_row = (ty * W as i32) as usize;
-            for tx in x0..x1 {
-                let sx = ((tx - bx) as f32 / bw as f32 * sw as f32)
-                    .clamp(0.0, (sw - 1) as f32) as i32;
-                let si = ((src_row + sx as usize) * 4) as usize;
-                let di = ((dst_row + tx as usize) * 4) as usize;
-                buf[di] = vf.data[si];
-                buf[di + 1] = vf.data[si + 1];
-                buf[di + 2] = vf.data[si + 2];
-                buf[di + 3] = 255;
+    // 复用合成缓冲：尺寸变化才重新分配；否则原地清黑（仅 rgb，alpha 保持 255），
+    // 避免每帧 `vec![0u8; W*H*4]` 反复申请/释放 ~3.6MB 大块，降低内存碎片与分配抖动。
+    let canvas_bgra: Vec<u8> = {
+        // 占位尺寸用 (0,0)，确保首次（或尺寸变化）进入时 buf.0 != W，
+        // 必然走重新分配分支；否则若占位即 (W,H)，首次会误判尺寸已匹配、
+        // 跳过分配而 buf.2 仍为空 Vec，合成时越界 panic → 启动闪退。
+        let buf = app.composite_buf.get_or_insert_with(|| (0u32, 0u32, Vec::new()));
+        if buf.0 != W || buf.1 != H {
+            buf.0 = W; buf.1 = H;
+            buf.2 = vec![0u8; (W * H * 4) as usize];
+            for px in buf.2.chunks_mut(4) { px[3] = 255; } // 初始化不透明黑底
+        } else {
+            // 原地清黑：仅清零 rgb，保留 alpha=255（避免重复全量零初始化 + 置 alpha）。
+            let mut i = 0;
+            let n = buf.2.len();
+            while i < n {
+                buf.2[i] = 0; buf.2[i + 1] = 0; buf.2[i + 2] = 0;
+                i += 4;
             }
         }
-    }
-    let canvas_bgra = buf.clone();
-    let img = match ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(W, H, buf) {
+        // 自底向上合成（场景源顺序 index 大者在上层）
+        for (latest, x, y, w, h) in video_srcs.iter().rev() {
+            let Some(vf) = latest.lock().ok().and_then(|g| g.clone()) else { continue };
+            let (sw, sh) = (vf.width as i32, vf.height as i32);
+            if sw <= 0 || sh <= 0 || vf.data.len() < (sw * sh * 4) as usize { continue; }
+            let bx = (x / 1920.0 * W as f32).round().clamp(0.0, W as f32) as i32;
+            let by = (y / 1080.0 * H as f32).round().clamp(0.0, H as f32) as i32;
+            let bw = (w / 1920.0 * W as f32).round().clamp(1.0, W as f32) as i32;
+            let bh = (h / 1080.0 * H as f32).round().clamp(1.0, H as f32) as i32;
+            let x0 = bx.max(0);
+            let y0 = by.max(0);
+            let x1 = (bx + bw).min(W as i32);
+            let y1 = (by + bh).min(H as i32);
+            for ty in y0..y1 {
+                let sy = ((ty - by) as f32 / bh as f32 * sh as f32)
+                    .clamp(0.0, (sh - 1) as f32) as i32;
+                let src_row = (sy * sw) as usize;
+                let dst_row = (ty * W as i32) as usize;
+                for tx in x0..x1 {
+                    let sx = ((tx - bx) as f32 / bw as f32 * sw as f32)
+                        .clamp(0.0, (sw - 1) as f32) as i32;
+                    let si = ((src_row + sx as usize) * 4) as usize;
+                    let di = ((dst_row + tx as usize) * 4) as usize;
+                    buf.2[di] = vf.data[si];
+                    buf.2[di + 1] = vf.data[si + 1];
+                    buf.2[di + 2] = vf.data[si + 2];
+                    buf.2[di + 3] = 255;
+                }
+            }
+            }
+        buf.2.clone()
+    };
+    let img = match ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(W, H, canvas_bgra) {
         Some(img) => img,
         None => return None,
     };
     // 发布到共享画布：推流引擎读取这张图编码（OBS 式单次合成，预览与推流同源同图）
-    app.live_canvas.publish(canvas_bgra, W, H);
+    app.live_canvas.publish(img.as_raw().to_vec(), W, H);
+    app.last_composite_rev = app.scene_rev;
     Some(Arc::new(RenderImage::new(vec![ImageFrame::new(img)])))
 }
 
@@ -433,6 +471,20 @@ fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
                         }
                     }
                     cx.notify();
+                }
+                // ~每 60s 记录一次进程内存 + 关键集合规模，用于追踪长运行内存增长（3GB 问题可观测）。
+                // mem 来自 4Hz 的 sample_cpu（PrivateWorkingSetSize，MB），与任务管理器一致。
+                if tick % 1800 == 0 {
+                    let scene_sources: usize = app.scenes.iter().map(|s| s.sources.len()).sum();
+                    log::info!(
+                        "[memwatch] mem={:.1}MB chat={} cam_previews={} screen_previews={} scenes={} scene_sources={}",
+                        app.mem,
+                        app.messages.len(),
+                        app.cam_previews.len(),
+                        app.screen_previews.len(),
+                        app.scenes.len(),
+                        scene_sources,
+                    );
                 }
                 // ~2Hz 节流：持久化主窗口位置/尺寸（下次启动恢复，避免每次开在屏幕左上角）。
                 // 仅在位置真正变化时才落盘，减少无谓写盘。
@@ -535,6 +587,9 @@ pub const BORDER:        u32 = 0x2c3e6b;
 pub const ACCENT:        u32 = 0x3498db;
 pub const ACCENT_HOVER:  u32 = 0x5dade2;
 pub const BG_HOVER:      u32 = 0x223152;
+
+/// 聊天记录保留上限：超出后丢弃最早的，避免长直播弹幕/系统消息持续 push 导致 `messages` 只增不减、内存线性上涨。
+const MAX_CHAT_MESSAGES: usize = 500;
 
 // 混音器音量滑块配色：gpui-component 的 Slider 用同一个 bar_color 画「已填充」(1.0)
 // 与「未填充轨道」(0.2)，选较亮的蓝灰可让右侧未填充槽在深色面板上仍清晰可见。
@@ -668,6 +723,16 @@ pub struct PcpushApp {
     screen_previews: HashMap<String, ScreenPreview>,
     /// 共享合成画布（OBS 式单次采集+单次合成：预览与推流共用同一张图）
     live_canvas: Arc<LiveCanvas>,
+    /// 合成器复用缓冲（W, H, BGRA 像素）：按输出分辨率一次性分配，每帧原地清黑+覆写，
+    /// 避免 `composite_preview` 每帧 `vec![0u8; W*H*4]` 反复申请/释放 ~3.6MB 大块，减少内存碎片与分配抖动。
+    composite_buf: Option<(u32, u32, Vec<u8>)>,
+    /// 场景结构版本号：任何改动场景源集合/可见性/布局/选场景/合成分辨率的操作都 +1，
+    /// 让预览合成器在「结构变化」时也重合成（解决删空源后旧画面残留）。
+    scene_rev: u64,
+    /// 合成器上次合成时的场景版本号；相等且无新帧则不重合成（省 CPU）。
+    last_composite_rev: u64,
+    /// 上次合成判定：当前活动场景是否无可见视频源（删空/全隐藏）。预览侧据此把 frame 置 None。
+    pub(crate) last_composite_empty: bool,
     /// 推流输出分辨率（合成器与编码器统一用此分辨率；所见即所推）
     pub stream_out_w: u32,
     pub stream_out_h: u32,
@@ -881,6 +946,10 @@ impl PcpushApp {
             preview_box_size: Size::new(px(1280.0), px(720.0)),
             screen_previews: HashMap::new(),
             live_canvas: LiveCanvas::new(out_w, out_h),
+            composite_buf: None,
+            scene_rev: 0,
+            last_composite_rev: 0,
+            last_composite_empty: false,
             stream_out_w: out_w,
             stream_out_h: out_h,
             #[cfg(feature = "live")]
@@ -1236,8 +1305,8 @@ impl PcpushApp {
             test_tone: false,
         }
     }
-    fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); cx.notify(); }
-    fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); cx.notify(); }
+    fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); self.bump_scene_rev(); cx.notify(); }
+    fn del_scene(&mut self, cx: &mut Context<Self>) { if self.scenes.len() <= 1 { return; } self.scenes.retain(|s| s.id != self.active_scene_id); self.active_scene_id = self.scenes[0].id.clone(); self.bump_scene_rev(); cx.notify(); }
     /// 读取源的配置（供源属性对话框初始化）。返回 (类型, 名称, config, x, y, w, h)。
     pub fn read_source(&self, id: &str) -> Option<(SourceType, String, serde_json::Value, f32, f32, u32, u32)> {
         for sc in &self.scenes {
@@ -1468,6 +1537,7 @@ impl PcpushApp {
         self.stream_out_w = w;
         self.stream_out_h = h;
         self.stream_fps = fps;
+        self.bump_scene_rev();
         save_output_audio(
             self.stream_out_w,
             self.stream_out_h,
@@ -1705,6 +1775,7 @@ impl PcpushApp {
         self.active_room = None;
         self.push_urls = PushUrls::default();
         self.account_menu = None;
+        self.messages.clear();
         cx.notify();
     }
 
@@ -1769,6 +1840,7 @@ impl PcpushApp {
             }
         }
         self.src_menu_open = false;
+        self.bump_scene_rev();
         cx.notify();
     }
     fn toggle_src_menu(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -1777,22 +1849,22 @@ impl PcpushApp {
         cx.notify();
     }
     fn close_src_menu(&mut self, cx: &mut Context<Self>) { self.src_menu_open = false; cx.notify(); }
-    fn del_source(&mut self, cx: &mut Context<Self>) { if let Some(ref aid) = self.active_source_id.clone() { for sc in &mut self.scenes { if sc.id == self.active_scene_id { sc.sources.retain(|s| s.id != *aid); break; } } self.active_source_id = None; } cx.notify(); }
-    fn toggle_vis(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.visible = !s.visible; break; } } break; } } cx.notify(); }
+    fn del_source(&mut self, cx: &mut Context<Self>) { if let Some(ref aid) = self.active_source_id.clone() { for sc in &mut self.scenes { if sc.id == self.active_scene_id { sc.sources.retain(|s| s.id != *aid); break; } } self.active_source_id = None; self.bump_scene_rev(); } cx.notify(); }
+    fn toggle_vis(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.visible = !s.visible; break; } } break; } } self.bump_scene_rev(); cx.notify(); }
     fn toggle_lock(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.locked = !s.locked; break; } } break; } } cx.notify(); }
 
-    fn set_active_scene(&mut self, id: String, cx: &mut Context<Self>) { self.active_scene_id = id; cx.notify(); }
+    fn set_active_scene(&mut self, id: String, cx: &mut Context<Self>) { self.active_scene_id = id; self.bump_scene_rev(); cx.notify(); }
     fn set_chat_tab(&mut self, tab: u8, cx: &mut Context<Self>) { self.chat_tab = tab; cx.notify(); }
 
     // 场景上移/下移：在场景列表里与相邻项交换位置
     fn move_scene_up(&mut self, cx: &mut Context<Self>) {
         if let Some(i) = self.scenes.iter().position(|s| s.id == self.active_scene_id) {
-            if i > 0 { self.scenes.swap(i, i - 1); cx.notify(); }
+            if i > 0 { self.scenes.swap(i, i - 1); self.bump_scene_rev(); cx.notify(); }
         }
     }
     fn move_scene_down(&mut self, cx: &mut Context<Self>) {
         if let Some(i) = self.scenes.iter().position(|s| s.id == self.active_scene_id) {
-            if i + 1 < self.scenes.len() { self.scenes.swap(i, i + 1); cx.notify(); }
+            if i + 1 < self.scenes.len() { self.scenes.swap(i, i + 1); self.bump_scene_rev(); cx.notify(); }
         }
     }
     // 源上移/下移：在选中场景的源列表里与相邻项交换位置
@@ -1801,7 +1873,7 @@ impl PcpushApp {
             for sc in &mut self.scenes {
                 if sc.id == self.active_scene_id {
                     if let Some(i) = sc.sources.iter().position(|s| s.id == aid) {
-                        if i > 0 { sc.sources.swap(i, i - 1); cx.notify(); }
+                        if i > 0 { sc.sources.swap(i, i - 1); self.bump_scene_rev(); cx.notify(); }
                     }
                     break;
                 }
@@ -1813,7 +1885,7 @@ impl PcpushApp {
             for sc in &mut self.scenes {
                 if sc.id == self.active_scene_id {
                     if let Some(i) = sc.sources.iter().position(|s| s.id == aid) {
-                        if i + 1 < sc.sources.len() { sc.sources.swap(i, i + 1); cx.notify(); }
+                        if i + 1 < sc.sources.len() { sc.sources.swap(i, i + 1); self.bump_scene_rev(); cx.notify(); }
                     }
                     break;
                 }
@@ -1898,6 +1970,7 @@ impl PcpushApp {
         if !txt.is_empty() {
             self.messages.push(ChatMessage { id: format!("m{}", self.messages.len()+1), msg_type: MessageType::Chat, user: "我".into(), content: txt, time: "12:33".into() });
             self.msg_count += 1;
+            Self::trim_chat_messages(&mut self.messages);
         }
     }
     fn send_announce(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1905,6 +1978,16 @@ impl PcpushApp {
         if !txt.is_empty() {
             self.announcement = txt.clone();
             self.messages.push(ChatMessage { id: format!("m{}", self.messages.len()+1), msg_type: MessageType::Notice, user: "主播".into(), content: txt, time: "12:33".into() });
+            Self::trim_chat_messages(&mut self.messages);
+        }
+    }
+
+    /// 聊天记录只保留最近 `MAX_CHAT_MESSAGES` 条：超出则丢弃最早的，避免长直播弹幕/系统消息
+    /// 持续 push 导致 `messages` 只增不减、内存线性上涨（3GB 增长的主因之一）。
+    fn trim_chat_messages(v: &mut Vec<ChatMessage>) {
+        let n = v.len();
+        if n > MAX_CHAT_MESSAGES {
+            v.drain(0..n - MAX_CHAT_MESSAGES);
         }
     }
 
@@ -2032,7 +2115,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
                 .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full()
-                    .bg(rgb(0x000000))
+                    .bg(rgb(BG_SECONDARY))
                     .border_1().border_color(rgb(ACCENT))
                     .rounded_sm().overflow_hidden().relative()
                     // 唯一的合成器预览画布：所有视频源合成到这一张图，作为背景铺满整个预览区。

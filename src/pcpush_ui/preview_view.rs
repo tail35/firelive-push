@@ -22,8 +22,6 @@ pub struct PreviewCanvasView {
     app: WeakEntity<PcpushApp>,
     /// 合成后的最新整图（由自驱定时器写入）。
     frame: Option<Arc<gpui::RenderImage>>,
-    /// 占位文案（尚无任何视频源/帧时显示）。
-    placeholder: SharedString,
 }
 
 impl PreviewCanvasView {
@@ -31,7 +29,6 @@ impl PreviewCanvasView {
         Self {
             app,
             frame: None,
-            placeholder: SharedString::from("等待摄像头 / 屏幕采集..."),
         }
     }
 
@@ -55,15 +52,21 @@ impl PreviewCanvasView {
                     // 主 app 已销毁，停止。
                     break;
                 };
-                // 合成（内部会消费各源 updated 标志；无新帧则返回 None，不重绘；
-                // 有新帧时写入 live_canvas 供推流引擎读取）。
-                let img = app_ent.update(cx, |a, _cx| composite_preview(a));
-                if let Some(img) = img {
-                    let _ = ent.update(cx, |this, cx| {
+                // 读 app 判定的「当前场景是否空」并合成；空场景 composite_preview 会设 last_composite_empty=true。
+                let (empty, img) = app_ent.update(cx, |a, _cx| {
+                    let img = composite_preview(a);
+                    let empty = a.last_composite_empty;
+                    (empty, img)
+                });
+                let _ = ent.update(cx, |this, cx| {
+                    if empty {
+                        // 删空源/全部隐藏：不合成、不渲染，预览区显深底（父容器 BG_SECONDARY），无占位文字。
+                        this.frame = None;
+                    } else if let Some(img) = img {
                         this.frame = Some(img);
-                        cx.notify(); // 仅重绘该预览画布实体，不影响整窗
-                    });
-                }
+                    }
+                    cx.notify(); // 仅重绘该预览画布实体，不影响整窗
+                });
             }
         })
         .detach();
@@ -74,16 +77,7 @@ impl Render for PreviewCanvasView {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         match &self.frame {
             Some(f) => gpui::img(f.clone()).w_full().h_full().into_any_element(),
-            None => div()
-                .w_full()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(0x888888))
-                .text_xs()
-                .child(self.placeholder.clone())
-                .into_any_element(),
+            None => div().w_full().h_full().into_any_element(),
         }
     }
 }
