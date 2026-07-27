@@ -1112,6 +1112,9 @@ pub struct SettingsWindow {
     pub hw_accel: bool,
     /// 对主应用的观察订阅：主应用 push_urls 刷新（启动拉取/重新选房）时，设置页自动同步最新地址
     app_sub: Option<Subscription>,
+    /// 上次从主应用同步到的「系统地址」快照；仅当服务端系统地址真正变化时才重建系统项，
+    /// 避免状态栏采样等频繁 notify 把用户在对话框内的删除/新增/修改冲掉。
+    last_system_urls: PushUrls,
 }
 
 /// 按环境选取推流地址；所选环境为空时回退到另一个，确保设置页一定显示出一个地址
@@ -1249,6 +1252,7 @@ impl SettingsWindow {
             hw_preset, hw_tune,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
             app_sub: None,
+            last_system_urls: PushUrls::default(),
         };
         // 实时绑定主应用 push_urls：启动拉取/重新选房后，设置页自动显示最新推流地址
         // （不再依赖开门那一刻的快照，解决「重启后设置里还是旧 URL」）
@@ -1264,29 +1268,33 @@ impl SettingsWindow {
         this
     }
 
-    /// 主应用 push_urls 变化时调用：用最新地址重建 streams，
-    /// 但保留用户手动改过的地址（按 provider 比对输入框当前值与原 url 基线）。
+    /// 主应用 push_urls 变化时调用。修复「删除/新增地址后过一会又出现」：
+    /// - 自定义地址完全由对话框本地 working copy 拥有，订阅刷新绝不重新从主应用拉取，
+    ///   因此用户在对话框内删除/新增的自定义项不会被频繁 notify 冲掉。
+    /// - 系统地址仅在「服务端真正下发了不同内容」（启动拉取/重新选房）时才重建，
+    ///   平时保留用户本地的删除/编辑，不被状态栏采样等 notify 覆盖。
     fn sync_streams(&mut self, cx: &mut Context<Self>) {
-        let live = match &self.main_app {
+        let system = match &self.main_app {
             Some(ma) => match ma.upgrade() {
-                Some(e) => e.read(cx).effective_push_urls(),
+                Some(e) => e.read(cx).push_urls.clone(),
                 None => return,
             },
             None => return,
         };
-        // 保留本次编辑会话中新增/修改、但尚未来得及落盘的自定义项（避免 app 通知触发 sync 时丢失）
+        // 自定义地址走本地副本，不在 sync 中重建
         let custom: Vec<StreamItem> = self.streams.iter().filter(|s| s.is_custom).cloned().collect();
+
+        if system == self.last_system_urls {
+            // 服务端系统地址未变：保持 self.streams 不变，用户的删除/新增/编辑全部保留
+            return;
+        }
+        self.last_system_urls = system.clone();
+
         let mut streams: Vec<StreamItem> = Vec::new();
-        for (i, e) in live.0.iter().enumerate() {
-            // 系统地址按 provider 匹配；自定义地址按 url 匹配（其 provider 往往为空）。
-            // 命中已存在输入框 → 保留输入框实体，避免重建导致光标/滚动位置被重置。
-            let existing = self.streams.iter().find(|s| {
-                if e.is_custom {
-                    s.is_custom && s.url == e.url && s.url_input.is_some()
-                } else {
-                    !s.is_custom && s.provider == e.provider && s.url_input.is_some()
-                }
-            });
+        for (i, e) in system.0.iter().enumerate() {
+            // 命中同名 provider 且已有输入框的项 → 保留输入框实体，避免光标/滚动位置被重置
+            let existing = self.streams.iter()
+                .find(|s| !s.is_custom && s.provider == e.provider && s.url_input.is_some());
             let (url, url_input) = if let Some(ex) = existing {
                 (e.url.clone(), ex.url_input.clone())
             } else {
@@ -1298,15 +1306,10 @@ impl SettingsWindow {
                 url,
                 url_input,
                 provider: e.provider.clone(),
-                is_custom: e.is_custom,
+                is_custom: false,
             });
         }
-        // 仅追加尚未出现在 live 中的自定义项，避免与上面主循环重建出的自定义项重复
-        for c in custom {
-            if !live.0.iter().any(|e| e.url == c.url) {
-                streams.push(c);
-            }
-        }
+        streams.extend(custom);
         self.streams = streams;
     }
 

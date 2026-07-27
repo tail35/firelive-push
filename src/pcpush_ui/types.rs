@@ -365,10 +365,10 @@ pub struct LiveRoomUrls {
     pub play_urls: PlayUrls,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PushUrls(pub Vec<PushUrlEntry>);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PushUrlEntry {
     pub provider: String,
     pub url: String,
