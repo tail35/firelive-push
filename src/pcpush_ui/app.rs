@@ -295,6 +295,8 @@ impl PcpushApp {
     /// 集中在此一处自增，避免散落 `scene_rev = ...` 导致漏置脏（回归风险）。
     fn bump_scene_rev(&mut self) {
         self.scene_rev = self.scene_rev.wrapping_add(1);
+        // 结构变化即持久化场景布局（增删源/场景、显隐、锁定、排序、切场景、改名等）。
+        crate::pcpush_ui::config::save_scenes(&self.scenes, &self.active_scene_id);
     }
 }
 
@@ -549,15 +551,25 @@ fn arm_drag(window: &mut Window, weak: gpui::WeakEntity<PcpushApp>) {
             });
         }
     });
-    // 全局 mouse-up：松手即结束拖拽并持久化布局
+    // 全局 mouse-up：松手即结束拖拽并持久化布局 / 场景
     let up_weak = weak.clone();
     window.on_mouse_event(move |_ev: &MouseUpEvent, _phase, _window, mcx| {
         if let Some(app) = up_weak.upgrade() {
             app.update(mcx, |app, _cx| {
+                let mut persist_layout = false;
+                let mut persist_scenes = false;
                 if app.drag.is_some() {
                     app.drag = None;
-                    app.persist_layout();
+                    persist_layout = true;
                 }
+                // 源拖动（移动/缩放）结束：清除 drag_state 并落盘场景布局
+                // （高频 update_source_rect 不落盘，此处松手收尾一次，避免位置/尺寸丢失）
+                if app.drag_state.is_some() {
+                    app.drag_state = None;
+                    persist_scenes = true;
+                }
+                if persist_layout { app.persist_layout(); }
+                if persist_scenes { crate::pcpush_ui::config::save_scenes(&app.scenes, &app.active_scene_id); }
             });
         }
     });
@@ -904,6 +916,27 @@ impl PcpushApp {
         let rec_hw_preset = session.as_ref().map(|s| s.rec_hw_preset.clone()).unwrap_or_else(|| "p4（默认）".to_string());
         let rec_hw_tune = session.as_ref().map(|s| s.rec_hw_tune.clone()).unwrap_or_else(|| "hq".to_string());
 
+        // 场景布局持久化：优先加载 scenes.json；无文件/损坏时回落到内置默认场景（首次启动体验不变）。
+        let (scenes_init, active_scene_init) = match crate::pcpush_ui::config::load_scenes() {
+            Some(d) => {
+                // 校验活动场景 id：若指向已被删除的场景，回落到第一个有效场景
+                let aid = if d.scenes.iter().any(|s| s.id == d.active_scene_id) {
+                    d.active_scene_id
+                } else {
+                    d.scenes.first().map(|s| s.id.clone()).unwrap_or_else(|| "s1".into())
+                };
+                (d.scenes, aid)
+            }
+            None => (
+                vec![
+                    PcpushScene { id: "s1".into(), name: "场景 1".into(), sources: vec![
+                        PcpushSource { id: "src1".into(), name: "摄像头".into(), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null },
+                    ]},
+                    PcpushScene { id: "s2".into(), name: "场景 2".into(), sources: vec![] },
+                ],
+                "s1".into(),
+            ),
+        };
         let mut app_self = Self {
             right_width: layout.0, bottom_height: layout.1,
             scene_w: layout.2, source_w: layout.3, control_w: layout.4,
@@ -914,14 +947,8 @@ impl PcpushApp {
             account, token,
             active_room, push_urls, custom_push_urls: custom_push_urls.clone(), push_env,
             chat_tab: 0,
-            scenes: vec![
-                PcpushScene { id: "s1".into(), name: "场景 1".into(), sources: vec![
-                    PcpushSource { id: "src1".into(), name: "摄像头".into(), source_type: SourceType::Camera, visible: true, locked: false, x: 0.0, y: 0.0, width: 640, height: 480, config: serde_json::Value::Null },
-                PcpushSource { id: "src2".into(), name: "屏幕采集".into(), source_type: SourceType::Screen, visible: true, locked: true, x: 0.0, y: 0.0, width: 1920, height: 1080, config: serde_json::Value::Null },
-            ]},
-                PcpushScene { id: "s2".into(), name: "场景 2".into(), sources: vec![] },
-            ],
-            active_scene_id: "s1".into(), active_source_id: Some("src1".into()),
+            scenes: scenes_init,
+            active_scene_id: active_scene_init, active_source_id: None,
             messages: vec![
                 ChatMessage { id: "m1".into(), msg_type: MessageType::Notice, user: "系统".into(), content: "欢迎来到直播间！".into(), time: "12:30".into() },
                 ChatMessage { id: "m2".into(), msg_type: MessageType::Chat, user: "观众001".into(), content: "主播好！".into(), time: "12:31".into() },
@@ -1851,7 +1878,7 @@ impl PcpushApp {
     fn close_src_menu(&mut self, cx: &mut Context<Self>) { self.src_menu_open = false; cx.notify(); }
     fn del_source(&mut self, cx: &mut Context<Self>) { if let Some(ref aid) = self.active_source_id.clone() { for sc in &mut self.scenes { if sc.id == self.active_scene_id { sc.sources.retain(|s| s.id != *aid); break; } } self.active_source_id = None; self.bump_scene_rev(); } cx.notify(); }
     fn toggle_vis(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.visible = !s.visible; break; } } break; } } self.bump_scene_rev(); cx.notify(); }
-    fn toggle_lock(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.locked = !s.locked; break; } } break; } } cx.notify(); }
+    fn toggle_lock(&mut self, id: &str, cx: &mut Context<Self>) { for sc in &mut self.scenes { if sc.id == self.active_scene_id { for s in &mut sc.sources { if s.id == id { s.locked = !s.locked; break; } } break; } } self.bump_scene_rev(); cx.notify(); }
 
     fn set_active_scene(&mut self, id: String, cx: &mut Context<Self>) { self.active_scene_id = id; self.bump_scene_rev(); cx.notify(); }
     fn set_chat_tab(&mut self, tab: u8, cx: &mut Context<Self>) { self.chat_tab = tab; cx.notify(); }
@@ -1954,6 +1981,7 @@ impl PcpushApp {
                 }
             }
         }
+        self.bump_scene_rev();
         self.renaming_source_id = None;
         self.rename_ent = None;
         cx.notify();

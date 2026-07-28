@@ -4,7 +4,7 @@ use serde_json::Value;
 use base64::Engine;
 use std::path::PathBuf;
 
-use super::types::{PushUrls, PushUrlEntry};
+use super::types::{PushUrls, PushUrlEntry, PcpushScene};
 
 /// 后端默认基址（当 exe 目录没有 firepush.toml 时回退）
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:5630/api/v1";
@@ -567,6 +567,49 @@ pub fn save_custom_push_urls(urls: &[PushUrlEntry]) {
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(t) = serde_json::to_string_pretty(urls) {
             let _ = std::fs::write(dir.join("custom_push_urls.json"), t);
+        }
+    }
+}
+
+// ── 场景布局（scenes.json）读写 ──
+// 与登录态、本地偏好、推流地址完全解耦：未登录也能持久化。
+// 覆盖：场景增删/排序、源增删改（位置/尺寸/显隐/锁定/改名）、当前活动场景。
+// 每次结构变化经 PcpushApp::bump_scene_rev 触发保存；源拖拽结束（mouse_up）也保存一次。
+
+/// 场景布局持久化结构（scenes.json）
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ScenesData {
+    #[serde(default)]
+    pub scenes: Vec<PcpushScene>,
+    #[serde(default)]
+    pub active_scene_id: String,
+}
+
+/// 读取本地场景布局。无文件、解析失败、或场景列表为空时返回 None（调用方回落到默认场景）。
+pub fn load_scenes() -> Option<ScenesData> {
+    if let Some(dir) = config_dir() {
+        let p = dir.join("scenes.json");
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(d) = serde_json::from_str::<ScenesData>(&s) {
+                if !d.scenes.is_empty() {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 写出本地场景布局（整体覆盖：场景列表 + 当前活动场景 id）。
+pub fn save_scenes(scenes: &[PcpushScene], active_scene_id: &str) {
+    if let Some(dir) = config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let data = ScenesData {
+            scenes: scenes.to_vec(),
+            active_scene_id: active_scene_id.to_string(),
+        };
+        if let Ok(t) = serde_json::to_string_pretty(&data) {
+            let _ = std::fs::write(dir.join("scenes.json"), t);
         }
     }
 }
