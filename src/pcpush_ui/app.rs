@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
 use std::time::Duration;
 use futures::channel::oneshot;
+use uuid::Uuid;
 
 // ── 启动拉取推流 URL ──
 // 已登录且已选房间：若 token 已过期 → 弹框提示「登录时间太长，请重新登录」，
@@ -682,7 +683,9 @@ fn default_src(t: &SourceType, n: usize) -> (String, u32, u32) {
         SourceType::Scene       => ("嵌套场景", 1280, 720),
         SourceType::AiAvatar    => ("AI数字人", 480, 640),
     };
-    (format!("{} {}", base, n), w, h)
+    // 首位（n==1）不带数字；第二位起直接拼序号（摄像头 / 摄像头2 / 摄像头3 ...）
+    let name = if n <= 1 { base.to_string() } else { format!("{}{}", base, n) };
+    (name, w, h)
 }
 
 // ════════════ STATE ════════════
@@ -1850,9 +1853,11 @@ impl PcpushApp {
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
         for sc in &mut self.scenes {
             if sc.id == self.active_scene_id {
-                let n = sc.sources.len() + 1;
-                let (name, w, h) = default_src(&t, n);
-                let id = format!("ns{}", n + 10);
+                // 同类计数：新源在「已添加的同类源」里排第几（首位不带数字）
+                let same = sc.sources.iter().filter(|s| s.source_type == t).count() + 1;
+                let (name, w, h) = default_src(&t, same);
+                // 内部 id 用 UUID v4，与显示名 / 排序彻底解耦，永不碰撞
+                let id = Uuid::new_v4().to_string();
                 let x = ((1920 - w) as f32) / 2.0;
                 let y = ((1080 - h) as f32) / 2.0;
                 let config = match t {
