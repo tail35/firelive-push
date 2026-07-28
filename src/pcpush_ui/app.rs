@@ -27,7 +27,7 @@ use crate::streaming::{RecordingParams, StreamSnapshot, StreamStatus, StreamingC
 use crate::streaming::mixer::AudioGainState;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AOrdering};
 use std::time::Duration;
 use futures::channel::oneshot;
 use uuid::Uuid;
@@ -220,10 +220,18 @@ impl CamPreview {
 ///
 /// 与 CamPreview 同构；屏幕采集走 `windows-capture`，分辨率由所选显示器物理分辨率决定
 /// （ScreenCapture::new 内部用 Monitor::enumerate 取真实尺寸），请求的 w/h 仅作提示。
+/// 屏幕采集节流间隔：预览态（未推流）8fps，与预览合成定时器对齐。
+/// WGC 60fps 出帧但预览只用 8fps，节流后 ~87% 的 GPU→CPU 回读拷贝直接消失。
+const SCREEN_CAP_INTERVAL_PREVIEW_MS: u64 = 125;
+/// 屏幕采集节流间隔：推流态 30fps，与推流合成节奏（33ms）对齐。
+const SCREEN_CAP_INTERVAL_LIVE_MS: u64 = 33;
+
 struct ScreenPreview {
     latest: Arc<Mutex<Option<Arc<VideoFrame>>>>,
     updated: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// 采集节流间隔句柄（毫秒），随推流状态在 125/33 间切换（见 sync_screen_capture_interval）。
+    cap_interval_ms: Arc<AtomicU64>,
     _thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -241,13 +249,17 @@ impl ScreenPreview {
         let stop_c = stop.clone();
         let updated = Arc::new(AtomicBool::new(false));
         let updated_c = updated.clone();
+        // 采集节流句柄在 UI 侧创建（ScreenCapture::new 在后台线程里构造，句柄须先于线程存在）。
+        // 初始为预览态 8fps；推流开始后由 sync_screen_capture_interval 调到 33ms。
+        let cap_interval_ms = Arc::new(AtomicU64::new(SCREEN_CAP_INTERVAL_PREVIEW_MS));
+        let cap_interval_c = cap_interval_ms.clone();
         let sid = source_id.to_string();
         let thread = std::thread::Builder::new()
             .name(format!("scr-cap-{}", sid))
             .spawn(move || {
                 // screen_index 0 视为「默认/主显示器」→ None；其余视为枚举中的第 N 块屏。
                 let monitor_index = if screen_index == 0 { None } else { Some(screen_index) };
-                let mut cap = match ScreenCapture::new(monitor_index, 0, 0, 30) {
+                let mut cap = match ScreenCapture::new(monitor_index, 0, 0, 30, Some(cap_interval_c)) {
                     Ok(c) => c,
                     Err(e) => {
                         log::error!(
@@ -273,13 +285,15 @@ impl ScreenPreview {
                 log::info!("[ScreenPreview] capture thread exiting (sid={})", sid);
             })
             .ok();
-        ScreenPreview { latest, updated, stop, _thread: thread }
+        ScreenPreview { latest, updated, stop, cap_interval_ms, _thread: thread }
     }
 
     /// 暴露共享最新帧句柄（供合成器读取原始帧）。
     fn latest_arc(&self) -> Arc<Mutex<Option<Arc<VideoFrame>>>> { self.latest.clone() }
     /// 暴露新帧标志句柄（供合成器探测）。
     fn updated_arc(&self) -> Arc<AtomicBool> { self.updated.clone() }
+    /// 设置采集节流间隔（毫秒）。
+    fn set_capture_interval_ms(&self, ms: u64) { self.cap_interval_ms.store(ms, AOrdering::Relaxed); }
 }
 
 /// 合成器：把当前活动场景下所有视频源（摄像头 / 屏幕）**合成到一张图**。
@@ -292,6 +306,20 @@ impl ScreenPreview {
 ///   这正是 OBS 预览低功耗的核心：N 路视频 → 1 张图 → 1 次上传/帧（此前是 N 路各自上传）。
 
 impl PcpushApp {
+    /// 把所有屏幕采集源的节流间隔与当前推流状态对齐：推流 33ms（30fps）/ 预览 125ms（8fps）。
+    /// 由预览定时器每 tick 调用（幂等、原子 store 开销可忽略），天然覆盖推流开/关/失败回退等
+    /// 全部状态切换路径，无需在每个 toggle 分支单独埋点。
+    pub fn sync_screen_capture_interval(&self) {
+        let ms = if self.is_streaming || self.is_recording {
+            SCREEN_CAP_INTERVAL_LIVE_MS
+        } else {
+            SCREEN_CAP_INTERVAL_PREVIEW_MS
+        };
+        for sp in self.screen_previews.values() {
+            sp.set_capture_interval_ms(ms);
+        }
+    }
+
     /// 场景结构发生变化时调用：递增版本号，使预览合成器在「结构变化」时也重合成。
     /// 集中在此一处自增，避免散落 `scene_rev = ...` 导致漏置脏（回归风险）。
     fn bump_scene_rev(&mut self) {
@@ -394,8 +422,13 @@ pub fn composite_preview(app: &mut PcpushApp) -> Option<Arc<RenderImage>> {
         Some(img) => img,
         None => return None,
     };
-    // 发布到共享画布：推流引擎读取这张图编码（OBS 式单次合成，预览与推流同源同图）
-    app.live_canvas.publish(img.as_raw().to_vec(), W, H);
+    // 发布到共享画布：推流引擎读取这张图编码（OBS 式单次合成，预览与推流同源同图）。
+    // ⚡ 仅推流/录制时才发布——空闲预览态没有任何引擎在读这张画布，publish 的整画布
+    //    拷贝（to_vec，1080p ≈8MB/帧）纯属白做；门控后空闲态每帧少一次大拷贝。
+    //    引擎启动后最迟一个合成周期（推流态 33ms）即拿到首帧，无感知延迟。
+    if app.is_streaming || app.is_recording {
+        app.live_canvas.publish(img.as_raw().to_vec(), W, H);
+    }
     app.last_composite_rev = app.scene_rev;
     Some(Arc::new(RenderImage::new(vec![ImageFrame::new(img)])))
 }

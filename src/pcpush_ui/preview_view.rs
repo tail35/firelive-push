@@ -41,7 +41,12 @@ impl PreviewCanvasView {
                 // 否则 8fps 省 CPU。合成产物由 composite_preview 写入 live_canvas。
                 let interval = {
                     let Some(app_ent) = app.upgrade() else { break; };
-                    app_ent.update(cx, |a, _cx| if a.is_streaming { 33u64 } else { 125u64 })
+                    app_ent.update(cx, |a, _cx| {
+                        // 顺带把屏幕采集节流间隔与推流状态对齐（预览 125ms / 推流 33ms）：
+                        // 每 tick 幂等 store，覆盖所有推流开/关/失败回退路径。
+                        a.sync_screen_capture_interval();
+                        if a.is_streaming { 33u64 } else { 125u64 }
+                    })
                 };
                 smol::Timer::after(Duration::from_millis(interval)).await;
                 let Some(ent) = weak.upgrade() else {
@@ -61,11 +66,15 @@ impl PreviewCanvasView {
                 let _ = ent.update(cx, |this, cx| {
                     if empty {
                         // 删空源/全部隐藏：不合成、不渲染，预览区显深底（父容器 BG_SECONDARY），无占位文字。
-                        this.frame = None;
+                        if this.frame.is_some() {
+                            this.frame = None;
+                            cx.notify();
+                        }
                     } else if let Some(img) = img {
                         this.frame = Some(img);
+                        cx.notify(); // 仅重绘该预览画布实体，不影响整窗
                     }
-                    cx.notify(); // 仅重绘该预览画布实体，不影响整窗
+                    // 无新帧（静止画面 composite 返回 None）：不 notify，不触发任何重绘 —— 静止态趋近零开销。
                 });
             }
         })

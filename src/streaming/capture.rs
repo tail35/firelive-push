@@ -4,7 +4,7 @@ use crate::streaming::{EncodedPacket, PacketKind, StreamingError, VideoFrame};
 use crate::streaming::traits::{AudioGrabber, VideoSourceTrait};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -424,6 +424,9 @@ pub mod screen_impl {
         width: u32,
         height: u32,
         stop: Arc<AtomicBool>,
+        /// 客户端节流：两帧之间的最小间隔（毫秒），0=不限速。
+        /// 运行时可调（预览态 ~125ms，推流态 ~33ms）——见 min_interval_handle()。
+        min_interval_ms: Arc<AtomicU64>,
         _thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -433,6 +436,7 @@ pub mod screen_impl {
     struct ScreenFlags {
         tx: flume::Sender<VideoFrame>,
         stop: Arc<AtomicBool>,
+        min_interval_ms: Arc<AtomicU64>,
     }
 
     struct Handler {
@@ -440,6 +444,10 @@ pub mod screen_impl {
         start_time: std::time::Instant,
         stop: Arc<AtomicBool>,
         diag_logged: std::sync::atomic::AtomicBool,
+        /// 节流间隔句柄（与 ScreenCapture.min_interval_ms 共享，UI 侧运行时调整）。
+        min_interval_ms: Arc<AtomicU64>,
+        /// 上一次实际发出帧的时刻（节流基准）。
+        last_emit: Option<std::time::Instant>,
     }
 
     impl GraphicsCaptureApiHandler for Handler {
@@ -452,6 +460,8 @@ pub mod screen_impl {
                 start_time: std::time::Instant::now(),
                 stop: ctx.flags.stop,
                 diag_logged: std::sync::atomic::AtomicBool::new(false),
+                min_interval_ms: ctx.flags.min_interval_ms,
+                last_emit: None,
             })
         }
 
@@ -462,6 +472,22 @@ pub mod screen_impl {
         ) -> Result<(), Self::Error> {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            // ── 客户端节流（CPU 优化核心）────────────────────────────────
+            // WGC 在屏幕有变化时以显示器刷新率（通常 60fps）出帧，而预览只消费 ~8fps，
+            // ~87% 的帧会被白采白拷后丢弃。这里在 **frame.buffer() 之前** 按最小间隔跳帧：
+            // 被跳过的帧完全不触发 D3D staging 纹理 GPU→CPU 回读拷贝（1440p 一帧 ≈14MB），
+            // 这是本函数最贵的一步。
+            // 注意：不用 MinimumUpdateIntervalSettings::Custom —— windows-capture 对非
+            // Default 值会先跑系统能力检测，不支持时 start() 直接失败 → 黑屏（同上方
+            // 光标/边框设置的兼容性坑）。客户端跳帧效果等同且零兼容性风险。
+            let min_ms = self.min_interval_ms.load(Ordering::Relaxed);
+            if min_ms > 0 {
+                if let Some(last) = self.last_emit {
+                    if (last.elapsed().as_millis() as u64) < min_ms {
+                        return Ok(()); // 未到间隔：整帧跳过，零拷贝零处理
+                    }
+                }
             }
             let ts = self.start_time.elapsed().as_millis() as u64;
             if let Ok(mut buf) = frame.buffer() {
@@ -490,6 +516,7 @@ pub mod screen_impl {
                     height: h as u32,
                     timestamp_ms: ts,
                 });
+                self.last_emit = Some(std::time::Instant::now());
             }
             Ok(())
         }
@@ -501,15 +528,21 @@ pub mod screen_impl {
     }
 
     impl ScreenCapture {
+        /// `min_interval_ms`：客户端节流间隔句柄（毫秒，0=不限速），由调用方创建并持有，
+        /// 可在运行时调整（如预览态 125ms / 推流态 33ms）。传 None 则按 fps 内部派生（1000/fps）。
         pub fn new(
             monitor_index: Option<usize>,
             width: u32,
             height: u32,
-            _fps: u32,
+            fps: u32,
+            min_interval_ms: Option<Arc<AtomicU64>>,
         ) -> Result<Self, StreamingError> {
             let (tx, rx) = flume::bounded::<VideoFrame>(60);
             let stop = Arc::new(AtomicBool::new(false));
             let stop2 = stop.clone();
+            let min_interval_ms = min_interval_ms.unwrap_or_else(|| {
+                Arc::new(AtomicU64::new(if fps == 0 { 0 } else { 1000 / fps.max(1) as u64 }))
+            });
 
             let monitors = Monitor::enumerate().map_err(|e| {
                 super::screen_diag(format!("Enumerate monitors failed: {}", e));
@@ -551,6 +584,7 @@ pub mod screen_impl {
                 ScreenFlags {
                     tx: tx.clone(),
                     stop: stop2.clone(),
+                    min_interval_ms: min_interval_ms.clone(),
                 },
             );
 
@@ -576,8 +610,14 @@ pub mod screen_impl {
                 width: real_w,
                 height: real_h,
                 stop,
+                min_interval_ms,
                 _thread: Some(thread),
             })
+        }
+
+        /// 节流间隔句柄：UI 侧按推流状态运行时调整（预览 ~125ms / 推流 ~33ms），0=不限速。
+        pub fn min_interval_handle(&self) -> Arc<AtomicU64> {
+            self.min_interval_ms.clone()
         }
     }
 
