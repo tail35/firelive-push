@@ -399,20 +399,47 @@ pub fn composite_preview(app: &mut PcpushApp) -> Option<Arc<RenderImage>> {
             let y0 = by.max(0);
             let x1 = (bx + bw).min(W as i32);
             let y1 = (by + bh).min(H as i32);
+            // ⚡ 优化 3（gpu.txt）：消除内层逐像素 float 运算。
+            //  - y 映射改整数算术（每行 1 次乘除，替代原每行 float 除乘）；
+            //  - 水平 1:1（bw == sw）时整行 copy_from_slice（近 memcpy 速度），
+            //    随后仅做一遍 alpha=255 修正（无 float、可被自动向量化）；
+            //  - 有水平缩放时预计算 x 映射 LUT（源行内字节偏移），内层只剩
+            //    整数索引拷贝，消掉原每像素 2 次 float 除乘。
+            let row_px = (x1 - x0) as usize;
+            if row_px == 0 { continue; }
+            let no_hscale = bw == sw;
+            // x LUT：目标列 → 源行内字节偏移（仅缩放路径需要；每源每帧一次）
+            let x_lut: Vec<u32> = if no_hscale {
+                Vec::new()
+            } else {
+                (x0..x1)
+                    .map(|tx| {
+                        let sx = ((tx - bx) as i64 * sw as i64 / bw as i64)
+                            .clamp(0, (sw - 1) as i64);
+                        (sx * 4) as u32
+                    })
+                    .collect()
+            };
             for ty in y0..y1 {
-                let sy = ((ty - by) as f32 / bh as f32 * sh as f32)
-                    .clamp(0.0, (sh - 1) as f32) as i32;
-                let src_row = (sy * sw) as usize;
-                let dst_row = (ty * W as i32) as usize;
-                for tx in x0..x1 {
-                    let sx = ((tx - bx) as f32 / bw as f32 * sw as f32)
-                        .clamp(0.0, (sw - 1) as f32) as i32;
-                    let si = ((src_row + sx as usize) * 4) as usize;
-                    let di = ((dst_row + tx as usize) * 4) as usize;
-                    buf.2[di] = vf.data[si];
-                    buf.2[di + 1] = vf.data[si + 1];
-                    buf.2[di + 2] = vf.data[si + 2];
-                    buf.2[di + 3] = 255;
+                let sy = ((ty - by) as i64 * sh as i64 / bh as i64)
+                    .clamp(0, (sh - 1) as i64) as i32;
+                let src_row = (sy as usize) * (sw as usize) * 4;
+                let dst_off = ((ty * W as i32 + x0) as usize) * 4;
+                let dst = &mut buf.2[dst_off..dst_off + row_px * 4];
+                if no_hscale {
+                    let src_off = src_row + ((x0 - bx) as usize) * 4;
+                    dst.copy_from_slice(&vf.data[src_off..src_off + row_px * 4]);
+                    // 源 alpha 不可信（WGC/相机帧可能带 0 alpha），统一置 255
+                    for px in dst.chunks_exact_mut(4) { px[3] = 255; }
+                } else {
+                    for (i, &sxb) in x_lut.iter().enumerate() {
+                        let si = src_row + sxb as usize;
+                        let d = i * 4;
+                        dst[d] = vf.data[si];
+                        dst[d + 1] = vf.data[si + 1];
+                        dst[d + 2] = vf.data[si + 2];
+                        dst[d + 3] = 255;
+                    }
                 }
             }
             }
