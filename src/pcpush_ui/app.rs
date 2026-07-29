@@ -652,6 +652,14 @@ pub const BG_DANGER:     u32 = 0xe74c3c;
 pub const BG_SUCCESS:    u32 = 0x2ecc71;
 pub const BG_WARNING:    u32 = 0xf39c12;
 
+// 控制按钮三态伴生色（hover 加深 ~8%，active 加深 ~15%）——语义色只调明度不换色相。
+// 派生自 BG_SUCCESS / BG_DANGER / BG_INPUT，改主色时同步调整这里。
+pub const BG_SUCCESS_HOVER:  u32 = 0x29b765;
+pub const BG_SUCCESS_ACTIVE: u32 = 0x239a55;
+pub const BG_DANGER_HOVER:   u32 = 0xd44637;
+pub const BG_DANGER_ACTIVE:  u32 = 0xc0392b;
+pub const BG_INPUT_ACTIVE:   u32 = 0x16203a;
+
 pub const TEXT_PRIMARY:  u32 = 0xecf0f1;
 pub const TEXT_SECONDARY:u32 = 0xbdc3c7;
 pub const TEXT_MUTED:    u32 = 0x7f8c8d;
@@ -2965,24 +2973,53 @@ fn account_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyEl
     ).with_priority(1).into_any_element()
 }
 
+/// 控制面板按钮统一三态（doc/con.txt 方案）：
+/// 常态 → hover（同色相加深/提亮）→ press（更深 + 内容下沉 1px）→ release（.active 撤销即上浮，
+/// on_click 翻转状态后下一帧渲染对面语义色 = 变色）。三个按钮共用，开始/停止形态完全对称。
+fn ctrl_btn(
+    id: &'static str,
+    label: String,
+    bg: u32,
+    hover_bg: u32,
+    active_bg: u32,
+    bordered: bool,
+    fg: u32,
+) -> Stateful<Div> {
+    div()
+        .id(id) // on_click / .active() 需要稳定 id
+        .flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))
+        .rounded_sm().bg(rgb(bg)).text_color(rgb(fg)).text_xs().cursor_pointer()
+        .when(bordered, |d| d.border_1().border_color(rgb(BORDER)))
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        // 下沉 1px：pt+1 / pb-1，外框高度不变，仅内容下移；松开自动撤销 = 上浮
+        .active(move |s| s.bg(rgb(active_bg)).pt(px(9.0)).pb(px(7.0)))
+        .child(label)
+}
+
 fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
-    let sl = if app.is_streaming { "⏹ 停止直播" } else { "▶ 开始直播" };
-    let rl = if app.is_recording { "⏹ 停止录制" } else { "⏺ 开始录制" };
-    let sb = if app.is_streaming { rgb(BG_DANGER) } else { rgb(BG_SUCCESS) };
-    let rb = if app.is_recording { rgb(BG_DANGER) } else { rgb(BG_INPUT) };
+    // 直播按钮：空闲绿（主 CTA）/ 直播中红，各带同色相 hover/active 伴生色
+    let (sl, s_bg, s_hv, s_ac) = if app.is_streaming {
+        ("⏹ 停止直播", BG_DANGER, BG_DANGER_HOVER, BG_DANGER_ACTIVE)
+    } else {
+        ("▶ 开始直播", BG_SUCCESS, BG_SUCCESS_HOVER, BG_SUCCESS_ACTIVE)
+    };
+    // 录制按钮：空闲深底描边（hover 提亮）/ 录制中红（hover 加深）
+    let (rl, r_bg, r_hv, r_ac) = if app.is_recording {
+        ("⏹ 停止录制", BG_DANGER, BG_DANGER_HOVER, BG_DANGER_ACTIVE)
+    } else {
+        ("⏺ 开始录制", BG_INPUT, BG_HOVER, BG_INPUT_ACTIVE)
+    };
     div().w(px(app.control_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("控制"))
         .child(div().flex_1().flex().flex_col().gap(px(8.0)).p(px(10.0))
-            .child(div().flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))
-                .rounded_sm().bg(sb).text_color(rgb(0xffffff)).text_xs().cursor_pointer().child(sl.to_string())
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.toggle_stream(cx))))
-            .child(div().flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))
-                .rounded_sm().bg(rb).border_1().border_color(rgb(BORDER))
-                .text_color(rgb(TEXT_PRIMARY)).text_xs().cursor_pointer().child(rl.to_string())
-                .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.toggle_record(cx))))
-            .child(div().flex().items_center().justify_center().gap(px(6.0)).px(px(10.0)).py(px(8.0))
-                .rounded_sm().bg(rgb(BG_INPUT)).border_1().border_color(rgb(BORDER))
-                .text_color(rgb(TEXT_PRIMARY)).text_xs().cursor_pointer().child("📷 截图")))
+            // on_click（而非 on_mouse_down）：按住移出再松开 = 取消，符合桌面惯例；
+            // toggle_stream/toggle_record 首行同步翻转状态位，release 同帧切换语义色无空窗
+            .child(ctrl_btn("ctrl-stream", sl.to_string(), s_bg, s_hv, s_ac, false, 0xffffff)
+                .on_click(cx.listener(|a, _e, _w, cx| a.toggle_stream(cx))))
+            .child(ctrl_btn("ctrl-record", rl.to_string(), r_bg, r_hv, r_ac, true, TEXT_PRIMARY)
+                .on_click(cx.listener(|a, _e, _w, cx| a.toggle_record(cx))))
+            // 截图暂无动作（保持原状），仅统一按压手感
+            .child(ctrl_btn("ctrl-snapshot", "📷 截图".to_string(), BG_INPUT, BG_HOVER, BG_INPUT_ACTIVE, true, TEXT_PRIMARY)))
 }
 
 // ════════════ STATUS BAR ════════════
