@@ -10,6 +10,7 @@
 //!   并加入进程 PATH）；目标为 TS 时直接重命名，无需转换。
 
 use crate::streaming::StreamingError;
+use chrono::Local;
 use ffmpeg_next as ffmpeg;
 use ffmpeg::codec;
 use ffmpeg::format;
@@ -32,17 +33,14 @@ fn target_format_info(fmt: &str) -> (&'static str, &'static str) {
 }
 
 /// 依据输出目录与目标格式生成中间 .ts 路径与最终文件路径。
-/// 文件名用 unix 秒 + 进程 pid 保证唯一（避免新增 chrono 依赖）。
+/// 文件名用本地时间 `YYYY-MM-DD-HH.MM.SS.mmm`（点号分隔，因 Windows 文件名禁含冒号），可读且唯一。
 pub fn make_recording_paths(out_dir: &Path, target_format: &str) -> (PathBuf, PathBuf) {
     let (_ff, ext) = target_format_info(target_format);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let base = format!("rec_{}_{}", stamp, std::process::id());
+    let now = Local::now();
+    let stamp = format!("{}.{:03}", now.format("%Y-%m-%d-%H.%M.%S"), now.timestamp_subsec_millis());
     (
-        out_dir.join(format!("{}.ts", base)),
-        out_dir.join(format!("{}.{}", base, ext)),
+        out_dir.join(format!("{}.ts", stamp)),
+        out_dir.join(format!("{}.{}", stamp, ext)),
     )
 }
 
@@ -203,18 +201,26 @@ fn ffmpeg_exe() -> PathBuf {
     PathBuf::from("ffmpeg")
 }
 
-/// 用 ffmpeg 把 ts 无损重封装到目标格式（不改码）。
+/// 用 ffmpeg 把 ts 无损重封装到目标格式（不改码）。Windows 下隐藏 ffmpeg 控制台黑窗口。
 fn remux_file(ts: &Path, target: &Path, ffmpeg_fmt: &str) -> Result<(), StreamingError> {
     let bin = ffmpeg_exe();
-    let status = Command::new(&bin)
-        .arg("-y")
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-y")
         .arg("-i")
         .arg(ts)
         .arg("-c")
         .arg("copy")
         .arg("-f")
         .arg(ffmpeg_fmt)
-        .arg(target)
+        .arg(target);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW(0x08000000)：停止录制 remux 时不再弹出黑色控制台窗口一闪。
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd
         .status()
         .map_err(|e| StreamingError::Pusher(format!("[Recorder] 启动 ffmpeg 失败: {}", e)))?;
     if !status.success() {
