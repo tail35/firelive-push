@@ -510,7 +510,9 @@ pub mod screen_impl {
                         w, h, tight.len(), ratio
                     ));
                 }
-                let _ = self.tx.send(VideoFrame {
+                // try_send：通道满时直接丢帧（视频丢帧无害），绝不阻塞 WGC 回调线程
+                //（bounded 满时 send 会阻塞，卡住采集回调 → 系统级卡顿）。
+                let _ = self.tx.try_send(VideoFrame {
                     data: tight,
                     width: w as u32,
                     height: h as u32,
@@ -537,7 +539,11 @@ pub mod screen_impl {
             fps: u32,
             min_interval_ms: Option<Arc<AtomicU64>>,
         ) -> Result<Self, StreamingError> {
-            let (tx, rx) = flume::bounded::<VideoFrame>(60);
+            // ⚡ 内存优化：通道容量 60 → 8。1440p 一帧 ≈14MB，60 帧最坏积压 ≈840MB。
+            // 消费端（ScreenPreview 线程）以 125Hz drain，正常永远不会积压；容量 8
+            // 已够 30fps 推流态 ~266ms 抖动缓冲，同时把最坏内存封顶压到 ≈112MB。
+            // 满时 send 失败丢帧（视频源丢帧无害，下一帧即覆盖）。
+            let (tx, rx) = flume::bounded::<VideoFrame>(8);
             let stop = Arc::new(AtomicBool::new(false));
             let stop2 = stop.clone();
             let min_interval_ms = min_interval_ms.unwrap_or_else(|| {

@@ -66,12 +66,18 @@ impl PreviewCanvasView {
                 let _ = ent.update(cx, |this, cx| {
                     if empty {
                         // 删空源/全部隐藏：不合成、不渲染，预览区显深底（父容器 BG_SECONDARY），无占位文字。
-                        if this.frame.is_some() {
-                            this.frame = None;
+                        if let Some(old) = this.frame.take() {
+                            // ⚠️ 内存泄漏修复：GPUI sprite atlas 按 image_id 缓存纹理，
+                            // 只能显式 drop_image 释放。不释放 → 每帧 ~8MB 纹理永久滞留，
+                            // 长时间运行内存涨到数 GB（实测 3GB 的根因）。
+                            cx.drop_image(old, None);
                             cx.notify();
                         }
                     } else if let Some(img) = img {
-                        this.frame = Some(img);
+                        // 换帧前释放旧帧的图集纹理（同上：不释放即泄漏）。
+                        if let Some(old) = this.frame.replace(img) {
+                            cx.drop_image(old, None);
+                        }
                         cx.notify(); // 仅重绘该预览画布实体，不影响整窗
                     }
                     // 无新帧（静止画面 composite 返回 None）：不 notify，不触发任何重绘 —— 静止态趋近零开销。
