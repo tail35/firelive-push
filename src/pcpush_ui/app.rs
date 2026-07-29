@@ -2471,8 +2471,8 @@ fn notice_bar(app: &PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement 
         })
         .when(app.notice.is_none(), |this| {
             this.child(div().flex().items_center().gap(px(6.0))
-                .child(div().size(px(7.0)).rounded_full().bg(rgb(0x22c55e)))
-                .child(div().text_color(rgb(TEXT_MUTED)).text_xs().child("就绪")))
+                .child(div().size(px(7.0)).rounded_full().bg(rgb(BG_SUCCESS)))
+                .child(div().text_color(rgb(BG_SUCCESS)).text_xs().child("就绪")))
         })
 }
 
@@ -2988,8 +2988,11 @@ fn control_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
 // ════════════ STATUS BAR ════════════
 fn status_bar(app: &PcpushApp) -> impl IntoElement {
     let live = app.is_streaming;
-    // 健康直播用绿色；空闲/已停止用灰
-    let sd = if live { rgb(0x3ba55d) } else { rgb(0x6b7280) };
+    let idle = !live && !app.is_recording;
+    // 直播 LIVE 与空闲「就绪」均用主题成功绿 BG_SUCCESS（与「开始直播」按钮同色）；转码中用灰
+    let sd = if live || idle { rgb(BG_SUCCESS) } else { rgb(0x6b7280) };
+    // 「就绪」文字用绿色，其余状态保持原白字
+    let st_fg = if idle { rgb(BG_SUCCESS) } else { rgba(0xffffff8c) };
     let status_text = if live {
         "LIVE"
     } else if app.is_recording {
@@ -3034,7 +3037,7 @@ fn status_bar(app: &PcpushApp) -> impl IntoElement {
         .gap(px(6.0))
         .flex_shrink_0()
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(sd))
-        .child(div().text_color(rgba(0xffffff8c)).text_sm().child(status_text.to_string()));
+        .child(div().text_color(st_fg).text_sm().child(status_text.to_string()));
     if !dur.is_empty() {
         bar = bar
             .child(sep())
