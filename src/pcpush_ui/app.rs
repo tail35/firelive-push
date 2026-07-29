@@ -220,11 +220,9 @@ impl CamPreview {
 ///
 /// 与 CamPreview 同构；屏幕采集走 `windows-capture`，分辨率由所选显示器物理分辨率决定
 /// （ScreenCapture::new 内部用 Monitor::enumerate 取真实尺寸），请求的 w/h 仅作提示。
-/// 屏幕采集节流间隔：预览态（未推流）8fps，与预览合成定时器对齐。
-/// WGC 60fps 出帧但预览只用 8fps，节流后 ~87% 的 GPU→CPU 回读拷贝直接消失。
-const SCREEN_CAP_INTERVAL_PREVIEW_MS: u64 = 125;
-/// 屏幕采集节流间隔：推流态 30fps，与推流合成节奏（33ms）对齐。
-const SCREEN_CAP_INTERVAL_LIVE_MS: u64 = 33;
+/// 1 秒 = 1000 毫秒（单位换算常数，非帧率参数）。采集/发布间隔一律由 `output_fps()` 推导，
+/// 不写死任何毫秒值，故用户改 30↔60fps 后下一 tick 自动生效。
+pub(crate) const MS_PER_SEC: u64 = 1000;
 
 struct ScreenPreview {
     latest: Arc<Mutex<Option<Arc<VideoFrame>>>>,
@@ -250,8 +248,8 @@ impl ScreenPreview {
         let updated = Arc::new(AtomicBool::new(false));
         let updated_c = updated.clone();
         // 采集节流句柄在 UI 侧创建（ScreenCapture::new 在后台线程里构造，句柄须先于线程存在）。
-        // 初始为预览态 8fps；推流开始后由 sync_screen_capture_interval 调到 33ms。
-        let cap_interval_ms = Arc::new(AtomicU64::new(SCREEN_CAP_INTERVAL_PREVIEW_MS));
+        // 初始为预览态 8fps（125ms）；激活态（直播/录制）由 sync_screen_capture_interval 调到视频设置帧率对应间隔。
+        let cap_interval_ms = Arc::new(AtomicU64::new(MS_PER_SEC / 8));
         let cap_interval_c = cap_interval_ms.clone();
         let sid = source_id.to_string();
         let thread = std::thread::Builder::new()
@@ -306,15 +304,22 @@ impl ScreenPreview {
 ///   这正是 OBS 预览低功耗的核心：N 路视频 → 1 张图 → 1 次上传/帧（此前是 N 路各自上传）。
 
 impl PcpushApp {
-    /// 把所有屏幕采集源的节流间隔与当前推流状态对齐：推流 33ms（30fps）/ 预览 125ms（8fps）。
-    /// 由预览定时器每 tick 调用（幂等、原子 store 开销可忽略），天然覆盖推流开/关/失败回退等
-    /// 全部状态切换路径，无需在每个 toggle 分支单独埋点。
-    pub fn sync_screen_capture_interval(&self) {
-        let ms = if self.is_streaming || self.is_recording {
-            SCREEN_CAP_INTERVAL_LIVE_MS
+    /// 输出帧率（fps）。激活态（直播 / 录制）取视频设置帧率，空闲预览态固定 8fps。
+    /// 每次调用实时读取 `stream_fps`，用户改 30↔60 后下一 tick 立即生效——不写死帧率。
+    pub fn output_fps(&self) -> u32 {
+        if self.is_streaming || self.is_recording {
+            self.stream_fps.max(1)
         } else {
-            SCREEN_CAP_INTERVAL_PREVIEW_MS
-        };
+            8
+        }
+    }
+
+    /// 把所有屏幕采集源的节流间隔与当前激活态对齐：取「视频设置帧率」对应间隔
+    /// （30fps→33ms、60fps→16ms），空闲预览态 8fps→125ms。由预览定时器每 tick 调用
+    /// （幂等、原子 store 开销可忽略），天然覆盖直播/录制开、关、失败回退等全部切换路径。
+    pub fn sync_screen_capture_interval(&self) {
+        let fps = self.output_fps() as u64;
+        let ms = (MS_PER_SEC / fps).max(8); // 下限 8ms，避免极端 fps 导致采集间隔过小
         for sp in self.screen_previews.values() {
             sp.set_capture_interval_ms(ms);
         }
@@ -329,7 +334,7 @@ impl PcpushApp {
     }
 }
 
-pub fn composite_preview(app: &mut PcpushApp) -> Option<Arc<RenderImage>> {
+pub fn composite_preview(app: &mut PcpushApp, want_preview: bool) -> Option<Arc<RenderImage>> {
     let scene = app.scenes.iter().find(|sc| sc.id == app.active_scene_id)?;
     // 收集视频源（含布局），并消费 updated 标志探测是否有新帧
     let mut video_srcs: Vec<(Arc<Mutex<Option<Arc<VideoFrame>>>>, f32, f32, f32, f32)> = Vec::new();
@@ -354,12 +359,29 @@ pub fn composite_preview(app: &mut PcpushApp) -> Option<Arc<RenderImage>> {
     // 空场景（删空源 / 全部隐藏）：标记 empty 且不合成、不渲染，让预览区显示深底。
     let empty = video_srcs.is_empty();
     app.last_composite_empty = empty;
-    // 仅当「场景结构有变化」或「有源且有新帧」时才重合成；否则省 CPU 不重绘。
-    if app.scene_rev == app.last_composite_rev && !any_updated {
-        return None;
-    }
+
+    let active = app.is_streaming || app.is_recording;
+
+    // 空场景：无可见视频源，不合成不发布，预览区显深底。
     if empty {
         app.last_composite_rev = app.scene_rev;
+        return None;
+    }
+
+    // 是否本 tick 需要重新合成：场景结构变化 / 有新帧 / 尚无缓存帧（首次或分辨率切换后）。
+    // 否则为静态画面：激活态下仍要 publish 以保持画布版本号前进（见下），但不重新合成，省 CPU。
+    let need_composite = app.scene_rev != app.last_composite_rev
+        || any_updated
+        || app.last_bgra.is_none();
+
+    if !need_composite {
+        // 静态画面：仅 Arc 克隆复用上一帧再发布一次（零拷贝），画布版本号自增 →
+        // 直播/录制引擎每 tick 都拿到帧，杜绝「静止画面 0 帧」。预览侧不重绘（返回 None）。
+        if active {
+            if let Some(b) = app.last_bgra.clone() {
+                app.live_canvas.publish(b, app.stream_out_w, app.stream_out_h);
+            }
+        }
         return None;
     }
 
@@ -449,15 +471,23 @@ pub fn composite_preview(app: &mut PcpushApp) -> Option<Arc<RenderImage>> {
         Some(img) => img,
         None => return None,
     };
-    // 发布到共享画布：推流引擎读取这张图编码（OBS 式单次合成，预览与推流同源同图）。
-    // ⚡ 仅推流/录制时才发布——空闲预览态没有任何引擎在读这张画布，publish 的整画布
-    //    拷贝（to_vec，1080p ≈8MB/帧）纯属白做；门控后空闲态每帧少一次大拷贝。
-    //    引擎启动后最迟一个合成周期（推流态 33ms）即拿到首帧，无感知延迟。
-    if app.is_streaming || app.is_recording {
-        app.live_canvas.publish(img.as_raw().to_vec(), W, H);
+    // 缓存最近合成帧（一次 8MB 克隆，与旧实现 publish 处等价），静态时零拷贝重发。
+    let arc_bgra = Arc::new(img.as_raw().to_vec());
+    app.last_bgra = Some(arc_bgra.clone());
+    // 发布到共享画布：仅激活态（直播/录制）才发布——空闲预览态无引擎在读这张画布，
+    // publish 的整画布拷贝纯属白做；门控后空闲态每帧少一次大拷贝。
+    // 引擎启动后最迟一个合成周期即拿到首帧，无感知延迟。
+    if active {
+        app.live_canvas.publish(arc_bgra, W, H);
     }
     app.last_composite_rev = app.scene_rev;
-    Some(Arc::new(RenderImage::new(vec![ImageFrame::new(img)])))
+    // 预览按调用方 want_preview 节流（8fps）：被节流跳过的 tick 不构建 RenderImage，
+    // 但画布已在上面 publish，录制/直播照常拿满帧率。
+    if want_preview {
+        Some(Arc::new(RenderImage::new(vec![ImageFrame::new(img)])))
+    } else {
+        None
+    }
 }
 
 /// 单一低频后台心跳（~30fps 定时器，由 `PcpushApp::new` 启动一次）：
@@ -816,6 +846,10 @@ pub struct PcpushApp {
     last_composite_rev: u64,
     /// 上次合成判定：当前活动场景是否无可见视频源（删空/全隐藏）。预览侧据此把 frame 置 None。
     pub(crate) last_composite_empty: bool,
+    /// 上一合成帧的 BGRA 缓存（Arc 共享）：激活态（直播/录制）下静态画面不重新合成，
+    /// 直接复用该 Arc 再 publish 一次（仅 Arc 克隆 + 版本号 +1，零 8MB 拷贝），让画布版本号
+    /// 持续自增，杜绝「静止画面录制/直播 0 帧」；同时作为 LiveCanvas::publish 的零拷贝数据源。
+    last_bgra: Option<Arc<Vec<u8>>>,
     /// 推流输出分辨率（合成器与编码器统一用此分辨率；所见即所推）
     pub stream_out_w: u32,
     pub stream_out_h: u32,
@@ -1048,6 +1082,7 @@ impl PcpushApp {
             scene_rev: 0,
             last_composite_rev: 0,
             last_composite_empty: false,
+            last_bgra: None,
             stream_out_w: out_w,
             stream_out_h: out_h,
             #[cfg(feature = "live")]
@@ -1341,6 +1376,37 @@ impl PcpushApp {
         }
     }
 
+    /// 录制编码模式自动决策：
+    /// - 未开播（独立录制）：无直播编码器可复用 → 恒「自定义编码」。
+    /// - 开播 + 录制并存：若录制编码参数与直播兼容 →「使用直播编码器」（旁路复用直播已转码流，
+    ///   零二次编码）；否则「自定义编码」（录制专属第二套编码器）。
+    #[cfg(feature = "live")]
+    fn decide_rec_enc_mode(&self) -> String {
+        if !self.is_streaming {
+            return "自定义编码".to_string();
+        }
+        if self.rec_encoding_matches_live() {
+            "使用直播编码器".to_string()
+        } else {
+            "自定义编码".to_string()
+        }
+    }
+
+    /// 录制编码参数是否与直播编码参数兼容（同编码器/码控/关键帧/预设/profile/tune/选项/码率/硬件预设）。
+    /// 兼容则可旁路复用直播已转码流，省一次编码。
+    #[cfg(feature = "live")]
+    fn rec_encoding_matches_live(&self) -> bool {
+        self.rec_video_encoder == self.video_encoder
+            && self.rec_rate_control == self.rate_control
+            && self.rec_keyframe_interval == self.keyframe_interval
+            && self.rec_cpu_preset == self.cpu_preset
+            && self.rec_video_profile == self.video_profile
+            && self.rec_video_tune == self.video_tune
+            && self.rec_x264_options == self.x264_options
+            && self.rec_video_bitrate_kbps == self.video_bitrate_kbps
+            && self.rec_hw_preset == self.hw_preset
+    }
+
     /// 构造录制参数快照（独立录制与直播托管录制共用）。录制开关由 self.rec_flag 承载。
     #[cfg(feature = "live")]
     fn build_recording_params(&self) -> RecordingParams {
@@ -1362,7 +1428,7 @@ impl PcpushApp {
             flag: self.rec_flag.clone(),
             out_dir: std::path::PathBuf::from(rec_dir),
             target_format: self.rec_format.clone(),
-            enc_mode: self.rec_enc_mode.clone(),
+            enc_mode: self.decide_rec_enc_mode(),
             video: rec_video,
             video_bitrate_kbps: self.rec_video_bitrate_kbps,
             audio_encoder: self.rec_audio_encoder.clone(),

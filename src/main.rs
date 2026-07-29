@@ -285,7 +285,7 @@ mod rtmp_self_test {
                         frame[i + 3] = 255; // A
                     }
                 }
-                pub_canvas.publish(frame, w, h);
+                pub_canvas.publish(Arc::new(frame), w, h);
                 std::thread::sleep(Duration::from_millis(33));
             }
         });

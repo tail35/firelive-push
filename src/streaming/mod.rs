@@ -88,10 +88,11 @@ impl LiveCanvas {
         })
     }
 
-    /// Compositor 写入最新一帧（BGRA，固定推流分辨率）。调用方持有 Arc，故无需 &mut。
-    pub fn publish(&self, bgra: Vec<u8>, w: u32, h: u32) {
+    /// Compositor 写入最新一帧（BGRA，固定推流分辨率）。调用方已持有 Arc，入参直接吃 Arc，
+    /// 省去每次 publish 时 `Arc::new(Vec)` 的 ~8MB 分配；静态画面复用同一 Arc 仅克隆引用（O(1)）。
+    pub fn publish(&self, bgra: Arc<Vec<u8>>, w: u32, h: u32) {
         if let Ok(mut g) = self.bgra.lock() {
-            *g = Some(Arc::new(bgra));
+            *g = Some(bgra);
         }
         if let Ok(mut g) = self.width.lock() {
             *g = w;
