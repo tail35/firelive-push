@@ -128,8 +128,10 @@ pub struct RecordingParams {
     pub out_dir: PathBuf,
     /// 目标封装格式显示名（MP4 / MKV / FLV / TS）。
     pub target_format: String,
-    /// 编码模式：自定义编码 | 使用直播编码器。
-    pub enc_mode: String,
+    /// 视频编码模式：自定义编码 | 使用直播编码器（"自动" 已在 build_recording_params 解析为具体值）。
+    pub video_enc_mode: String,
+    /// 音频编码模式：自定义编码 | 使用直播编码器（与视频编码模式相互独立）。
+    pub audio_enc_mode: String,
     /// 自定义编码时的视频编码参数（使用直播编码器时忽略）。
     pub video: VideoEncodingSettings,
     pub video_bitrate_kbps: u32,
@@ -614,7 +616,10 @@ impl StreamingEngine {
                             recorder = Some(rec);
                             rec_video_enc2 = v2;
                             rec_audio_enc2 = a2;
-                            log::info!("[Recorder] 录制已启动（模式：{}）", r.enc_mode);
+                            log::info!(
+                                "[Recorder] 录制已启动（视频={} 音频={}）",
+                                r.video_enc_mode, r.audio_enc_mode
+                            );
                         }
                         Err(e) => log::error!("[Recorder] 启动失败：{}", e),
                     }
@@ -676,7 +681,7 @@ impl StreamingEngine {
                                 if let Some(rec) = recorder.as_mut() {
                                     let use_live = recording
                                         .as_ref()
-                                        .map(|r| r.enc_mode == "使用直播编码器")
+                                        .map(|r| r.video_enc_mode == "使用直播编码器")
                                         .unwrap_or(true);
                                     if use_live {
                                         for pkt in &packets {
@@ -744,7 +749,7 @@ impl StreamingEngine {
                             if let Some(rec) = recorder.as_mut() {
                                 let use_live = recording
                                     .as_ref()
-                                    .map(|r| r.enc_mode == "使用直播编码器")
+                                    .map(|r| r.audio_enc_mode == "使用直播编码器")
                                     .unwrap_or(true);
                                 if use_live {
                                     for apkt in &aac_packets {
@@ -929,17 +934,12 @@ fn start_recording(
     let ffmt = recorder::ffmpeg_format_of(&r.target_format);
     // 注意：先以编码器上下文开 .ts muxer（借用 v/a 的 context），再把 v/a 整体 move 出去
     // 作为第二套编码器（自定义编码模式用）。这样避免「先借 context 再 move 自身」的冲突。
-    let (rec, v2, a2) = if r.enc_mode == "使用直播编码器" {
-        let rec = recorder::Recorder::start(
-            &ts_path,
-            &target_path,
-            ffmt,
-            video_enc.context(),
-            Some(audio_enc.context()),
-        )?;
-        (rec, None, None)
-    } else {
-        let v = encoder::VideoEncoder::new(
+    let video_use_live = r.video_enc_mode == "使用直播编码器";
+    let audio_use_live = r.audio_enc_mode == "使用直播编码器";
+
+    // 视频 / 音频各自的「自定义编码」第二套编码器，按需独立创建（失败则该路回退到直播对应流）。
+    let mut v2 = if !video_use_live {
+        match encoder::VideoEncoder::new(
             config.output_width,
             config.output_height,
             config.output_width,
@@ -947,42 +947,58 @@ fn start_recording(
             config.fps,
             r.video.clone(),
             r.video_bitrate_kbps,
-        );
-        let a = encoder::AudioEncoder::new(
+        ) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("[Recorder] 录制视频自定义编码器创建失败，回退直播视频流：{}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut a2 = if !audio_use_live {
+        match encoder::AudioEncoder::new(
             &r.audio_encoder,
             config.audio_sample_rate,
             config.audio_channels,
             r.audio_bitrate_kbps,
-        );
-        match (v, a) {
-            (Ok(v), Ok(a)) => {
-                log::info!(
-                    "[Recorder] 自定义编码：视频={} 音频={}",
-                    r.video.encoder,
-                    r.audio_encoder
-                );
-                let rec = recorder::Recorder::start(
-                    &ts_path,
-                    &target_path,
-                    ffmt,
-                    v.context(),
-                    Some(a.context()),
-                )?;
-                (rec, Some(v), Some(a))
-            }
-            _ => {
-                log::warn!("[Recorder] 自定义编码创建失败，回退使用直播编码器");
-                let rec = recorder::Recorder::start(
-                    &ts_path,
-                    &target_path,
-                    ffmt,
-                    video_enc.context(),
-                    Some(audio_enc.context()),
-                )?;
-                (rec, None, None)
+        ) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                log::warn!("[Recorder] 录制音频自定义编码器创建失败，回退直播音频流：{}", e);
+                None
             }
         }
+    } else {
+        None
     };
+
+    // 时钟对齐：当某一路实际走直播旁路、另一路为自定义时，把自定义流对齐到旁路流的同源时钟，
+    // 避免混合模式（如视频=直播、音频=自定义）下录出来音视频存在恒定偏移。
+    if let Some(a) = a2.as_mut() {
+        if v2.is_none() {
+            a.set_rendered_samples(audio_enc.rendered_samples());
+        }
+    }
+    if let Some(v) = v2.as_mut() {
+        if a2.is_none() {
+            v.set_start_time(video_enc.start_time());
+        }
+    }
+
+    let v_ctx = v2.as_ref().map(|e| e.context()).unwrap_or_else(|| video_enc.context());
+    let a_ctx = a2.as_ref().map(|e| e.context()).unwrap_or_else(|| audio_enc.context());
+    let rec = recorder::Recorder::start(&ts_path, &target_path, ffmt, v_ctx, Some(a_ctx))?;
+    if v2.is_some() || a2.is_some() {
+        log::info!(
+            "[Recorder] 编码模式 视频={} 音频={}（实际：视频{} 音频{}）",
+            r.video_enc_mode, r.audio_enc_mode,
+            if v2.is_some() { "自定义" } else { "直播旁路" },
+            if a2.is_some() { "自定义" } else { "直播旁路" },
+        );
+    }
     Ok((rec, v2, a2))
 }
 

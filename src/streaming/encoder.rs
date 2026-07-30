@@ -216,6 +216,15 @@ impl VideoEncoder {
         (self.output_width, self.output_height)
     }
 
+    /// 暴露/覆写编码器时钟起点，供录制「视频自定义 + 音频直播旁路」时
+    /// 把自定义视频流对齐到直播视频时钟（避免与旁路音频产生恒定偏移）。
+    pub fn start_time(&self) -> Instant {
+        self.start_time
+    }
+    pub fn set_start_time(&mut self, t: Instant) {
+        self.start_time = t;
+    }
+
     /// 暴露底层 ffmpeg 编码器上下文，供 RTMP muxer 拷入 codecpar（SPS/PPS 等）。
     pub fn context(&self) -> &ffmpeg::codec::Context {
         self.encoder.as_ref()
@@ -312,6 +321,15 @@ impl AudioEncoder {
     /// AAC 帧样本数（混音总线据此做整帧对齐）。
     pub fn frame_samples(&self) -> usize {
         self.frame_samples
+    }
+
+    /// 暴露/覆写已渲染样本数，供录制「音频自定义 + 视频直播旁路」时
+    /// 把自定义音频流对齐到直播音频时钟（避免与旁路视频产生恒定偏移）。
+    pub fn rendered_samples(&self) -> u64 {
+        self.rendered_samples
+    }
+    pub fn set_rendered_samples(&mut self, n: u64) {
+        self.rendered_samples = n;
     }
 
     /// Encode raw PCM f32 to AAC

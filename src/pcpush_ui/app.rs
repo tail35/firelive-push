@@ -903,8 +903,9 @@ pub struct PcpushApp {
     // ── 录制设置（录制参数 / 视频编码参数 / 音频编码参数；下次录制生效）──
     pub rec_format: String,
     pub rec_path: String,
-    // 录制编码模式：自定义编码 | 使用直播编码器（不二次编码，直接封装直播输出流）
-    pub rec_enc_mode: String,
+    // 录制编码模式（视频/音频各自独立）：自动 | 自定义编码 | 使用直播编码器
+    pub rec_video_enc_mode: String,
+    pub rec_audio_enc_mode: String,
     pub rec_video_encoder: String,
     pub rec_rate_control: String,
     pub rec_keyframe_interval: u32,
@@ -1004,10 +1005,11 @@ impl PcpushApp {
         let hw_preset = session.as_ref().map(|s| s.hw_preset.clone()).unwrap_or_else(|| "p4（默认）".to_string());
         let hw_tune = session.as_ref().map(|s| s.hw_tune.clone()).unwrap_or_else(|| "hq".to_string());
 
-        // 录制设置（持久化于 Session，缺省回退；录制默认「自定义编码」，与直播编码参数相互独立）
+        // 录制设置（持久化于 Session，缺省回退；编码模式默认「自动」，与直播编码参数相互独立）
         let rec_format = session.as_ref().map(|s| s.rec_format.clone()).unwrap_or_else(|| "MP4".to_string());
         let rec_path = session.as_ref().map(|s| s.rec_path.clone()).unwrap_or_else(|| crate::pcpush_ui::config::default_rec_dir());
-        let rec_enc_mode = session.as_ref().map(|s| s.rec_enc_mode.clone()).unwrap_or_else(|| "自定义编码".to_string());
+        let rec_video_enc_mode = session.as_ref().map(|s| s.rec_video_enc_mode.clone()).unwrap_or_else(|| "自动".to_string());
+        let rec_audio_enc_mode = session.as_ref().map(|s| s.rec_audio_enc_mode.clone()).unwrap_or_else(|| "自动".to_string());
         let rec_video_encoder = session.as_ref().map(|s| s.rec_video_encoder.clone()).unwrap_or_else(|| "libx264".to_string());
         let rec_rate_control = session.as_ref().map(|s| s.rec_rate_control.clone()).unwrap_or_else(|| "CBR".to_string());
         let rec_keyframe_interval = session.as_ref().map(|s| s.rec_keyframe_interval).unwrap_or(2);
@@ -1120,7 +1122,8 @@ impl PcpushApp {
             // ── 录制设置 ──
             rec_format,
             rec_path,
-            rec_enc_mode,
+            rec_video_enc_mode,
+            rec_audio_enc_mode,
             rec_video_encoder,
             rec_rate_control,
             rec_keyframe_interval,
@@ -1379,21 +1382,40 @@ impl PcpushApp {
 
     /// 录制编码模式自动决策：
     /// - 未开播（独立录制）：无直播编码器可复用 → 恒「自定义编码」。
-    /// - 开播 + 录制并存：若录制编码参数与直播兼容 →「使用直播编码器」（旁路复用直播已转码流，
-    ///   零二次编码）；否则「自定义编码」（录制专属第二套编码器）。
+    /// 解析「录制视频编码模式」：用户选「自动」时按参数兼容回退到直播旁路或自定义；
+    /// 选了明确模式则直接采纳。无直播时只能自定义。
     #[cfg(feature = "live")]
-    fn decide_rec_enc_mode(&self) -> String {
-        if !self.is_streaming {
-            return "自定义编码".to_string();
+    fn resolve_video_enc_mode(&self) -> String {
+        if self.rec_video_enc_mode == "自动" {
+            if !self.is_streaming {
+                return "自定义编码".to_string();
+            }
+            return if self.rec_encoding_matches_live() {
+                "使用直播编码器".to_string()
+            } else {
+                "自定义编码".to_string()
+            };
         }
-        if self.rec_encoding_matches_live() {
-            "使用直播编码器".to_string()
-        } else {
-            "自定义编码".to_string()
-        }
+        self.rec_video_enc_mode.clone()
     }
 
-    /// 录制编码参数是否与直播编码参数兼容（同编码器/码控/关键帧/预设/profile/tune/选项/码率/硬件预设）。
+    /// 解析「录制音频编码模式」：与视频同理，按音频参数兼容（编码器名 + 码率；采样率/声道共用混音总线）判定。
+    #[cfg(feature = "live")]
+    fn resolve_audio_enc_mode(&self) -> String {
+        if self.rec_audio_enc_mode == "自动" {
+            if !self.is_streaming {
+                return "自定义编码".to_string();
+            }
+            return if self.rec_audio_matches_live() {
+                "使用直播编码器".to_string()
+            } else {
+                "自定义编码".to_string()
+            };
+        }
+        self.rec_audio_enc_mode.clone()
+    }
+
+    /// 录制视频编码参数是否与直播兼容（同编码器/码控/关键帧/预设/profile/tune/选项/码率/硬件预设）。
     /// 兼容则可旁路复用直播已转码流，省一次编码。
     #[cfg(feature = "live")]
     fn rec_encoding_matches_live(&self) -> bool {
@@ -1406,6 +1428,13 @@ impl PcpushApp {
             && self.rec_x264_options == self.x264_options
             && self.rec_video_bitrate_kbps == self.video_bitrate_kbps
             && self.rec_hw_preset == self.hw_preset
+    }
+
+    /// 录制音频编码参数是否与直播兼容（编码器名 + 码率；采样率/声道共用混音总线，恒一致）。
+    #[cfg(feature = "live")]
+    fn rec_audio_matches_live(&self) -> bool {
+        self.rec_audio_encoder == self.audio_encoder
+            && self.rec_audio_bitrate_kbps == self.audio_bitrate_kbps
     }
 
     /// 构造录制参数快照（独立录制与直播托管录制共用）。录制开关由 self.rec_flag 承载。
@@ -1429,7 +1458,8 @@ impl PcpushApp {
             flag: self.rec_flag.clone(),
             out_dir: std::path::PathBuf::from(rec_dir),
             target_format: self.rec_format.clone(),
-            enc_mode: self.decide_rec_enc_mode(),
+            video_enc_mode: self.resolve_video_enc_mode(),
+            audio_enc_mode: self.resolve_audio_enc_mode(),
             video: rec_video,
             video_bitrate_kbps: self.rec_video_bitrate_kbps,
             audio_encoder: self.rec_audio_encoder.clone(),
@@ -1775,7 +1805,8 @@ impl PcpushApp {
         &mut self,
         rec_format: String,
         rec_path: String,
-        rec_enc_mode: String,
+        rec_video_enc_mode: String,
+        rec_audio_enc_mode: String,
         rec_video_encoder: String,
         rec_rate_control: String,
         rec_keyframe_interval: u32,
@@ -1791,7 +1822,8 @@ impl PcpushApp {
     ) {
         self.rec_format = rec_format;
         self.rec_path = rec_path;
-        self.rec_enc_mode = rec_enc_mode;
+        self.rec_video_enc_mode = rec_video_enc_mode;
+        self.rec_audio_enc_mode = rec_audio_enc_mode;
         self.rec_video_encoder = rec_video_encoder;
         self.rec_rate_control = rec_rate_control;
         self.rec_keyframe_interval = rec_keyframe_interval;
@@ -1807,7 +1839,8 @@ impl PcpushApp {
         save_recording_settings(
             &self.rec_format,
             &self.rec_path,
-            &self.rec_enc_mode,
+            &self.rec_video_enc_mode,
+            &self.rec_audio_enc_mode,
             &self.rec_video_encoder,
             &self.rec_rate_control,
             self.rec_keyframe_interval,

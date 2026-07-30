@@ -158,7 +158,10 @@ fn recorder_main_loop(
             match recorder::Recorder::start(&ts_path, &target_path, ffmt, video_enc.context(), Some(audio_enc.context())) {
                 Ok(rec2) => {
                     recorder = Some(rec2);
-                    log::info!("[RecorderEngine] 录制已启动（模式：{}）", rec.enc_mode);
+                    log::info!(
+                        "[RecorderEngine] 录制已启动（视频={} 音频={}）",
+                        rec.video_enc_mode, rec.audio_enc_mode
+                    );
                 }
                 Err(e) => log::error!("[RecorderEngine] 启动失败：{}", e),
             }

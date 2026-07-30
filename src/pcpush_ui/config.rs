@@ -37,7 +37,8 @@ fn def_hw_tune() -> String { "hq".to_string() }
 // ── 录制设置默认值（录制参数 / 视频编码参数 / 音频编码参数）──
 fn def_rec_format() -> String { "MP4".to_string() }
 fn def_rec_path() -> String { default_rec_dir() }
-fn def_rec_enc_mode() -> String { "自定义编码".to_string() }
+fn def_rec_video_enc_mode() -> String { "自动".to_string() }
+fn def_rec_audio_enc_mode() -> String { "自动".to_string() }
 
 /// 默认录制目录：系统视频库下的 firepush 子目录（跨平台，运行时解析）。
 /// 无视频库时回退到当前目录下的 Recordings。
@@ -96,8 +97,9 @@ pub struct Session {
     // ── 录制设置（录制参数 / 视频编码参数 / 音频编码参数；下次录制生效）──
     #[serde(default = "def_rec_format")] pub rec_format: String,
     #[serde(default = "def_rec_path")] pub rec_path: String,
-    // 录制编码模式：自定义编码 | 使用直播编码器（使用直播编码器时不二次编码，直接封装直播输出流）
-    #[serde(default = "def_rec_enc_mode")] pub rec_enc_mode: String,
+    // 录制编码模式（视频/音频各自独立）：自动 | 自定义编码 | 使用直播编码器
+    #[serde(default = "def_rec_video_enc_mode")] pub rec_video_enc_mode: String,
+    #[serde(default = "def_rec_audio_enc_mode")] pub rec_audio_enc_mode: String,
     #[serde(default = "def_video_encoder")] pub rec_video_encoder: String,
     #[serde(default = "def_rate_control")] pub rec_rate_control: String,
     #[serde(default = "def_keyframe_interval")] pub rec_keyframe_interval: u32,
@@ -150,7 +152,8 @@ impl Default for Session {
             hw_tune: def_hw_tune(),
             rec_format: def_rec_format(),
             rec_path: def_rec_path(),
-            rec_enc_mode: def_rec_enc_mode(),
+            rec_video_enc_mode: def_rec_video_enc_mode(),
+            rec_audio_enc_mode: def_rec_audio_enc_mode(),
             rec_video_encoder: def_video_encoder(),
             rec_rate_control: def_rate_control(),
             rec_keyframe_interval: def_keyframe_interval(),
@@ -214,7 +217,8 @@ pub struct Prefs {
     #[serde(default = "def_hw_tune")] pub hw_tune: String,
     #[serde(default = "def_rec_format")] pub rec_format: String,
     #[serde(default = "def_rec_path")] pub rec_path: String,
-    #[serde(default = "def_rec_enc_mode")] pub rec_enc_mode: String,
+    #[serde(default = "def_rec_video_enc_mode")] pub rec_video_enc_mode: String,
+    #[serde(default = "def_rec_audio_enc_mode")] pub rec_audio_enc_mode: String,
     #[serde(default = "def_video_encoder")] pub rec_video_encoder: String,
     #[serde(default = "def_rate_control")] pub rec_rate_control: String,
     #[serde(default = "def_keyframe_interval")] pub rec_keyframe_interval: u32,
@@ -246,7 +250,7 @@ impl Default for Prefs {
             x264_options: def_x264_options(), audio_encoder: def_audio_encoder(),
             video_bitrate_kbps: def_video_bitrate(), audio_bitrate_kbps: def_audio_bitrate(),
             hw_preset: def_hw_preset(), hw_tune: def_hw_tune(),
-            rec_format: def_rec_format(), rec_path: def_rec_path(), rec_enc_mode: def_rec_enc_mode(),
+            rec_format: def_rec_format(), rec_path: def_rec_path(), rec_video_enc_mode: def_rec_video_enc_mode(), rec_audio_enc_mode: def_rec_audio_enc_mode(),
             rec_video_encoder: def_video_encoder(), rec_rate_control: def_rate_control(),
             rec_keyframe_interval: def_keyframe_interval(), rec_cpu_preset: def_cpu_preset(),
             rec_video_profile: def_video_profile(), rec_video_tune: def_video_tune(),
@@ -295,7 +299,8 @@ fn session_from(ls: LoginSession, pf: Prefs) -> Session {
         hw_tune: pf.hw_tune,
         rec_format: pf.rec_format,
         rec_path: pf.rec_path,
-        rec_enc_mode: pf.rec_enc_mode,
+        rec_video_enc_mode: pf.rec_video_enc_mode,
+        rec_audio_enc_mode: pf.rec_audio_enc_mode,
         rec_video_encoder: pf.rec_video_encoder,
         rec_rate_control: pf.rec_rate_control,
         rec_keyframe_interval: pf.rec_keyframe_interval,
@@ -342,7 +347,8 @@ fn prefs_from(s: &Session) -> Prefs {
         hw_tune: s.hw_tune.clone(),
         rec_format: s.rec_format.clone(),
         rec_path: s.rec_path.clone(),
-        rec_enc_mode: s.rec_enc_mode.clone(),
+        rec_video_enc_mode: s.rec_video_enc_mode.clone(),
+        rec_audio_enc_mode: s.rec_audio_enc_mode.clone(),
         rec_video_encoder: s.rec_video_encoder.clone(),
         rec_rate_control: s.rec_rate_control.clone(),
         rec_keyframe_interval: s.rec_keyframe_interval,
@@ -673,7 +679,8 @@ pub fn save_encoding_settings(
 pub fn save_recording_settings(
     rec_format: &str,
     rec_path: &str,
-    rec_enc_mode: &str,
+    rec_video_enc_mode: &str,
+    rec_audio_enc_mode: &str,
     rec_video_encoder: &str,
     rec_rate_control: &str,
     rec_keyframe_interval: u32,
@@ -690,7 +697,8 @@ pub fn save_recording_settings(
     let mut pf = load_prefs();
     pf.rec_format = rec_format.to_string();
     pf.rec_path = rec_path.to_string();
-    pf.rec_enc_mode = rec_enc_mode.to_string();
+    pf.rec_video_enc_mode = rec_video_enc_mode.to_string();
+    pf.rec_audio_enc_mode = rec_audio_enc_mode.to_string();
     pf.rec_video_encoder = rec_video_encoder.to_string();
     pf.rec_rate_control = rec_rate_control.to_string();
     pf.rec_keyframe_interval = rec_keyframe_interval;
