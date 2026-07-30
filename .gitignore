@@ -4,3 +4,5 @@ selftest.log
 selftest2.log
 firepush_screen.log
 release_build*.log
+target_verify/
+target/.rustc_info.json
