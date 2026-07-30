@@ -128,7 +128,7 @@ pub struct RecordingParams {
     pub out_dir: PathBuf,
     /// 目标封装格式显示名（MP4 / MKV / FLV / TS）。
     pub target_format: String,
-    /// 视频编码模式：自定义编码 | 使用直播编码器（"自动" 已在 build_recording_params 解析为具体值）。
+    /// 视频编码模式：自定义编码 | 使用直播编码器（由用户在录制设置中显式选择，不再有「自动」自动解析）。
     pub video_enc_mode: String,
     /// 音频编码模式：自定义编码 | 使用直播编码器（与视频编码模式相互独立）。
     pub audio_enc_mode: String,

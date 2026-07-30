@@ -60,6 +60,10 @@ pub struct Recorder {
     /// 视频/音频各自维护独立的最新 DTS，避免两路互相顶高导致单流内部非单调。
     last_video_dts: i64,
     last_audio_dts: i64,
+    /// 第一个写入包的 ts_ms，作为全局时间基线。视频/音频都减去同一基线，
+    /// 使录制文件 PTS 从 ~0 起（修复开播已久再录制时 PTS 绝对值过大、TS→MP4
+    /// 拷贝后 fps/码率被算崩的问题），同时因两路共用同一基线，相对偏移不变 → 音画同步不破。
+    epoch: Option<i64>,
 }
 
 impl Recorder {
@@ -113,6 +117,7 @@ impl Recorder {
             target_ffmt: target_ffmt.to_string(),
             last_video_dts: 0,
             last_audio_dts: 0,
+            epoch: None,
         })
     }
 
@@ -120,9 +125,14 @@ impl Recorder {
         if data.is_empty() {
             return Ok(());
         }
+        if self.epoch.is_none() {
+            self.epoch = Some(ts_ms as i64);
+            log::info!("[Recorder] 视频时间戳归零基线 epoch={}ms", ts_ms);
+        }
         let mut pkt = Packet::copy(data);
         pkt.set_stream(self.video_index);
-        let ts = (ts_ms as i64).max(self.last_video_dts);
+        let rel = (ts_ms as i64) - self.epoch.unwrap();
+        let ts = rel.max(self.last_video_dts);
         self.last_video_dts = ts;
         pkt.set_pts(Some(ts));
         pkt.set_dts(Some(ts));
@@ -148,9 +158,14 @@ impl Recorder {
         if data.is_empty() {
             return Ok(());
         }
+        if self.epoch.is_none() {
+            self.epoch = Some(ts_ms as i64);
+            log::info!("[Recorder] 音频时间戳归零基线 epoch={}ms", ts_ms);
+        }
         let mut pkt = Packet::copy(data);
         pkt.set_stream(idx);
-        let ts = (ts_ms as i64).max(self.last_audio_dts);
+        let rel = (ts_ms as i64) - self.epoch.unwrap();
+        let ts = rel.max(self.last_audio_dts);
         self.last_audio_dts = ts;
         pkt.set_pts(Some(ts));
         pkt.set_dts(Some(ts));

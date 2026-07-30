@@ -1140,11 +1140,14 @@ impl SettingsWindow {
             None => ("libx264".to_string(), "CBR".to_string(), 2u32, "medium".to_string(),
                      "main".to_string(), "film".to_string(), "bframes=0".to_string(),
                      "aac".to_string(), 2500u32, 48u32,
-                     "MP4".to_string(), crate::pcpush_ui::config::default_rec_dir(), "自动".to_string(), "自动".to_string(),
+                     "MP4".to_string(), crate::pcpush_ui::config::default_rec_dir(), "自定义编码".to_string(), "自定义编码".to_string(),
                      "libx264".to_string(), "CBR".to_string(), 2u32, "medium".to_string(),
                      "main".to_string(), "film".to_string(), "bframes=0".to_string(),
                      "aac".to_string(), 2500u32, 48u32, "p4（默认）".to_string(), "hq".to_string()),
         };
+        // 兜底：旧版曾把录制编码模式存为「自动」（该选项已移除），统一回落到「自定义编码」。
+        let rvem = if REC_ENC_MODES.contains(&rvem.as_str()) { rvem } else { "自定义编码".to_string() };
+        let raem = if REC_ENC_MODES.contains(&raem.as_str()) { raem } else { "自定义编码".to_string() };
         let vencs = probe_video_encoders();
         let aencs = probe_audio_encoders();
         let video_encoder = cx.new(|cx| SelectState::new(vencs.clone(), Some(IndexPath::new(idx_of(&vencs, &ve))), window, cx));
@@ -1351,8 +1354,8 @@ impl SettingsWindow {
         // 录制设置（录制参数 + 视频编码参数 + 音频编码参数），从子标签控件读取
         let rec_format = self.rec_format.read(cx).selected_value().copied().unwrap_or("MP4").to_string();
         let rec_path = self.rec_path_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-        let rec_video_enc_mode = self.rec_video_enc_mode.read(cx).selected_value().copied().unwrap_or("自动").to_string();
-        let rec_audio_enc_mode = self.rec_audio_enc_mode.read(cx).selected_value().copied().unwrap_or("自动").to_string();
+        let rec_video_enc_mode = self.rec_video_enc_mode.read(cx).selected_value().copied().unwrap_or("自定义编码").to_string();
+        let rec_audio_enc_mode = self.rec_audio_enc_mode.read(cx).selected_value().copied().unwrap_or("自定义编码").to_string();
         let rec_video_encoder = self.rec_video_encoder.read(cx).selected_value().copied().unwrap_or("libx264").to_string();
         let rec_rate_control = self.rec_rate_control.read(cx).selected_value().copied().unwrap_or("CBR").to_string();
         let rec_keyframe_interval = self.rec_keyframe_input.as_ref()
@@ -1527,14 +1530,14 @@ impl Render for SettingsWindow {
                                                 let v = self.rec_video_encoder.read(cx).selected_value().copied().unwrap_or("libx264");
                                                 v == "libx264" || v == "libx265"
                                             };
-                                            let use_live = self.rec_video_enc_mode.read(cx).selected_value().copied().unwrap_or("自动") == "使用直播编码器";
+                                            let use_live = self.rec_video_enc_mode.read(cx).selected_value().copied().unwrap_or("自定义编码") == "使用直播编码器";
                                             rec_video_tab(use_live, &self.rec_video_enc_mode, &self.rec_video_encoder, &self.video_res_sel,
                                                 &self.rec_rate_control, self.rec_video_bitrate_input.as_ref().unwrap().clone(),
                                                 self.rec_keyframe_input.as_ref().unwrap().clone(), &self.rec_cpu_preset, &self.rec_video_profile,
                                                 &self.rec_video_tune, self.rec_x264_options_input.as_ref().unwrap().clone(), &self.rec_hw_preset, &self.rec_hw_tune, is_sw, cx)
                                         }
                                         2 => {
-                                            let use_live = self.rec_audio_enc_mode.read(cx).selected_value().copied().unwrap_or("自动") == "使用直播编码器";
+                                            let use_live = self.rec_audio_enc_mode.read(cx).selected_value().copied().unwrap_or("自定义编码") == "使用直播编码器";
                                             rec_audio_tab(use_live, &self.rec_audio_enc_mode, &self.rec_audio_encoder, self.rec_audio_bitrate_input.as_ref().unwrap().clone(), cx)
                                         }
                                         _ => div().into_any_element(),
@@ -1660,7 +1663,7 @@ const HW_PRESETS: &[&'static str] = &[
 ];
 const HW_TUNES: &[&'static str] = &["hq", "ll（低延迟）", "ull（超低延迟）", "lossless"];
 // 录制编码模式：自定义编码（录制独立编码）/ 使用直播编码器（不二次编码，直接封装直播输出流）
-const REC_ENC_MODES: &[&'static str] = &["自动", "自定义编码", "使用直播编码器"];
+const REC_ENC_MODES: &[&'static str] = &["自定义编码", "使用直播编码器"];
 
 /// 读取启动后台探测写入的编码器缓存（打开级：已验证硬件真实存在）。
 /// 在 `#[cfg(feature = "live")]` 下从 %APPDATA%/firepush/config/encoders_cache.json 读取；

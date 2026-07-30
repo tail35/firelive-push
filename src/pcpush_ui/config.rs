@@ -37,8 +37,8 @@ fn def_hw_tune() -> String { "hq".to_string() }
 // ── 录制设置默认值（录制参数 / 视频编码参数 / 音频编码参数）──
 fn def_rec_format() -> String { "MP4".to_string() }
 fn def_rec_path() -> String { default_rec_dir() }
-fn def_rec_video_enc_mode() -> String { "自动".to_string() }
-fn def_rec_audio_enc_mode() -> String { "自动".to_string() }
+fn def_rec_video_enc_mode() -> String { "自定义编码".to_string() }
+fn def_rec_audio_enc_mode() -> String { "自定义编码".to_string() }
 
 /// 默认录制目录：系统视频库下的 firepush 子目录（跨平台，运行时解析）。
 /// 无视频库时回退到当前目录下的 Recordings。
