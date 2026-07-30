@@ -251,15 +251,21 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
     pub fn new(
+        encoder_name: &str,
         sample_rate: u32,
         channels: u16,
         bitrate_kbps: u32,
     ) -> Result<Self, StreamingError> {
         ffmpeg::init().map_err(|e| StreamingError::Encoder(format!("ffmpeg::init: {}", e)))?;
 
-        let codec = encoder::find(codec::Id::AAC)
+        // 按设置里的音频编码器名称查找；找不到时回退到 AAC（原生一定存在），
+        // 确保录制/推流设置里选的音频编码器真正生效（此前写死 AAC，选项被静默忽略）。
+        let codec = encoder::find_by_name(encoder_name)
+            .or_else(|| encoder::find(codec::Id::AAC))
             .or_else(|| encoder::find_by_name("aac"))
-            .ok_or_else(|| StreamingError::Encoder("AAC encoder not found".to_string()))?;
+            .ok_or_else(|| {
+                StreamingError::Encoder(format!("音频编码器未找到: {}", encoder_name))
+            })?;
 
         let ctx = codec::context::Context::new_with_codec(codec);
         let mut encoder = ctx
@@ -283,7 +289,8 @@ impl AudioEncoder {
         let frame_size = opened.frame_size() as usize;
 
         log::info!(
-            "[AudioEncoder] {}ch/{}Hz/{}kbps, frame_size={}",
+            "[AudioEncoder] encoder={} {}ch/{}Hz/{}kbps, frame_size={}",
+            encoder_name,
             channels,
             sample_rate,
             bitrate_kbps,

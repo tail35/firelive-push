@@ -90,7 +90,7 @@ fn recorder_main_loop(
             return;
         }
     };
-    let mut audio_enc = match AudioEncoder::new(config.audio_sample_rate, config.audio_channels, rec.audio_bitrate_kbps) {
+    let mut audio_enc = match AudioEncoder::new(rec.audio_encoder.as_str(), config.audio_sample_rate, config.audio_channels, rec.audio_bitrate_kbps) {
         Ok(e) => e,
         Err(e) => {
             log::error!("[RecorderEngine] 音频编码器错误: {}", e);
@@ -146,7 +146,6 @@ fn recorder_main_loop(
     let mut was_recording = false;
     let frame_interval = Duration::from_nanos(1_000_000_000 / config.fps as u64);
     let mut next_frame_time = Instant::now();
-    let mut last_canvas_version: u64 = 0;
 
     while running.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -169,27 +168,28 @@ fn recorder_main_loop(
         was_recording = rec_on;
 
         // 视频：读共享画布（绝不二次采集设备）→ 录制专属编码器 → 写 .ts
+        // 按固定节奏（config.fps）每 tick 编码「画布当前最新帧」：不再用版本号门控，
+        // 避免画布发布时钟与录制时钟相位漂移导致掉帧（实测仅 ~21fps、音视频逐渐不同步）。
+        // 画布发布节奏 = output_fps = config.fps，二者同频，正常态每 tick 拿到新帧；
+        // 偶尔相位错位时编码到上一帧（重复帧）也比丢帧好，可保证 fps 与音视频同步。
+        // 首帧 PTS 由 start_time 起算，消除此前开头 ~2.4s 视频晚于音频的同步瑕疵。
         if now >= next_frame_time {
-            let ver = canvas.version();
-            if ver != last_canvas_version {
-                last_canvas_version = ver;
-                if let Some((bgra, w, h)) = canvas.latest() {
-                    let frame = VideoFrame {
-                        data: (*bgra).clone(),
-                        width: w,
-                        height: h,
-                        timestamp_ms: start_time.elapsed().as_millis() as u64,
-                    };
-                    match video_enc.encode(&frame) {
-                        Ok(packets) => {
-                            if let Some(rec2) = recorder.as_mut() {
-                                for pkt in &packets {
-                                    let _ = rec2.write_video(&pkt.data, pkt.timestamp_ms as u32, pkt.is_keyframe);
-                                }
+            if let Some((bgra, w, h)) = canvas.latest() {
+                let frame = VideoFrame {
+                    data: (*bgra).clone(),
+                    width: w,
+                    height: h,
+                    timestamp_ms: start_time.elapsed().as_millis() as u64,
+                };
+                match video_enc.encode(&frame) {
+                    Ok(packets) => {
+                        if let Some(rec2) = recorder.as_mut() {
+                            for pkt in &packets {
+                                let _ = rec2.write_video(&pkt.data, pkt.timestamp_ms as u32, pkt.is_keyframe);
                             }
                         }
-                        Err(e) => log::error!("[RecorderEngine] 视频编码：{}", e),
                     }
+                    Err(e) => log::error!("[RecorderEngine] 视频编码：{}", e),
                 }
             }
             next_frame_time = now + frame_interval;

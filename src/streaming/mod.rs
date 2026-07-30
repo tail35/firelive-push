@@ -158,6 +158,8 @@ pub struct StreamingConfig {
     pub audio_sample_rate: u32,
     pub audio_channels: u16,
     pub audio_bitrate_kbps: u32,
+    /// 音频编码器名称（如 "aac"/"libopus"/"libmp3lame"），由录制/推流设置决定，传给 AudioEncoder::new。
+    pub audio_encoder: String,
 
     pub rtmp_primary_url: String,
     pub rtmp_backup_url: Option<String>,
@@ -191,6 +193,7 @@ impl Default for StreamingConfig {
             audio_sample_rate: 44100,
             audio_channels: 2,
             audio_bitrate_kbps: 48,
+            audio_encoder: "aac".to_string(),
             rtmp_primary_url: String::new(),
             rtmp_backup_url: None,
             test_tone: false,
@@ -432,8 +435,6 @@ impl StreamingEngine {
             "[StreamingEngine] Video source: shared canvas (no device open), {}x{}",
             input_w, input_h
         );
-        let mut last_canvas_version: u64 = 0;
-
         // ── 录制状态：旁路把已编码包写入 .ts 中间文件，停止时 remux 到目标格式 ──
         // 录制生命周期绑定在直播会话内（复用直播已转码流），故随引擎一起创建。
         let mut recorder: Option<recorder::Recorder> = None;
@@ -519,6 +520,7 @@ impl StreamingEngine {
         };
 
         let mut audio_enc = match encoder::AudioEncoder::new(
+            &config.audio_encoder,
             config.audio_sample_rate,
             config.audio_channels,
             config.audio_bitrate_kbps,
@@ -623,12 +625,12 @@ impl StreamingEngine {
             was_recording = rec_on;
 
             // video: 从共享画布读取（绝不二次采集设备）
+            // 每 tick 固定节奏编码「画布最新帧」：不再用版本号门控，避免画布发布时钟与推流时钟
+            // 相位漂移导致掉帧（同录制管线已修的 21fps 掉帧根因）。画布发布节奏 = output_fps = config.fps，
+            // 同频下每 tick 拿到新帧；相位错位时编码上一帧（重复帧）也好过丢帧，保证 fps 与音视频同步。
             if now >= next_frame_time {
                 window_expected += 1;
-                let ver = canvas.version();
-                if ver != last_canvas_version {
-                    last_canvas_version = ver;
-                    if let Some((bgra, w, h)) = canvas.latest() {
+                if let Some((bgra, w, h)) = canvas.latest() {
                         let frame = VideoFrame {
                             data: (*bgra).clone(),
                             width: w,
@@ -694,7 +696,6 @@ impl StreamingEngine {
                             Err(e) => log::error!("[VideoEncoder] {}", e),
                         }
                     }
-                }
                 next_frame_time = now + frame_interval;
             }
 
@@ -948,6 +949,7 @@ fn start_recording(
             r.video_bitrate_kbps,
         );
         let a = encoder::AudioEncoder::new(
+            &r.audio_encoder,
             config.audio_sample_rate,
             config.audio_channels,
             r.audio_bitrate_kbps,
