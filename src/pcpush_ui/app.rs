@@ -951,6 +951,16 @@ impl PcpushApp {
         let custom_push_urls = load_custom_push_urls();
         // 预览画布（合成器单图）实体：整条预览流水线只有一个，自驱 ~8fps 合成各视频源。
         let app_weak = cx.entity().downgrade();
+
+        // 后台预加载 ffmpeg：首次加载 7 个共享 DLL 较重，放到非 UI 线程。
+        // 这样点击「开始直播 / 录制」时 init_ffmpeg 已是 Once 后的空操作，
+        // 不再在 UI 线程同步加载 DLL、卡住事件循环触发系统忙光标（IDC_APPSTARTING）。
+        #[cfg(feature = "live")]
+        {
+            std::thread::spawn(|| {
+                let _ = crate::streaming::init_ffmpeg();
+            });
+        }
         // 内联重命名：回车提交 / Esc 取消（仅当处于重命名态）。与「失焦提交」互补，
         // 让输入框在编辑期间稳定聚焦，不会被任何命中框误判关掉。
         {
@@ -1161,13 +1171,20 @@ impl PcpushApp {
         #[cfg(feature = "live")]
         {
             if self.is_streaming {
-                // 防御：若上一次推流引擎因异常未回收，先强制回收，避免重复打开 ffmpeg muxer 导致内存翻倍
-                if let Some(mut old) = self.stream_engine.take() {
-                    old.stop_and_join(std::time::Duration::from_secs(5));
+                // 防御：若上一次推流引擎因异常未回收，先强制回收，避免重复打开 ffmpeg muxer 导致内存翻倍。
+                // 线程回收（join）放到后台，避免阻塞点击处理。
+                if let Some(old) = self.stream_engine.take() {
+                    std::thread::spawn(move || {
+                        let mut old = old;
+                        old.stop_and_join(std::time::Duration::from_secs(5));
+                    });
                 }
                 // 若独立录制正在跑，开播前先停掉，避免音源（麦克风/系统声音）被两边重复打开。
-                if let Some(mut reng) = self.rec_engine.take() {
-                    reng.stop_and_join(std::time::Duration::from_secs(5));
+                if let Some(reng) = self.rec_engine.take() {
+                    std::thread::spawn(move || {
+                        let mut reng = reng;
+                        reng.stop_and_join(std::time::Duration::from_secs(5));
+                    });
                     self.is_recording = false;
                     self.rec_flag.store(false, AOrdering::Relaxed);
                     self.rec_start = None;
@@ -1240,20 +1257,38 @@ impl PcpushApp {
                         self.notice = Some("未配置推流地址，无法开始直播".into());
                     }
                 }
-            } else if let Some(mut eng) = self.stream_engine.take() {
-                eng.stop_and_join(std::time::Duration::from_secs(5));
-                log::info!("[toggle_stream] 推流已停止并回收线程");
+            } else if self.stream_engine.is_some() {
+                // 停止直播：先即时复位 UI 状态，再把引擎线程 join（含 flush/清理）放到后台，
+                // 避免同步 join 阻塞 UI 线程、触发系统忙光标（IDC_APPSTARTING）。
+                let stream_eng = self.stream_engine.take();
+                let rec_eng = self.rec_engine.take();
+                log::info!("[toggle_stream] 推流停止中（后台回收线程）");
                 self.stream_start = None;
                 self.live_stats = None;
                 self.live_snapshot = None;
-                // 停止直播时若录制在跑（托管于直播引擎），一并复位录制 UI 状态与计时；
-                // 并防御性停掉任何遗留的独立录制引擎（不应发生，但保证状态干净）。
                 self.is_recording = false;
                 self.rec_flag.store(false, AOrdering::Relaxed);
                 self.rec_start = None;
-                if let Some(mut reng) = self.rec_engine.take() {
-                    reng.stop_and_join(std::time::Duration::from_secs(5));
-                }
+                self.notice = Some("正在停止直播…".into());
+                let app_weak = cx.weak_entity();
+                let (tx, rx) = flume::bounded::<()>(1);
+                std::thread::spawn(move || {
+                    if let Some(mut e) = stream_eng {
+                        e.stop_and_join(std::time::Duration::from_secs(5));
+                    }
+                    if let Some(mut r) = rec_eng {
+                        r.stop_and_join(std::time::Duration::from_secs(5));
+                    }
+                    let _ = tx.send(());
+                });
+                cx.spawn(async move |_this, cx| {
+                    let _ = rx.recv_async().await;
+                    let _ = app_weak.update(cx, |app, cx| {
+                        app.notice = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         #[cfg(not(feature = "live"))]
@@ -1360,13 +1395,31 @@ impl PcpushApp {
                     log::error!("[toggle_record] 启动失败: {}", e);
                 }
             }
-        } else if let Some(mut eng) = self.rec_engine.take() {
-            // 未开播 + 下降沿：停止独立录制引擎（线程内 flush+remux 后退出）。
-            eng.stop_and_join(std::time::Duration::from_secs(5));
-            self.rec_start = None;
-            self.notice = None;
-            log::info!("[toggle_record] 独立录制已停止并回收线程");
-        }
+            } else if self.rec_engine.is_some() {
+                // 未开播 + 下降沿：停止独立录制引擎（线程内 flush+remux 后退出）。
+                // remux（ffmpeg -c copy）可能耗时，把 join 放到后台线程，点击即时返回并显示
+                // 「正在保存录制…」，完成后清除提示，避免同步 join 阻塞 UI 触发系统忙光标。
+                let eng = self.rec_engine.take();
+                self.rec_start = None;
+                self.notice = Some("正在保存录制…".into());
+                let app_weak = cx.weak_entity();
+                let (tx, rx) = flume::bounded::<()>(1);
+                std::thread::spawn(move || {
+                    if let Some(mut e) = eng {
+                        e.stop_and_join(std::time::Duration::from_secs(5));
+                    }
+                    let _ = tx.send(());
+                });
+                cx.spawn(async move |_this, cx| {
+                    let _ = rx.recv_async().await;
+                    let _ = app_weak.update(cx, |app, cx| {
+                        app.notice = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
+                log::info!("[toggle_record] 独立录制停止中（后台回收线程）");
+            }
         cx.notify();
     }
 
