@@ -32,6 +32,10 @@ use crate::streaming::traits::AudioGrabber;
 #[cfg(feature = "live")]
 use crate::streaming::mixer::{AudioGainState, MixerBus};
 #[cfg(feature = "live")]
+use ffmpeg_next as ffmpeg;
+#[cfg(feature = "live")]
+use ffmpeg::codec;
+#[cfg(feature = "live")]
 use capture::MicCapture;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -168,6 +172,30 @@ pub struct StreamingConfig {
 
     /// 自测用：无真实音源时注入合成正弦波，验证「采集→转码→推流」音频整链。
     pub test_tone: bool,
+    /// 推流自动重连策略（开播时传入引擎；达到写失败阈值后按此策略重建 RTMP 连接恢复推流）。
+    pub reconnect: ReconnectPolicy,
+}
+
+/// 推流自动重连策略（设置 → 高级）。
+///
+/// - enabled：总开关（默认 true，opt-out）。
+/// - max_retries：链路判定断开后最多尝试重建 RTMP 连接的次数（建议 1..=10）。
+/// - interval_secs：每次重连之间的等待秒数（建议 1..=60）。
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ReconnectPolicy {
+    pub enabled: bool,
+    pub max_retries: u32,
+    pub interval_secs: u32,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: 3,
+            interval_secs: 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -199,6 +227,7 @@ impl Default for StreamingConfig {
             rtmp_primary_url: String::new(),
             rtmp_backup_url: None,
             test_tone: false,
+            reconnect: ReconnectPolicy::default(),
         }
     }
 }
@@ -279,6 +308,8 @@ pub enum StreamStatus {
     Failed(String),
     /// 已正常停止
     Stopped,
+    /// 正在自动重连（第 attempt/max 次）；UI 可据此显示「正在重连…」
+    Reconnecting(u32, u32),
 }
 
 /// 推流计数器（供自测/状态展示断言"是否真的写出了数据"）。
@@ -354,6 +385,57 @@ pub fn init_ffmpeg() -> Result<(), StreamingError> {
     Err(StreamingError::Encoder(
         "FFmpeg DLL not found. Put them in ffmpeg/bin or set PATH/FFMPEG_DIR.".to_string(),
     ))
+}
+
+/// 尝试一次自动重连：重建主/备 RTMP 连接（不清编码器、不重新采集设备、不重启录制）。
+/// 返回 true=重连成功（调用方应清零连续失败计数并继续推流）；
+/// false=不允许重连 / 次数用尽 / 用户中途停止（调用方应终止推流）。
+#[cfg(feature = "live")]
+fn try_reconnect(
+    primary: &mut pusher::RtmpPusher,
+    secondary: &mut Option<pusher::RtmpPusher>,
+    config: &StreamingConfig,
+    status: &Arc<Mutex<StreamStatus>>,
+    policy: &ReconnectPolicy,
+    attempt: &mut u32,
+    running: &AtomicBool,
+    video_ctx: &codec::Context,
+    audio_ctx: &codec::Context,
+) -> bool {
+    if !policy.enabled {
+        return false;
+    }
+    if *attempt >= policy.max_retries {
+        return false;
+    }
+    *attempt += 1;
+    *status.lock().unwrap() = StreamStatus::Reconnecting(*attempt, policy.max_retries);
+    log::warn!("[push] 第 {}/{} 次尝试重连", *attempt, policy.max_retries);
+    primary.disconnect();
+    if let Some(s) = secondary {
+        s.disconnect();
+    }
+    // 等待间隔：用「短睡 + 轮询 running」实现，保证用户点「停止」能立刻中止重连循环。
+    let deadline = Instant::now() + Duration::from_secs(policy.interval_secs as u64);
+    while Instant::now() < deadline && running.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if !running.load(Ordering::Relaxed) {
+        return false; // 用户中途停止，放弃重连
+    }
+    if primary
+        .reconnect(&config.rtmp_primary_url, video_ctx, Some(audio_ctx))
+        .is_err()
+    {
+        return false;
+    }
+    if let Some(s) = secondary {
+        let url = config.rtmp_backup_url.as_deref().unwrap_or("");
+        let _ = s.reconnect(url, video_ctx, Some(audio_ctx));
+    }
+    *status.lock().unwrap() = StreamStatus::Connected;
+    log::info!("[push] 第 {} 次重连成功，恢复推流", *attempt);
+    true
 }
 
 #[cfg(feature = "live")]
@@ -581,6 +663,7 @@ impl StreamingEngine {
         let mut last_stats = Instant::now();
         let mut first_video = true;
         let mut consecutive_write_errors: u32 = 0; // 连续写失败计数：超阈值判定链路断开并主动退出
+        let mut reconnect_attempt: u32 = 0; // 自动重连已尝试次数（跨视频/音频分支共享）
 
         // 实时遥测累计（供状态栏按路显示帧率/丢帧）
         let backup_connected = secondary.is_some();
@@ -601,7 +684,7 @@ impl StreamingEngine {
             config.fps
         );
 
-        while running.load(Ordering::Relaxed) {
+        'main: while running.load(Ordering::Relaxed) {
             let now = Instant::now();
 
             // ── 录制开关边沿检测：上升沿启动录制，下降沿停止并 remux ──
@@ -662,7 +745,15 @@ impl StreamingEngine {
                                             window_prim_err += 1;
                                             log_push_err(&mut video_err_log, &format!("push_video: {}", e));
                                             consecutive_write_errors += 1;
-                                            if consecutive_write_errors >= 8 {
+                                            if consecutive_write_errors >= 3 {
+                                                if try_reconnect(
+                                                    &mut primary, &mut secondary, &config, &status,
+                                                    &config.reconnect, &mut reconnect_attempt, &running,
+                                                    video_enc.context(), audio_enc.context(),
+                                                ) {
+                                                    consecutive_write_errors = 0;
+                                                    continue 'main;
+                                                }
                                                 log::error!("[push] 连续写失败超阈值，主动终止推流");
                                                 *status.lock().unwrap() = StreamStatus::Failed(
                                                     "连续推流写失败超过阈值，已主动终止推流（链路可能已断开）".into(),
@@ -732,7 +823,15 @@ impl StreamingEngine {
                                         counters.errors.fetch_add(1, Ordering::Relaxed);
                                         log_push_err(&mut audio_err_log, &format!("push_audio: {}", e));
                                         consecutive_write_errors += 1;
-                                        if consecutive_write_errors >= 8 {
+                                        if consecutive_write_errors >= 3 {
+                                            if try_reconnect(
+                                                &mut primary, &mut secondary, &config, &status,
+                                                &config.reconnect, &mut reconnect_attempt, &running,
+                                                video_enc.context(), audio_enc.context(),
+                                            ) {
+                                                consecutive_write_errors = 0;
+                                                continue 'main;
+                                            }
                                             log::error!("[push] 连续写失败超阈值，主动终止推流");
                                             *status.lock().unwrap() = StreamStatus::Failed(
                                                 "连续推流写失败超过阈值，已主动终止推流（链路可能已断开）".into(),

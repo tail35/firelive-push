@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>高级 · 自动重连（紧凑稿）</title>
+<style>
+  :root{
+    --accent:#3498db;
+    --accent-d:#2c84c4;
+    --text:#2c3e50;
+    --muted:#7f8c8d;
+    --border:#e1e4e8;
+    --bg:#eef1f4;
+    --panel:#ffffff;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--bg);color:var(--text);
+    display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;
+  }
+  .card{
+    background:var(--panel);border:1px solid var(--border);border-radius:10px;
+    box-shadow:0 10px 34px rgba(0,0,0,.12);padding:14px 18px;
+  }
+  .row{display:flex;align-items:center;gap:18px;flex-wrap:wrap;}
+  .item{display:flex;align-items:center;gap:8px;}
+  .lbl{font-size:13.5px;color:#34495e;white-space:nowrap;}
+
+  /* 开关 */
+  .switch{position:relative;width:42px;height:23px;flex:0 0 auto;}
+  .switch input{opacity:0;width:0;height:0;}
+  .slider{position:absolute;inset:0;background:#cfd6dc;border-radius:23px;transition:.2s;cursor:pointer;}
+  .slider:before{content:"";position:absolute;width:17px;height:17px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.25);}
+  input:checked + .slider{background:var(--accent);}
+  input:checked + .slider:before{transform:translateX(19px);}
+
+  input[type=number]{
+    width:58px;padding:6px 7px;border:1px solid var(--border);border-radius:6px;
+    font-size:13.5px;color:var(--text);text-align:center;background:#fff;
+  }
+  select{
+    padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:13.5px;
+    background:#fff;color:var(--text);min-width:74px;cursor:pointer;
+  }
+  .item.off{opacity:.4;}
+  input:disabled,select:disabled{background:#f0f2f4;color:#b6bdc3;cursor:not-allowed;}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="row">
+      <div class="item" id="wrapToggle">
+        <span class="lbl">自动重连</span>
+        <label class="switch">
+          <input type="checkbox" id="enabledToggle" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="item" id="wrapRetries">
+        <span class="lbl">重连次数</span>
+        <input type="number" id="retries" value="3" min="1" max="10">
+      </div>
+      <div class="item" id="wrapInterval">
+        <span class="lbl">重连间隔(秒)</span>
+        <select id="interval">
+          <option>1</option><option>3</option><option selected>5</option>
+          <option>10</option><option>15</option><option>30</option><option>60</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+<script>
+  var tog = document.getElementById('enabledToggle');
+  var r = document.getElementById('retries');
+  var i = document.getElementById('interval');
+  function sync(){
+    var on = tog.checked;
+    r.disabled = !on;
+    i.disabled = !on;
+    document.getElementById('wrapRetries').classList.toggle('off', !on);
+    document.getElementById('wrapInterval').classList.toggle('off', !on);
+  }
+  tog.addEventListener('change', sync);
+  sync();
+</script>
+</body>
+</html>

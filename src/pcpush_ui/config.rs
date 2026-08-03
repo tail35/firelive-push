@@ -5,6 +5,7 @@ use base64::Engine;
 use std::path::PathBuf;
 
 use super::types::{PushUrls, PushUrlEntry, PcpushScene};
+use crate::streaming::ReconnectPolicy;
 
 /// 后端默认基址（当 exe 目录没有 firepush.toml 时回退）
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:5630/api/v1";
@@ -112,6 +113,7 @@ pub struct Session {
     #[serde(default = "def_audio_bitrate")] pub rec_audio_bitrate_kbps: u32,
     #[serde(default = "def_hw_preset")] pub rec_hw_preset: String,
     #[serde(default = "def_hw_tune")] pub rec_hw_tune: String,
+    #[serde(default)] pub reconnect: ReconnectPolicy,
 }
 
 impl Default for Session {
@@ -166,6 +168,7 @@ impl Default for Session {
             rec_audio_bitrate_kbps: def_audio_bitrate(),
             rec_hw_preset: def_hw_preset(),
             rec_hw_tune: def_hw_tune(),
+            reconnect: ReconnectPolicy::default(),
         }
     }
 }
@@ -231,6 +234,7 @@ pub struct Prefs {
     #[serde(default = "def_audio_bitrate")] pub rec_audio_bitrate_kbps: u32,
     #[serde(default = "def_hw_preset")] pub rec_hw_preset: String,
     #[serde(default = "def_hw_tune")] pub rec_hw_tune: String,
+    #[serde(default)] pub reconnect: ReconnectPolicy,
 }
 
 impl Default for Prefs {
@@ -257,6 +261,7 @@ impl Default for Prefs {
             rec_x264_options: def_x264_options(), rec_audio_encoder: def_audio_encoder(),
             rec_video_bitrate_kbps: def_video_bitrate(), rec_audio_bitrate_kbps: def_audio_bitrate(),
             rec_hw_preset: def_hw_preset(), rec_hw_tune: def_hw_tune(),
+            reconnect: ReconnectPolicy::default(),
         }
     }
 }
@@ -313,6 +318,7 @@ fn session_from(ls: LoginSession, pf: Prefs) -> Session {
         rec_audio_bitrate_kbps: pf.rec_audio_bitrate_kbps,
         rec_hw_preset: pf.rec_hw_preset,
         rec_hw_tune: pf.rec_hw_tune,
+        reconnect: pf.reconnect,
     }
 }
 
@@ -361,6 +367,7 @@ fn prefs_from(s: &Session) -> Prefs {
         rec_audio_bitrate_kbps: s.rec_audio_bitrate_kbps,
         rec_hw_preset: s.rec_hw_preset.clone(),
         rec_hw_tune: s.rec_hw_tune.clone(),
+        reconnect: s.reconnect,
     }
 }
 
@@ -711,6 +718,13 @@ pub fn save_recording_settings(
     pf.rec_audio_bitrate_kbps = rec_audio_bitrate_kbps;
     pf.rec_hw_preset = rec_hw_preset.to_string();
     pf.rec_hw_tune = rec_hw_tune.to_string();
+    save_prefs(&pf);
+}
+
+/// 持久化自动重连策略（下次开播生效）。只更新重连锁段，保留会话其它信息。
+pub fn save_reconnect_settings(policy: &ReconnectPolicy) {
+    let mut pf = load_prefs();
+    pf.reconnect = *policy;
     save_prefs(&pf);
 }
 

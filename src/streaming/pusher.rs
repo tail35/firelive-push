@@ -170,6 +170,45 @@ impl RtmpPusher {
         log::info!("[RTMP] Disconnected (dropped without trailer)");
     }
 
+    /// 重建 RTMP/FLV 输出上下文（断链后自动重连用）。
+    ///
+    /// 复用已有的编码器上下文（codecpar 不变），仅丢弃旧 output 并重新打开 URL、
+    /// 重新 add_stream + write_header。不清编码器、不重新采集设备，因此重连期间
+    /// 画面/音频编码连续，录制（若托管于直播引擎）也连续。
+    pub fn reconnect(
+        &mut self,
+        url: &str,
+        video_ctx: &codec::Context,
+        audio_ctx: Option<&codec::Context>,
+    ) -> Result<(), StreamingError> {
+        log::info!("[RTMP] reconnecting to {}", url);
+        let mut output = open_rtmp_output(url)?;
+        let mut vstream = output
+            .add_stream_with(video_ctx)
+            .map_err(|e| StreamingError::Pusher(format!("add video stream: {}", e)))?;
+        vstream.set_time_base(Rational(1, 1000));
+        let video_index = vstream.index();
+        let audio_index = if let Some(ac) = audio_ctx {
+            let mut astream = output
+                .add_stream_with(ac)
+                .map_err(|e| StreamingError::Pusher(format!("add audio stream: {}", e)))?;
+            astream.set_time_base(Rational(1, 1000));
+            Some(astream.index())
+        } else {
+            None
+        };
+        output
+            .write_header()
+            .map_err(|e| StreamingError::Pusher(format!("write_header: {}", e)))?;
+        // 丢弃旧 output（释放旧 socket/AVIO 缓冲），换上新建连接。
+        self.output = output;
+        self.video_index = video_index;
+        self.audio_index = audio_index;
+        self.connected = true;
+        self.last_dts = 0;
+        Ok(())
+    }
+
     fn is_connected(&self) -> bool {
         self.connected
     }

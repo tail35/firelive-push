@@ -11,7 +11,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, save_recording_settings, load_custom_push_urls, save_custom_push_urls, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
+use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, save_recording_settings, save_reconnect_settings, load_custom_push_urls, save_custom_push_urls, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -23,7 +23,7 @@ use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
 #[cfg(feature = "live")]
-use crate::streaming::{RecordingParams, StreamSnapshot, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
+use crate::streaming::{ReconnectPolicy, RecordingParams, StreamSnapshot, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
 use crate::streaming::mixer::AudioGainState;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -918,6 +918,8 @@ pub struct PcpushApp {
     pub rec_audio_bitrate_kbps: u32,
     pub rec_hw_preset: String,
     pub rec_hw_tune: String,
+    /// 自动重连策略（持久化到 prefs.json；下次开播生效）。
+    pub reconnect: ReconnectPolicy,
     /// 录制开关（与直播引擎线程共享；true=录制中）。UI 的 is_recording 与之同步。
     pub rec_flag: Arc<AtomicBool>,
     /// 混音增益状态（实时供引擎线程读取：各源音量/静音）。
@@ -1032,6 +1034,7 @@ impl PcpushApp {
         let rec_audio_bitrate = session.as_ref().map(|s| s.rec_audio_bitrate_kbps).unwrap_or(48);
         let rec_hw_preset = session.as_ref().map(|s| s.rec_hw_preset.clone()).unwrap_or_else(|| "p4（默认）".to_string());
         let rec_hw_tune = session.as_ref().map(|s| s.rec_hw_tune.clone()).unwrap_or_else(|| "hq".to_string());
+        let reconnect = session.as_ref().map(|s| s.reconnect).unwrap_or_default();
 
         // 场景布局持久化：优先加载 scenes.json；无文件/损坏时回落到内置默认场景（首次启动体验不变）。
         let (scenes_init, active_scene_init) = match crate::pcpush_ui::config::load_scenes() {
@@ -1146,6 +1149,7 @@ impl PcpushApp {
             rec_audio_bitrate_kbps: rec_audio_bitrate,
             rec_hw_preset,
             rec_hw_tune,
+            reconnect,
             rec_flag: Arc::new(AtomicBool::new(false)),
             audio_gain: Arc::new(Mutex::new(AudioGainState::default())),
         };
@@ -1357,6 +1361,7 @@ impl PcpushApp {
             rtmp_primary_url: primary,
             rtmp_backup_url: backup,
             test_tone: false,
+            reconnect: self.reconnect,
         })
     }
     /// 开始/停止录制。两种模式：
@@ -1508,6 +1513,7 @@ impl PcpushApp {
             audio_encoder: self.rec_audio_encoder.clone(),
             rtmp_primary_url: String::new(),
             rtmp_backup_url: None,
+            reconnect: self.reconnect,
             test_tone: false,
         }
     }
@@ -1864,6 +1870,17 @@ impl PcpushApp {
             &self.rec_hw_preset,
             &self.rec_hw_tune,
         );
+    }
+
+    /// 自动重连设置：更新重连策略并持久化到 prefs.json（下次开播生效）。
+    pub fn apply_reconnect_settings(
+        &mut self,
+        enabled: bool,
+        max_retries: u32,
+        interval_secs: u32,
+    ) {
+        self.reconnect = ReconnectPolicy { enabled, max_retries, interval_secs };
+        save_reconnect_settings(&self.reconnect);
     }
 
     /// 采样本进程 CPU 占用率（%）写入 `self.cpu`，供左上角实时显示，便于核对功耗优化效果。

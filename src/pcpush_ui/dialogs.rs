@@ -12,6 +12,7 @@ use futures::channel::oneshot;
 use std::time::Duration;
 use super::types::*;
 use super::config::{read_server_base_url, http_get_json, http_post_json, load_credentials, remember_credential, Credential};
+use crate::streaming::ReconnectPolicy;
 
 // ── 弹框定位：相对主窗口居中（避免每次都弹在屏幕左上角 0,0）──
 
@@ -1112,6 +1113,10 @@ pub struct SettingsWindow {
     pub auto_start: bool,
     pub auto_vcam: bool,
     pub hw_accel: bool,
+    // ── 高级 · 自动重连 ──
+    pub reconnect_enabled: bool,
+    pub reconnect_retries_input: Option<Entity<InputState>>,
+    pub reconnect_interval_sel: Entity<SelectState<Vec<&'static str>>>,
     /// 对主应用的观察订阅：主应用 push_urls 刷新（启动拉取/重新选房）时，设置页自动同步最新地址
     app_sub: Option<Subscription>,
     /// 上次从主应用同步到的「系统地址」快照；仅当服务端系统地址真正变化时才重建系统项，
@@ -1220,6 +1225,16 @@ impl SettingsWindow {
         let audio_ch_sel = cx.new(|cx| SelectState::new(vec!["单声道", "双声道", "5.1声道"], Some(IndexPath::new(ach_idx)), window, cx));
         let hw_preset = cx.new(|cx| SelectState::new(HW_PRESETS.to_vec(), Some(IndexPath::new(idx_of(HW_PRESETS, &cur_hwp))), window, cx));
         let hw_tune = cx.new(|cx| SelectState::new(HW_TUNES.to_vec(), Some(IndexPath::new(idx_of(HW_TUNES, &cur_hwt))), window, cx));
+        // ── 高级 · 自动重连当前值（从主应用读取，未就绪用缺省）──
+        let reconnect_policy = match main_app.as_ref().and_then(|m| m.upgrade()) {
+            Some(ent) => ent.read(cx).reconnect,
+            None => ReconnectPolicy::default(),
+        };
+        let reconnect_enabled = reconnect_policy.enabled;
+        let reconnect_retries_input = cx.new(|cx| InputState::new(window, cx).placeholder("3"));
+        reconnect_retries_input.update(cx, |st, inner_cx| st.set_value(reconnect_policy.max_retries.to_string(), window, inner_cx));
+        let ri_idx = RECONNECT_INTERVALS.iter().position(|&v| v.parse::<u32>().ok() == Some(reconnect_policy.interval_secs)).unwrap_or(2);
+        let reconnect_interval_sel = cx.new(|cx| SelectState::new(RECONNECT_INTERVALS.to_vec(), Some(IndexPath::new(ri_idx)), window, cx));
         // 推流地址：按后端返回数组顺序生成，标签中性化（推流1/推流2...），不暴露厂商名
         let streams: Vec<StreamItem> = push_urls.0.iter().enumerate().map(|(i, e)| {
             StreamItem {
@@ -1257,6 +1272,9 @@ impl SettingsWindow {
             video_res_sel, video_fps_sel, audio_sr_sel, audio_ch_sel,
             hw_preset, hw_tune,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
+            reconnect_enabled,
+            reconnect_retries_input: Some(reconnect_retries_input),
+            reconnect_interval_sel,
             app_sub: None,
             last_system_urls: PushUrls::default(),
         };
@@ -1376,6 +1394,13 @@ impl SettingsWindow {
             .unwrap_or(48);
         let rec_hw_preset = self.rec_hw_preset.read(cx).selected_value().copied().unwrap_or("p4（默认）").to_string();
         let rec_hw_tune = self.rec_hw_tune.read(cx).selected_value().copied().unwrap_or("hq").to_string();
+        // 高级 · 自动重连
+        let reconnect_enabled = self.reconnect_enabled;
+        let reconnect_retries = self.reconnect_retries_input.as_ref()
+            .map(|e| e.read(cx).value().trim().parse::<u32>().unwrap_or(3))
+            .unwrap_or(3);
+        let reconnect_interval = self.reconnect_interval_sel.read(cx)
+            .selected_value().copied().unwrap_or("5").parse::<u32>().unwrap_or(5);
         let _lang = self.language.read(cx).selected_value().copied();
 
         // 读取推流地址：系统地址（服务端下发/可编辑）写回 login.json，
@@ -1454,6 +1479,7 @@ impl SettingsWindow {
                 rec_audio_encoder, rec_video_bitrate_kbps, rec_audio_bitrate_kbps,
                 rec_hw_preset, rec_hw_tune,
             );
+            a.apply_reconnect_settings(reconnect_enabled, reconnect_retries, reconnect_interval);
         }).ok();
     }
 }
@@ -1482,6 +1508,7 @@ impl Render for SettingsWindow {
                             .child(nav_btn("视频", 5, tab, cx))
                             .child(nav_btn("\u{70ed}\u{952e}\u{8bbe}\u{7f6e}", 2, tab, cx))
                             .child(nav_btn("\u{901a}\u{7528}\u{8bbe}\u{7f6e}", 3, tab, cx))
+                            .child(nav_btn("\u{9ad8}\u{7ea7}", 6, tab, cx))
                     )
                     .child(
                         div().flex_1().flex().flex_col().p(px(16.0)).overflow_hidden()
@@ -1548,6 +1575,7 @@ impl Render for SettingsWindow {
                             .child(if tab == 3 { general_tab(&self.language, crash, auto_s, auto_v, hw, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 4 { audio_tab(&self.audio_sr_sel, &self.audio_ch_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 5 { video_tab(&self.video_res_sel, &self.video_fps_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == 6 { advanced_tab(self.reconnect_enabled, self.reconnect_retries_input.as_ref().unwrap(), &self.reconnect_interval_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(div().flex_1())
                             .child(
                                 div().flex().items_center().justify_end().gap(px(8.0)).pt(px(12.0)).border_t_1().border_color(rgb(BORDER))
@@ -1664,6 +1692,8 @@ const HW_PRESETS: &[&'static str] = &[
 const HW_TUNES: &[&'static str] = &["hq", "ll（低延迟）", "ull（超低延迟）", "lossless"];
 // 录制编码模式：自定义编码（录制独立编码）/ 使用直播编码器（不二次编码，直接封装直播输出流）
 const REC_ENC_MODES: &[&'static str] = &["自定义编码", "使用直播编码器"];
+// 自动重连间隔（秒）候选
+const RECONNECT_INTERVALS: &[&'static str] = &["1", "3", "5", "10", "15", "30", "60"];
 
 /// 读取启动后台探测写入的编码器缓存（打开级：已验证硬件真实存在）。
 /// 在 `#[cfg(feature = "live")]` 下从 %APPDATA%/firepush/config/encoders_cache.json 读取；
@@ -1881,6 +1911,32 @@ fn stream_audio_tab(
             "编码器", Select::new(enc).menu_width(px(120.0)),
             "码率 (kbps)", Input::new(&bitrate_ent),
         ))
+        .into_any_element()
+}
+
+// ── Tab 6 · 高级：自动重连（紧凑单行）──
+fn advanced_tab(
+    reconnect_enabled: bool,
+    retries_ent: &Entity<InputState>,
+    interval_sel: &Entity<SelectState<Vec<&'static str>>>,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let sw = div().w(px(36.0)).h(px(18.0)).rounded_full().flex().items_center()
+        .bg(if reconnect_enabled { rgb(ACCENT) } else { rgb(BORDER) })
+        .cursor_pointer()
+        .child(div().size(px(14.0)).rounded_full().bg(rgb(0xffffff)).ml(px(if reconnect_enabled { 18.0 } else { 2.0 })))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| { v.reconnect_enabled = !v.reconnect_enabled; cx.notify(); }));
+    let dim = if reconnect_enabled { 1.0 } else { 0.4 };
+    div().flex().flex_row().items_center().gap(px(12.0))
+        .child(opt_label("自动重连"))
+        .child(sw)
+        .child(
+            div().flex().flex_row().items_center().gap(px(6.0)).opacity(dim)
+                .child(opt_label("重连次数"))
+                .child(div().w(px(64.0)).child(Input::new(retries_ent)))
+                .child(opt_label("重连间隔(秒)"))
+                .child(div().w(px(90.0)).child(Select::new(interval_sel).menu_width(px(90.0))))
+        )
         .into_any_element()
 }
 
