@@ -10,7 +10,6 @@ use crate::streaming::traits::StreamPusher;
 use crate::streaming::StreamingError;
 use ffmpeg_next as ffmpeg;
 use ffmpeg::codec;
-use ffmpeg::Dictionary;
 use ffmpeg::format;
 use ffmpeg::Packet;
 use ffmpeg::Rational;
@@ -35,20 +34,12 @@ pub struct RtmpPusher {
 /// `AVDictionary` 选项处理不一致，可能返回 `Unknown error` 导致推流直接失败。
 /// 因此一旦注入失败，就回退到无选项的 `output_as`（旧版可用行为），保证推流可启动。
 fn open_rtmp_output(url: &str) -> Result<format::context::Output, StreamingError> {
-    let mut opts = Dictionary::new();
-    opts.set("rw_timeout", "5000000"); // AVIO/套接字读写超时 5s
-    opts.set("timeout", "5000000"); // 协议层超时 5s
-    match format::output_as_with(url, "flv", opts) {
-        Ok(out) => Ok(out),
-        Err(e) => {
-            log::warn!(
-                "[RTMP] output_as_with 注入超时选项失败 ({}), 回退无选项打开",
-                e
-            );
-            format::output_as(url, "flv")
-                .map_err(|e2| StreamingError::Pusher(format!("open output {}: {}", url, e2)))
-        }
-    }
+    // 2026-12-18 实测修正：部分 ffmpeg 构建（BtbN 8.0 shared）在 avio_open2 注入
+    // rw_timeout/timeout AVDictionary 选项时会在 RTMP 握手阶段挂起——既不返回 Ok 也不
+    // 返回 Err，导致原 fallback 分支永远触发不了，连接无限期卡死。命令行
+    // `ffmpeg -f flv <url>` 的无选项直连在同一构建下实测可正常推流，故改为直连。
+    format::output_as(url, "flv")
+        .map_err(|e| StreamingError::Pusher(format!("open output {}: {}", url, e)))
 }
 
 impl RtmpPusher {
@@ -135,7 +126,7 @@ impl RtmpPusher {
         if is_keyframe {
             pkt.set_flags(ffmpeg::codec::packet::Flags::KEY);
         }
-        pkt.write(&mut self.output)
+        pkt.write_interleaved(&mut self.output)
             .map_err(|e| StreamingError::Pusher(format!("write video: {}", e)))?;
         Ok(())
     }
@@ -156,7 +147,7 @@ impl RtmpPusher {
         pkt.set_dts(Some(ts));
         let tb = self.output.stream(idx).expect("audio stream").time_base();
         pkt.rescale_ts(Rational(1, 1000), tb);
-        pkt.write(&mut self.output)
+        pkt.write_interleaved(&mut self.output)
             .map_err(|e| StreamingError::Pusher(format!("write audio: {}", e)))?;
         Ok(())
     }

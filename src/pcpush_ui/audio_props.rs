@@ -41,7 +41,7 @@ pub fn open_audio_props_window(cx: &mut App, main_app: WeakEntity<PcpushApp>, so
                 })
             },
         )
-        .ok();
+        .detach();
     });
 }
 

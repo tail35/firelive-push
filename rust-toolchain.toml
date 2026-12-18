@@ -1,0 +1,5 @@
+# gpui 0.3.0 依赖 Rust >=1.100（str::trim_prefix 于 1.100 稳定）。
+# 仅锁定本项目的工具链为最新 stable，不影响全局 nightly 与其他项目。
+[toolchain]
+channel = "stable"
+profile = "minimal"

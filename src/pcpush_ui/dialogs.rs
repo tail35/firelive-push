@@ -4,6 +4,7 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::select::*;
 use gpui_component::IndexPath;
 use gpui_component::StyledExt as _;
+use gpui_component::ThemeStyled as _;
 use super::app::PcpushApp;
 use super::app::{BG_PRIMARY, BG_SECONDARY, BG_INPUT, BG_ACTIVE, BG_DANGER, BG_HOVER, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, BORDER, ACCENT};
 
@@ -28,7 +29,7 @@ pub(crate) fn main_window_center(cx: &mut App) -> Option<Point<Pixels>> {
 pub(crate) fn dialog_bounds(size: Size<Pixels>, cx: &mut App) -> WindowBounds {
     match main_window_center(cx) {
         Some(c) => WindowBounds::Windowed(Bounds::centered_at(c, size)),
-        None => WindowBounds::centered(size, cx),
+        None => WindowBounds::centered(None, size, cx),
     }
 }
 
@@ -207,7 +208,7 @@ pub fn open_login_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
                 gpui_component::Root::new(view, window, cx)
             })
         },
-    ).ok();
+    ).detach();
 }
 
 pub fn open_register_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
@@ -224,7 +225,7 @@ pub fn open_register_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
                 gpui_component::Root::new(view, window, cx)
             })
         },
-    ).ok();
+    ).detach();
 }
 
 pub fn open_forgot_window(cx: &mut App) {
@@ -241,7 +242,7 @@ pub fn open_forgot_window(cx: &mut App) {
                 gpui_component::Root::new(view, window, cx)
             })
         },
-    ).ok();
+    ).detach();
 }
 
 // ════════ TOKEN 过期提示弹框 ════════
@@ -256,13 +257,13 @@ pub fn open_token_expired_dialog(cx: &mut App, main_app: WeakEntity<PcpushApp>) 
             titlebar: Some(TitlebarOptions { title: Some("提示".into()), appears_transparent: true, traffic_light_position: None }),
             ..Default::default()
         },
-        |window, cx| {
+        move |window, cx| {
             cx.new(|cx| {
                 let view = cx.new(|cx| TokenExpiredWindow::new(window, cx, main_app.clone()));
                 gpui_component::Root::new(view, window, cx)
             })
         },
-    ).ok();
+    ).detach();
 }
 
 pub struct TokenExpiredWindow {
@@ -327,7 +328,7 @@ pub fn open_settings_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
                     gpui_component::Root::new(view, window, cx)
                 })
             },
-        ).ok();
+        ).detach();
     });
 }
 
@@ -345,7 +346,7 @@ pub fn open_room_window(cx: &mut App, main_app: WeakEntity<PcpushApp>) {
                 gpui_component::Root::new(view, window, cx)
             })
         },
-    ).ok();
+    ).detach();
 }
 
 // ════════ ACCOUNT INFO WINDOW ═════════
@@ -400,7 +401,7 @@ pub fn open_account_window(cx: &mut App, account: String, env: String, room: Str
                 gpui_component::Root::new(view, window, cx)
             })
         },
-    ).ok();
+    ).detach();
 }
 
 // ════════════ LOGIN WINDOW ════════════

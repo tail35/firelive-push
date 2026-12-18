@@ -6,3 +6,12 @@ firepush_screen.log
 release_build*.log
 target_verify/
 target/.rustc_info.json
+
+# 临时调试与错误输出
+e3.txt
+err.txt
+rmerr.txt
+
+# Windows 系统文件
+Thumbs.db
+desktop.ini

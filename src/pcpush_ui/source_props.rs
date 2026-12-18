@@ -34,7 +34,7 @@ pub fn open_source_props_window(cx: &mut App, main_app: WeakEntity<PcpushApp>, s
                     gpui_component::Root::new(view, window, cx)
                 })
             },
-        ).ok();
+        ).detach();
     });
 }
 

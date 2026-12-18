@@ -7,6 +7,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Enter, Escape, Input, InputState};
 use gpui_component::{Icon, IconName};
 use gpui_component::StyledExt as _;
+use gpui_component::ThemeStyled as _;
 use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
@@ -22,8 +23,9 @@ use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
+use crate::streaming::{ReconnectPolicy, StreamSnapshot};
 #[cfg(feature = "live")]
-use crate::streaming::{ReconnectPolicy, RecordingParams, StreamSnapshot, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
+use crate::streaming::{RecordingParams, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
 use crate::streaming::mixer::AudioGainState;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

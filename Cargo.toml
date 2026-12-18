@@ -3,17 +3,17 @@ resolver = "2"
 members = ["."]
 
 [workspace.dependencies]
-gpui = { git = "ssh://git@gitlab.weimiaocaishang.com/livesdkgroup/saas-live/saas-live-firepush/gui-dep/zed.git", rev = "53e4d34a71f61f13572919c04335e9da838623e6" }
-gpui_platform = { git = "ssh://git@gitlab.weimiaocaishang.com/livesdkgroup/saas-live/saas-live-firepush/gui-dep/zed.git", rev = "53e4d34a71f61f13572919c04335e9da838623e6" }
-gpui_macros = { git = "ssh://git@gitlab.weimiaocaishang.com/livesdkgroup/saas-live/saas-live-firepush/gui-dep/zed.git", rev = "53e4d34a71f61f13572919c04335e9da838623e6" }
-gpui-component = { git = "ssh://git@gitlab.weimiaocaishang.com/livesdkgroup/saas-live/saas-live-firepush/gui-dep/gpui-compoent.git", rev = "51c542a2124bb71d4ec13318d02c7d00c878bc10" }
-gpui-component-macros = { git = "ssh://git@gitlab.weimiaocaishang.com/livesdkgroup/saas-live/saas-live-firepush/gui-dep/gpui-compoent.git", package = "gpui-component-macros", rev = "51c542a2124bb71d4ec13318d02c7d00c878bc10" }
-gpui-component-assets = { git = "ssh://git@gitlab.weimiaocaishang.com/livesdkgroup/saas-live/saas-live-firepush/gui-dep/gpui-compoent.git", package = "gpui-component-assets", rev = "51c542a2124bb71d4ec13318d02c7d00c878bc10" }
+# gpui 家族：2026-12-18 起统一改为 crates.io 官方包，不再依赖自建 gitea fork 源码
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+gpui_macros = { version = "0.3.0", package = "gpui-macros" }
+gpui-component = "1.0.0"
+gpui-component-macros = "1.0.0"
+gpui-kit-assets = "1.0.0"
 anyhow = "1"
 log = "0.4"
 smol = "2"
 parking_lot = "0.12"
-sum-tree = { version = "0.2.0", package = "zed-sum-tree" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -54,12 +54,12 @@ gpui.workspace = true
 gpui_platform.workspace = true
 gpui_macros.workspace = true
 gpui-component = { workspace = true }
-gpui-component-assets = { workspace = true }
+gpui-component-macros = { workspace = true }
+gpui-kit-assets = { workspace = true }
 anyhow.workspace = true
 log.workspace = true
 smol.workspace = true
 parking_lot.workspace = true
-sum-tree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
@@ -129,6 +129,8 @@ smol = { opt-level = 3 }
 gpui = { opt-level = 3 }
 gpui_platform = { opt-level = 3 }
 gpui_macros = { opt-level = 3 }
-sum-tree = { opt-level = 3 }
 serde = { opt-level = 3 }
 serde_json = { opt-level = 3 }
+
+# 2026-12-18: 全部 gpui 家族依赖已切换到 crates.io 官方包，
+# 原先为 gitea fork / GitHub 源所做的 [patch] 镜像重定向已全部移除。

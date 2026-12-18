@@ -42,7 +42,12 @@ impl VideoEncoder {
             log::info!("[VideoEncoder] codec: {} (requested: {})", name, enc_name);
         }
 
-        let ctx = codec::context::Context::new_with_codec(codec);
+        let mut ctx = codec::context::Context::new_with_codec(codec);
+        // H.264 over FLV/RTMP 需要 AVCC 格式 + extradata 中的 SPS/PPS（sequence header）。
+        // 打开 GLOBAL_HEADER 后 libx264 会生成 extradata 并输出 AVCC 长度前缀包，
+        // add_stream_with 拷贝 codecpar 时即可带上正确的 sequence header，SRS 才能识别流。
+        // 不加此 flag 时输出 Annex B，手动构造的 stream 缺少 extradata，推流首包后即被拒。
+        ctx.set_flags(ffmpeg::codec::flag::Flags::GLOBAL_HEADER);
         let mut encoder = ctx
             .encoder()
             .video()

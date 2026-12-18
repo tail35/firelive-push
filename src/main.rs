@@ -1,6 +1,6 @@
 use gpui::*;
 use gpui::AssetSource;
-use gpui_component_assets::Assets as BaseAssets;
+use gpui_kit_assets::Assets as BaseAssets;
 use std::borrow::Cow;
 mod pcpush_ui;
 mod config;
@@ -133,7 +133,7 @@ fn main() {
                     })
                 },
             )
-            .expect("Failed to open window");
+            .detach();
         });
 }
 
@@ -300,6 +300,14 @@ mod rtmp_self_test {
         cfg.desktop_audio = false;
         cfg.microphone_device = None;
         cfg.test_tone = true; // 无真实音源时注入合成正弦波，验证音频整链
+        // 自测默认配置的 encoder/preset/tune/profile 均为空串，需显式给出该 FFmpeg 构建
+        // 确实接受的一组参数，否则 VideoEncoder::new 会因 find_by_name("") /
+        // open_with(空 preset) 失败。GUI 正常路径由设置页/探测缓存填充。
+        cfg.video_encoding.encoder = "libx264".to_string();
+        cfg.video_encoding.cpu_preset = "ultrafast".to_string();
+        cfg.video_encoding.tune = "zerolatency".to_string();
+        cfg.video_encoding.profile = "main".to_string();
+        cfg.video_encoding.keyframe_interval = 2;
 
         let start = Instant::now();
         let audio_gain = std::sync::Arc::new(std::sync::Mutex::new(AudioGainState::default()));
