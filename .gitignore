@@ -15,3 +15,6 @@ rmerr.txt
 # Windows 系统文件
 Thumbs.db
 desktop.ini
+
+# FFmpeg 运行时 DLL（从 SDK 拷贝，~213MB，不入库；见 launcher.rs 说明）
+FFmpeg/
