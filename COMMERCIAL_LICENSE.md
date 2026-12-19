@@ -32,4 +32,4 @@
 
 ---
 
-Required Notice: Copyright (c) 2026 ludahong. All rights reserved.
+Required Notice: Copyright (c) 2026 dick. All rights reserved.
