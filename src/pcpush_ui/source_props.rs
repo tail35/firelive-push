@@ -2,12 +2,13 @@
 use gpui::*;
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputState};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::select::*;
 use gpui_component::IndexPath;
 use crate::pcpush_ui::app::PcpushApp;
 use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY, BG_DANGER};
-use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, Transform as SrcTransform};
+use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, Transform as SrcTransform, VideoProps};
 use crate::pcpush_ui::dialogs::dialog_bounds;
 use crate::streaming::capture::{list_cameras, list_microphones, list_monitors, MonitorInfo, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
 use serde_json::Value;
@@ -65,6 +66,9 @@ struct SourcePropsWindow {
     control_ents: Vec<Entity<InputState>>,
     // 图片
     path_ent: Entity<InputState>,
+    // 本地视频
+    video_path_ent: Entity<InputState>,
+    video_loop: bool,
     fit_sel: Entity<SelectState<Vec<String>>>,
     radius_ent: Entity<InputState>,
     border_w_ent: Entity<InputState>,
@@ -94,6 +98,9 @@ impl SourcePropsWindow {
         let image_props: ImageProps = if stype == SourceType::Image {
             serde_json::from_value(config.clone()).unwrap_or_default()
         } else { ImageProps::default() };
+        let video_props: VideoProps = if stype == SourceType::Video {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        } else { VideoProps::default() };
         let screen_props: ScreenProps = if stype == SourceType::Screen {
             serde_json::from_value(config.clone()).unwrap_or_default()
         } else { ScreenProps::default() };
@@ -133,6 +140,7 @@ impl SourcePropsWindow {
         let opacity_ent = Self::new_input(window, cx, "100", &t.opacity.to_string());
         let volume_ent = Self::new_input(window, cx, "100", &camera_props.volume.to_string());
         let path_ent = Self::new_input(window, cx, "图片路径", &image_props.path);
+        let video_path_ent = Self::new_input(window, cx, "视频路径", &video_props.path);
         let radius_ent = Self::new_input(window, cx, "0", &image_props.radius.to_string());
         let border_w_ent = Self::new_input(window, cx, "0", &image_props.border_w.to_string());
         let border_color_ent = Self::new_input(window, cx, "#000000", &image_props.border_color);
@@ -196,7 +204,8 @@ impl SourcePropsWindow {
             deinterlace: camera_props.deinterlace, cr_sel,
             capture_mic: camera_props.capture_mic, volume_ent,
             controls_meta, control_ents,
-            path_ent, fit_sel, radius_ent, border_w_ent, border_color_ent, blend_sel,
+            path_ent, video_path_ent, video_loop: video_props.loop_play,
+            fit_sel, radius_ent, border_w_ent, border_color_ent, blend_sel,
             capture_mode_sel, monitors, screen_sel, region_x_ent, region_y_ent, region_w_ent, region_h_ent,
             capture_cursor: screen_props.capture_cursor, screen_fps_sel,
         }
@@ -230,6 +239,7 @@ impl SourcePropsWindow {
         let opacity = Self::read_num(&self.opacity_ent, cx, 100.0);
         let volume = Self::read_num(&self.volume_ent, cx, 100.0);
         let path = self.path_ent.read(cx).value().to_string();
+        let video_path = self.video_path_ent.read(cx).value().to_string();
         let radius = Self::read_u32(&self.radius_ent, cx, 0);
         let border_w = Self::read_u32(&self.border_w_ent, cx, 0);
         let border_color = self.border_color_ent.read(cx).value().to_string();
@@ -287,6 +297,10 @@ impl SourcePropsWindow {
                 };
                 serde_json::to_value(p).unwrap_or(Value::Null)
             }
+            SourceType::Video => {
+                let p = VideoProps { path: video_path, loop_play: self.video_loop };
+                serde_json::to_value(p).unwrap_or(Value::Null)
+            }
             _ => Value::Null,
         };
 
@@ -333,6 +347,7 @@ impl Render for SourcePropsWindow {
             SourceType::Camera => "摄像头".to_string(),
             SourceType::Image => "本地图片".to_string(),
             SourceType::Screen => "屏幕采集".to_string(),
+            SourceType::Video => "本地视频".to_string(),
             other => format!("{:?}", other),
         };
         let name_disp = self.name_ent.read(cx).value().to_string();
@@ -347,6 +362,7 @@ impl Render for SourcePropsWindow {
                     .when(self.source_type == SourceType::Camera, |w| w.children(camera_sections(self, cx)))
                     .when(self.source_type == SourceType::Image, |w| w.children(image_sections(self, cx)))
                     .when(self.source_type == SourceType::Screen, |w| w.children(screen_sections(self, cx)))
+                    .when(self.source_type == SourceType::Video, |w| w.children(video_sections(self, cx)))
             )
             .child(
                 div().flex().items_center().justify_end().gap(px(8.0)).px(px(16.0)).py(px(10.0)).border_t_1().border_color(rgb(BORDER))
@@ -417,6 +433,23 @@ fn camera_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>)
         .child(field("音量 %", &win.volume_ent))
         .into_any_element());
     v
+}
+
+// ── 本地视频分组（按 Ui.html：文件分组内仅路径+浏览、循环播放，无多余文案） ──
+fn video_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> Vec<AnyElement> {
+    vec![div().flex().flex_col().gap(px(4.0))
+        .child(sec_title("文件"))
+        .child(div().flex().flex_row().gap(px(8.0)).items_center()
+            .child(div().flex_1().child(Input::new(&win.video_path_ent)))
+            .child(video_browse_btn(win, cx)))
+        .child(Checkbox::new("video-loop")
+            .label("循环播放")
+            .checked(win.video_loop)
+            .on_click(cx.listener(|v, checked, _w, cx| {
+                v.video_loop = *checked;
+                cx.notify();
+            })))
+        .into_any_element()]
 }
 
 // ── 图片分组 ──
@@ -541,6 +574,18 @@ fn browse_btn(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> A
                 .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
                 .pick_file()
             {
+                let p = p.to_string_lossy().to_string();
+                ent.update(cx, |st, c| { st.set_value(p, window, c); });
+            }
+        }))
+        .into_any_element()
+}
+fn video_browse_btn(_win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> AnyElement {
+    let ent = _win.video_path_ent.clone();
+    div().px(px(12.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
+        .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("浏览")
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, window, cx| {
+            if let Some(p) = rfd::FileDialog::new().pick_file() {
                 let p = p.to_string_lossy().to_string();
                 ent.update(cx, |st, c| { st.set_value(p, window, c); });
             }

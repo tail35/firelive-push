@@ -26,6 +26,8 @@ use crate::streaming::LiveCanvas;
 use crate::streaming::{ReconnectPolicy, StreamSnapshot};
 #[cfg(feature = "live")]
 use crate::streaming::{RecordingParams, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
+#[cfg(feature = "live")]
+use crate::streaming::video_file::{self as video_file, VideoFileHandle};
 use crate::streaming::mixer::AudioGainState;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -351,6 +353,11 @@ pub fn composite_preview(app: &mut PcpushApp, want_preview: bool) -> Option<Arc<
             SourceType::Screen => {
                 let Some(sp) = app.screen_previews.get(&s.id) else { continue };
                 (sp.latest_arc(), sp.updated_arc())
+            }
+            #[cfg(feature = "live")]
+            SourceType::Video => {
+                let Some(vp) = app.video_previews.get(&s.id) else { continue };
+                (vp.video.clone(), vp.updated.clone())
             }
             _ => continue,
         };
@@ -836,6 +843,9 @@ pub struct PcpushApp {
     preview_box_size: Size<Pixels>,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
+    /// 本地视频源预览：source_id → VideoFileHandle（ffmpeg 解码线程 + 最新帧 + 音频队列）
+    #[cfg(feature = "live")]
+    video_previews: HashMap<String, VideoFileHandle>,
     /// 共享合成画布（OBS 式单次采集+单次合成：预览与推流共用同一张图）
     live_canvas: Arc<LiveCanvas>,
     /// 合成器复用缓冲（W, H, BGRA 像素）：按输出分辨率一次性分配，每帧原地清黑+覆写，
@@ -1094,6 +1104,8 @@ impl PcpushApp {
             preview_canvas: Some(preview_canvas),
             preview_box_size: Size::new(px(1280.0), px(720.0)),
             screen_previews: HashMap::new(),
+            #[cfg(feature = "live")]
+            video_previews: HashMap::new(),
             live_canvas: LiveCanvas::new(out_w, out_h),
             composite_buf: None,
             scene_rev: 0,
@@ -1364,6 +1376,17 @@ impl PcpushApp {
             rtmp_backup_url: backup,
             test_tone: false,
             reconnect: self.reconnect,
+            #[cfg(feature = "live")]
+            video_audio_sources: self.video_previews.values()
+                .map(|h| crate::streaming::video_file::VideoAudioSource {
+                    rate: h.audio_rate,
+                    channels: h.audio_channels,
+                    id: format!("video-{}", h.path),
+                    queue: Some(h.audio.clone()),
+                })
+                .collect(),
+            #[cfg(not(feature = "live"))]
+            video_audio_sources: vec![],
         })
     }
     /// 开始/停止录制。两种模式：
@@ -1517,6 +1540,14 @@ impl PcpushApp {
             rtmp_backup_url: None,
             reconnect: self.reconnect,
             test_tone: false,
+            video_audio_sources: self.video_previews.values()
+                .map(|h| crate::streaming::video_file::VideoAudioSource {
+                    rate: h.audio_rate,
+                    channels: h.audio_channels,
+                    id: format!("video-{}", h.path),
+                    queue: Some(h.audio.clone()),
+                })
+                .collect(),
         }
     }
     fn add_scene(&mut self, cx: &mut Context<Self>) { let i = self.scenes.len() + 1; self.scenes.push(PcpushScene { id: format!("s{}", i), name: format!("场景 {}", i), sources: vec![] }); self.bump_scene_rev(); cx.notify(); }
@@ -1560,7 +1591,7 @@ impl PcpushApp {
             .map(|sc| {
                 sc.sources
                     .iter()
-                    .any(|s| s.source_type == SourceType::Camera || s.source_type == SourceType::Screen)
+                    .any(|s| s.source_type == SourceType::Camera || s.source_type == SourceType::Screen || s.source_type == SourceType::Video)
             })
             .unwrap_or(false)
     }
@@ -1590,6 +1621,20 @@ impl PcpushApp {
             .unwrap_or_default();
         let screen_live_ids: std::collections::HashSet<String> = screen_infos.iter().map(|(id, _)| id.clone()).collect();
 
+        // 本地视频源信息（path + loop），仅 live feature 下解码
+        #[cfg(feature = "live")]
+        let video_infos: Vec<(String, String, bool)> = self.scenes.iter()
+            .find(|sc| sc.id == self.active_scene_id)
+            .map(|sc| sc.sources.iter().filter_map(|s| {
+                if s.source_type == SourceType::Video {
+                    let p: VideoProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    Some((s.id.clone(), p.path, p.loop_play))
+                } else { None }
+            }).collect())
+            .unwrap_or_default();
+        #[cfg(feature = "live")]
+        let video_live_ids: std::collections::HashSet<String> = video_infos.iter().map(|(id, _, _)| id.clone()).collect();
+
         // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开）。
         //    注意：不再为每路创建独立预览实体——所有视频源由唯一的 PreviewCanvasView
         //    合成器按 ~8fps 合成为一张图并上传，N 路 → 1 次上传。
@@ -1602,9 +1647,31 @@ impl PcpushApp {
             if self.screen_previews.contains_key(id) { continue; }
             self.screen_previews.insert(id.clone(), ScreenPreview::spawn(&id, *screen_index));
         }
+        // 2c. 为本地视频源 spawn ffmpeg 解码线程（后台，不阻塞 UI）
+        #[cfg(feature = "live")]
+        for (id, path, loop_play) in &video_infos {
+            if path.is_empty() { continue; }
+            if let Some(existing) = self.video_previews.get(id) {
+                // 路径或循环状态变化 → 重启解码器
+                if existing.path == *path && existing.loop_play == *loop_play { continue; }
+                existing.stop();
+                self.video_previews.remove(id);
+            }
+            match video_file::spawn_video_file(path.clone(), *loop_play) {
+                Ok(mut h) => {
+                    h.path = path.clone();
+                    h.loop_play = *loop_play;
+                    self.video_previews.insert(id.clone(), h);
+                    log::info!("[VideoPreview] started: {}", path);
+                }
+                Err(e) => log::error!("[VideoPreview] spawn failed: {}", e),
+            }
+        }
         // 3. 移除已不存在的源采集（drop → stop 标志 → 后台线程自行退出）。
         self.cam_previews.retain(|id, _| live_ids.contains(id));
         self.screen_previews.retain(|id, _| screen_live_ids.contains(id));
+        #[cfg(feature = "live")]
+        self.video_previews.retain(|id, _| video_live_ids.contains(id));
 
         // 4. ⚠️ 不再在此 notify 根 app：合成器实体自驱感知新帧并仅重绘自身那一块，
         //    整窗帧循环保持空闲 → CPU 稳定在 5% 内（对齐 OBS）。
@@ -2061,6 +2128,7 @@ impl PcpushApp {
                 let config = match t {
                     SourceType::Camera => serde_json::to_value(CameraProps::default()).unwrap_or(serde_json::Value::Null),
                     SourceType::Image => serde_json::to_value(ImageProps::default()).unwrap_or(serde_json::Value::Null),
+                    SourceType::Video => serde_json::to_value(VideoProps::default()).unwrap_or(serde_json::Value::Null),
                     SourceType::Mic | SourceType::SystemAudio => serde_json::to_value(AudioProps::default()).unwrap_or(serde_json::Value::Null),
                     _ => serde_json::Value::Null,
                 };

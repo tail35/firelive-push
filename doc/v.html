@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>本地视频源 · 属性窗口 UI 设计</title>
+<style>
+  :root{
+    --bg:#0f1420; --panel:#151b2b; --panel2:#1b2336; --border:#2a3550;
+    --text:#e6ecf7; --muted:#8b98b2; --accent:#2d7ff9; --accent-hover:#3b8bff;
+    --input:#1e2740; --success:#22c55e; --title:#0d121d;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:"Segoe UI",system-ui,sans-serif;font-size:13px;line-height:1.6;padding:28px}
+  .note{max-width:640px;margin:0 auto 20px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 18px;color:var(--muted)}
+  .note b{color:var(--text);font-weight:600}
+  .win{width:640px;height:520px;margin:0 auto;background:var(--panel);border:1px solid var(--border);border-radius:8px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 12px 40px rgba(0,0,0,.45)}
+  .titlebar{height:36px;background:var(--title);display:flex;align-items:center;padding:0 14px;border-bottom:1px solid var(--border);flex-shrink:0}
+  .titlebar .t{font-size:13px;color:var(--text);flex:1}
+  .titlebar .ctrls{display:flex;gap:14px;color:var(--muted);font-size:12px}
+  .titlebar .ctrls span{cursor:default}
+  .body{flex:1;overflow-y:auto;padding:14px 16px}
+  .field{margin-bottom:14px}
+  .field .lbl{color:var(--muted);font-size:12px;margin-bottom:5px;display:block}
+  .input{width:100%;height:30px;background:var(--input);border:1px solid var(--border);border-radius:5px;color:var(--text);padding:0 10px;font-size:13px;display:flex;align-items:center}
+  .input.ph{color:#5c6a86}
+  .row{display:flex;gap:8px;align-items:center}
+  .row .input{flex:1}
+  .btn{height:30px;padding:0 14px;background:var(--panel2);border:1px solid var(--border);border-radius:5px;color:var(--text);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+  .btn:hover{background:#25304a}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.primary:hover{background:var(--accent-hover)}
+  .sec{border-top:1px solid var(--border);margin-top:16px;padding-top:12px}
+  .sec h3{margin:0 0 12px;font-size:13px;font-weight:600;color:var(--text)}
+  .check{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none}
+  .box{width:16px;height:16px;border:1px solid var(--border);border-radius:4px;background:var(--input);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+  .box.on{background:var(--accent);border-color:var(--accent)}
+  .box.on::after{content:"";width:8px;height:5px;border-left:2px solid #fff;border-bottom:2px solid #fff;transform:rotate(-45deg) translateY(-1px)}
+  .hint{color:var(--muted);font-size:11px;margin-top:6px}
+  .footer{height:52px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:0 16px;flex-shrink:0;background:var(--panel)}
+  .tag{display:inline-block;background:#1c2b45;color:#7fb0ff;border:1px solid #2c4470;border-radius:4px;padding:1px 6px;font-size:11px;margin-left:6px}
+  .legend{max-width:640px;margin:18px auto 0;color:var(--muted);font-size:12px}
+  .legend li{margin-bottom:4px}
+</style>
+</head>
+<body>
+
+<div class="note">
+  <b>本地视频源 · 属性窗口</b>　UI 设计稿（对应 <code>localvideo.md</code>）。<br>
+  相比现有截图（只有「源名称」），补齐了 <b>视频路径输入 + 浏览按钮</b>、<b>循环播放复选框</b>，并按现有分组排版规范组织。
+</div>
+
+<div class="win">
+  <div class="titlebar">
+    <div class="t">源属性 · 本地视频 <span class="tag">Video</span></div>
+    <div class="ctrls"><span>—</span><span>□</span><span>×</span></div>
+  </div>
+
+  <div class="body">
+    <div class="field">
+      <label class="lbl">源名称</label>
+      <div class="input">本地视频</div>
+    </div>
+
+    <div class="sec">
+      <h3>文件</h3>
+      <div class="field">
+        <label class="lbl">视频路径</label>
+        <div class="row">
+          <div class="input ph">未选择视频文件</div>
+          <button class="btn">浏览…</button>
+        </div>
+        <div class="hint">支持 mp4 / mkv / mov / avi / flv / webm（取决于 FFmpeg 解码能力）</div>
+      </div>
+      <div class="field">
+        <label class="lbl">播放</label>
+        <label class="check">
+          <span class="box on"></span>
+          <span>循环播放</span>
+        </label>
+        <div class="hint">勾选后播放到结尾自动从头开始；不勾选则停在末帧</div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <h3>画面与变换</h3>
+      <div class="field">
+        <label class="lbl">位置与尺寸</label>
+        <div class="input ph">x / y / 宽 / 高（沿用场景布局默认值，可在预览区拖拽调整）</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <button class="btn">取消</button>
+    <button class="btn">应用</button>
+    <button class="btn primary">确定</button>
+  </div>
+</div>
+
+<div class="legend">
+  设计要点：<br>
+  <ul>
+    <li>保持与现有属性窗口一致的深色主题、标题栏、分组分隔线、底部三按钮布局</li>
+    <li>路径输入框只读 + 浏览按钮（复用 <code>rfd::FileDialog</code>，与图片源一致）</li>
+    <li>循环播放用 gpui-component 的 Checkbox，默认勾选</li>
+    <li>「画面与变换」分组沿用现有通用属性，不在本设计中新增控件</li>
+    <li>路径与循环状态写入 <code>scenes.json</code> 的 <code>source.config</code>，重开恢复</li>
+  </ul>
+</div>
+
+</body>
+</html>

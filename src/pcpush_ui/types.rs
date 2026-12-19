@@ -231,6 +231,20 @@ impl Default for ImageProps {
     }
 }
 
+/// 本地视频源属性：文件路径 + 循环播放（随 scenes.json 的 source.config 持久化）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoProps {
+    pub path: String,
+    pub loop_play: bool,
+}
+
+impl Default for VideoProps {
+    fn default() -> Self {
+        Self { path: String::new(), loop_play: true }
+    }
+}
+
 /// 屏幕采集源属性（捕获模式 / 区域 / 光标 / 帧率）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

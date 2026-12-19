@@ -11,6 +11,8 @@ pub mod encoder;
 pub mod probe;
 #[cfg(feature = "live")]
 pub mod pusher;
+#[cfg(feature = "live")]
+pub mod video_file;
 #[cfg(target_os = "windows")]
 pub mod desktop_audio;
 /// 混音总线：多路原始 PCM 求和成一条总线（各源增益 + 主音量）。
@@ -174,6 +176,9 @@ pub struct StreamingConfig {
     pub test_tone: bool,
     /// 推流自动重连策略（开播时传入引擎；达到写失败阈值后按此策略重建 RTMP 连接恢复推流）。
     pub reconnect: ReconnectPolicy,
+    /// 本地视频源音轨（开播时从视频解码器收集，接入 MixerBus 混流）
+    #[serde(default)]
+    pub video_audio_sources: Vec<video_file::VideoAudioSource>,
 }
 
 /// 推流自动重连策略（设置 → 高级）。
@@ -228,6 +233,7 @@ impl Default for StreamingConfig {
             rtmp_backup_url: None,
             test_tone: false,
             reconnect: ReconnectPolicy::default(),
+            video_audio_sources: vec![],
         }
     }
 }
@@ -603,6 +609,14 @@ impl StreamingEngine {
             None
         };
 
+        // 本地视频音轨 grabbers（开播时从 config 收集的解码音源）
+        let mut video_grabbers: Vec<video_file::VideoAudioGrabber> = config.video_audio_sources.iter()
+            .filter_map(video_file::VideoAudioGrabber::new)
+            .collect();
+        if !video_grabbers.is_empty() {
+            log::info!("[StreamingEngine] 本地视频音轨 {} 路接入混流", video_grabbers.len());
+        }
+
         let mut audio_enc = match encoder::AudioEncoder::new(
             &config.audio_encoder,
             config.audio_sample_rate,
@@ -797,7 +811,7 @@ impl StreamingEngine {
 
             // 混音管线：把所有活跃音源（麦克风/系统声音/自测音）求和成一条总线，
             // 再统一编码推送一次（取代「逐源各自编码进同一条流」）。
-            if mic.is_some() || desktop_audio.is_some() || synth.is_some() {
+            if mic.is_some() || desktop_audio.is_some() || synth.is_some() || !video_grabbers.is_empty() {
                 let mut srcs: Vec<&mut dyn AudioGrabber> = Vec::new();
                 if let Some(m) = mic.as_mut() {
                     srcs.push(m);
@@ -808,6 +822,9 @@ impl StreamingEngine {
                 }
                 if let Some(s) = synth.as_mut() {
                     srcs.push(s);
+                }
+                for g in video_grabbers.iter_mut() {
+                    srcs.push(g);
                 }
                 let gs = audio_gain.lock().unwrap();
                 if let Some(mixed) = mixer.mix_once(&mut srcs, &gs, audio_enc.frame_samples()) {
