@@ -12,6 +12,9 @@
 //! 用法：双击 firepush-launcher.exe（它拉起同目录的 firepush.exe）。
 //! DLL 实体只需放在 FFmpeg/ 一份。
 
+// GUI 子系统：启动时不弹黑色控制台窗口（与主程序 firepush.exe 一致）。
+#![windows_subsystem = "windows"]
+
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
