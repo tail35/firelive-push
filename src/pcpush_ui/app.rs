@@ -578,14 +578,30 @@ fn spawn_background_tick(cx: &mut Context<PcpushApp>) {
                 // mem 来自 4Hz 的 sample_cpu（PrivateWorkingSetSize，MB），与任务管理器一致。
                 if tick % 1800 == 0 {
                     let scene_sources: usize = app.scenes.iter().map(|s| s.sources.len()).sum();
+                    // 【内存诊断】本地视频音频队列条目数 + 总字节（未推流时只 push 不 drain 的嫌疑源）。
+                    #[cfg(feature = "live")]
+                    let (audio_pkts, audio_bytes) = app.video_previews.values().fold((0usize, 0usize), |(n, b), h| {
+                        match h.audio.lock() {
+                            Ok(q) => (n + q.len(), b + q.iter().map(|p| p.data.len()).sum::<usize>()),
+                            Err(_) => (n, b),
+                        }
+                    });
+                    #[cfg(not(feature = "live"))]
+                    let (audio_pkts, audio_bytes) = (0usize, 0usize);
+                    let img_created = super::preview_view::DIAG_IMG_CREATED.load(std::sync::atomic::Ordering::Relaxed);
+                    let img_dropped = super::preview_view::DIAG_IMG_DROPPED.load(std::sync::atomic::Ordering::Relaxed);
                     log::info!(
-                        "[memwatch] mem={:.1}MB chat={} cam_previews={} screen_previews={} scenes={} scene_sources={}",
+                        "[memwatch] mem={:.1}MB chat={} cam_previews={} screen_previews={} scenes={} scene_sources={} | audio_pkts={} audio_MB={:.1} img_created={} img_dropped={}",
                         app.mem,
                         app.messages.len(),
                         app.cam_previews.len(),
                         app.screen_previews.len(),
                         app.scenes.len(),
                         scene_sources,
+                        audio_pkts,
+                        audio_bytes as f64 / (1024.0 * 1024.0),
+                        img_created,
+                        img_dropped,
                     );
                 }
                 // ~2Hz 节流：持久化主窗口位置/尺寸（下次启动恢复，避免每次开在屏幕左上角）。

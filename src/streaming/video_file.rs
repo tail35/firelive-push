@@ -25,6 +25,17 @@ pub type SharedVideo = Arc<Mutex<Option<Arc<VideoFrame>>>>;
 /// 共享的音频 PCM 队列（供 MixerBus 的 grab_packets 拉取）
 pub type SharedAudio = Arc<Mutex<Vec<super::EncodedPacket>>>;
 
+/// 音频队列容量上限（内存泄漏修复，2026-12-19）。
+///
+/// 此队列唯一的消费点是 `VideoAudioGrabber::grab_packets`，仅在推流引擎运行时由
+/// MixerBus 调用。未推流时解码线程持续 push，队列只增不减 —— 实测 40 分钟涨到
+/// 7.5GB（AAC 44.1kHz/2ch ≈ 8KB/帧 × 43 帧/秒 ≈ 3.4MB/s），是内存暴涨的主因。
+///
+/// 推流时 MixerBus 每帧 drain，队列常年维持在个位数，远低于此上限，故对推流零影响；
+/// 仅未推流时触顶，此时丢弃最旧的一半（音频宁可丢旧、不可延迟积压），把内存封顶在
+/// ~2MB（256 帧 × 8KB）。批量丢弃而非逐帧，摊薄 Vec::drain 的元素搬移开销。
+const AUDIO_QUEUE_CAP: usize = 256;
+
 /// 暴露给 UI 与推流引擎的解码器句柄（克隆共享同一份解码状态）
 #[derive(Clone)]
 pub struct VideoFileHandle {
@@ -217,7 +228,14 @@ fn decode_loop(
                             };
                             if !samples.is_empty() {
                                 let data = bytemuck::cast_slice(&samples).to_vec();
-                                audio.lock().unwrap().push(EncodedPacket {
+                                let mut q = audio.lock().unwrap();
+                                // 未推流时无人 drain，队列会无限增长（实测 40 分钟 7.5GB）。
+                                // 触顶后丢弃最旧的一半：推流时队列被 MixerBus 持续 drain、
+                                // 远低于上限，此分支不会触发，对推流音频零影响。
+                                if q.len() >= AUDIO_QUEUE_CAP {
+                                    q.drain(..AUDIO_QUEUE_CAP / 2);
+                                }
+                                q.push(EncodedPacket {
                                     data, is_keyframe: false,
                                     timestamp_ms: 0,
                                     kind: PacketKind::Audio,

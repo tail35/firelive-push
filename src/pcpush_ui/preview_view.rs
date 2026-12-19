@@ -9,12 +9,18 @@
 //! - 新图到达时仅 `cx.notify()` **自身这一块**，主界面其余部分（聊天 / 场景 / 混音器）
 //!   因 GPUI 保留模式缓存复用而零重绘 → 只重绘预览区，不重排整窗。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::*;
 
 use super::app::{composite_preview, PcpushApp, MS_PER_SEC};
+
+/// 【内存诊断】预览 RenderImage 创建 / drop 累计数，用于判断 GPUI sprite atlas 是否泄漏。
+/// 正常应始终相等（差值为当前在用的 1 帧）；若 DROP 远小于 CREATE 即为泄漏。
+pub static DIAG_IMG_CREATED: AtomicU64 = AtomicU64::new(0);
+pub static DIAG_IMG_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// 预览画布（合成器单图）。
 pub struct PreviewCanvasView {
@@ -80,13 +86,16 @@ impl PreviewCanvasView {
                             // 只能显式 drop_image 释放。不释放 → 每帧 ~8MB 纹理永久滞留，
                             // 长时间运行内存涨到数 GB（实测 3GB 的根因）。
                             cx.drop_image(old, None);
+                            DIAG_IMG_DROPPED.fetch_add(1, Ordering::Relaxed);
                         }
                         this.last_preview_update = Instant::now(); // 复位：内容恢复时下一 tick 立即出图
                         cx.notify();
                     } else if let Some(img) = img {
+                        DIAG_IMG_CREATED.fetch_add(1, Ordering::Relaxed);
                         // 换帧前释放旧帧的图集纹理（同上：不释放即泄漏）。
                         if let Some(old) = this.frame.replace(img) {
                             cx.drop_image(old, None);
+                            DIAG_IMG_DROPPED.fetch_add(1, Ordering::Relaxed);
                         }
                         this.last_preview_update = Instant::now();
                         cx.notify(); // 仅重绘该预览画布实体，不影响整窗
