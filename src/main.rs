@@ -7,7 +7,6 @@ mod config;
 mod streaming;
 mod logging;
 use pcpush_ui::app::PcpushApp;
-use pcpush_ui::config::load_session;
 use config::AppConfig;
 
 // 内联 lock / unlock 图标 SVG（gpui-component 自带图标集无 lock，
@@ -93,28 +92,13 @@ fn main() {
                 height: px(800.0),
             };
 
-            // 主窗口启动定位：
-            // - 若已保存过位置（win_w>0），则恢复到上次位置（并 clamp 到主显示器内，防显示器断开后跑到屏外）；
-            // - 否则（首次启动）在主显示器居中。
-            let mut bounds = match load_session() {
-                Some(s) if s.win_w > 1.0 && s.win_h > 1.0 => {
-                    Bounds::new(
-                        Point::new(px(s.win_x as f32), px(s.win_y as f32)),
-                        size,
-                    )
-                }
-                _ => Bounds::centered(None, size, cx),
-            };
-            if let Some(disp) = cx.primary_display() {
-                let db = disp.bounds();
-                let x = (bounds.origin.x.as_f32())
-                    .max(db.origin.x.as_f32())
-                    .min(db.origin.x.as_f32() + db.size.width.as_f32() - 200.0);
-                let y = (bounds.origin.y.as_f32())
-                    .max(db.origin.y.as_f32())
-                    .min(db.origin.y.as_f32() + db.size.height.as_f32() - 200.0);
-                bounds.origin = Point::new(px(x), px(y));
-            }
+            // 主窗口启动定位：始终在主显示器可视区居中。
+            // 旧实现优先恢复 prefs.json 里保存的上次位置，并用「只留 200px 余量」的 clamp
+            // 兜底；当保存坐标来自已断开的副屏 / 负值 / 超出屏幕时，窗口会跑到屏外，
+            // 表现为「双击启动器后主界面隐藏」。改为无条件居中，彻底消除该问题。
+            // Bounds::centered 内部用 visible_bounds（扣掉任务栏）并把 size 收敛进屏幕，
+            // 既居中又不会溢出屏幕。
+            let bounds = Bounds::centered(None, size, cx);
 
             cx.open_window(
                 WindowOptions {
@@ -127,6 +111,9 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    // 主动激活到前台：双击启动器拉起主程序时，若前台被其它窗口占据，
+                    // 新窗口可能停在 Z 序底部被盖住，观感上像"没弹出来/隐藏"。显式激活确保可见。
+                    window.activate_window();
                     cx.new(|cx| {
                         let view = cx.new(|cx| PcpushApp::new(window, cx));
                         gpui_component::Root::new(view, window, cx)
