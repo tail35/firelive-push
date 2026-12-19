@@ -565,15 +565,30 @@ fn check_row(label: &str, checked: bool, cx: &mut Context<SourcePropsWindow>, f:
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _e, _w, cx| { f(v); cx.notify(); }))
         .into_any_element()
 }
+/// 在独立线程打开文件对话框，避免 GPUI UI 线程的 COM 状态与 rfd 的
+/// CoInitializeEx(STA) 冲突（此前在 UI 线程直接调用导致进程 fast-fail 0xc0000409）。
+fn pick_file_on_thread(build: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog + Send + 'static) -> Option<std::path::PathBuf> {
+    let handle = std::thread::Builder::new()
+        .name("file-picker".into())
+        .spawn(move || {
+            let dialog = build(rfd::FileDialog::new());
+            // 兜底：即便 rfd 内部 panic 也不让它传播到 UI 线程
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dialog.pick_file()));
+            match result {
+                Ok(p) => p,
+                Err(_) => { log::error!("[FilePicker] pick_file panic (caught)"); None }
+            }
+        })
+        .ok()?;
+    handle.join().ok().flatten()
+}
+
 fn browse_btn(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> AnyElement {
     let ent = win.path_ent.clone();
     div().px(px(12.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("浏览")
         .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, window, cx| {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
-                .pick_file()
-            {
+            if let Some(p) = pick_file_on_thread(|d| d.add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])) {
                 let p = p.to_string_lossy().to_string();
                 ent.update(cx, |st, c| { st.set_value(p, window, c); });
             }
@@ -585,7 +600,7 @@ fn video_browse_btn(_win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow
     div().px(px(12.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("浏览")
         .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, window, cx| {
-            if let Some(p) = rfd::FileDialog::new().pick_file() {
+            if let Some(p) = pick_file_on_thread(|d| d) {
                 let p = p.to_string_lossy().to_string();
                 ent.update(cx, |st, c| { st.set_value(p, window, c); });
             }
