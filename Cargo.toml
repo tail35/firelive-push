@@ -44,6 +44,9 @@ name = "firepush"
 version = "0.1.0"
 edition = "2024"
 build = "build.rs"
+license = "AGPL-3.0-only"
+description = "基于 GPUI 的桌面直播推流客户端"
+repository = "https://github.com/tail35/firelive-push.git"
 
 [[bin]]
 name = "firepush"
