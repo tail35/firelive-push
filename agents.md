@@ -22,28 +22,30 @@
 ```
 <type>(<scope>): <subject>
 
-<body>            # 可选，说明动机与前后对比
+<body>            # optional: motivation and before/after comparison
 
-<footer>          # 可选，BREAKING CHANGE / 关联 issue
+<footer>          # optional: BREAKING CHANGE / issue reference
 ```
 
-示例：`fix(record): 修复录制音频 7366kb/s 假码率：PTS epoch 归一化`
+**硬性要求：整条 commit message（subject / body / footer）必须用全英文，禁止出现任何中文字符或全角标点。** 规范和示例文档本身可用中文，但写入 git 的实际提交信息必须是英文。
+
+示例：`fix(record): fix fake 7366 kbps audio bitrate via PTS epoch normalization`
 
 ### 2.2 type 取值（必填）
 
 | type | 含义 | 仓库内示例 |
 | --- | --- | --- |
-| `feat` | 新功能 | `feat(record): 录制流程解耦为独立引擎` |
-| `fix` | 修复缺陷 | `fix(stream): 修复推流内存暴涨/停止不释放` |
-| `perf` | 性能优化（不改变行为） | `perf(capture): 采集端节流 + 整行 copy` |
-| `refactor` | 重构（既非新功能也非修复） | `refactor(log): 改用 tracing 重构日志` |
-| `docs` | 仅文档 | `docs: 补充版本与变更记录规则` |
-| `style` | 格式/样式，不影响逻辑 | `style(ui): 删除编码页冗余标题` |
-| `test` | 测试相关 | `test: 增加 remux 单测` |
-| `build` | 构建系统或依赖变更 | `build: gpui 家族切换 crates.io` |
-| `ci` | CI 配置 | `ci: 增加 release 流水线` |
-| `chore` | 杂项/清理 | `chore: 清理过期 doc 与构建元数据` |
-| `revert` | 回滚先前提交 | `revert: 撤销 XXX` |
+| `feat` | 新功能 | `feat(record): decouple recording flow into standalone engine` |
+| `fix` | 修复缺陷 | `fix(stream): fix memory growth and leak on stream stop` |
+| `perf` | 性能优化（不改变行为） | `perf(capture): throttle capture and copy entire rows` |
+| `refactor` | 重构（既非新功能也非修复） | `refactor(log): migrate logging to tracing` |
+| `docs` | 仅文档 | `docs: document version and changelog rules` |
+| `style` | 格式/样式，不影响逻辑 | `style(ui): remove redundant encoding page title` |
+| `test` | 测试相关 | `test: add remux unit tests` |
+| `build` | 构建系统或依赖变更 | `build: switch gpui family to crates.io` |
+| `ci` | CI 配置 | `ci: add release pipeline` |
+| `chore` | 杂项/清理 | `chore: clean up stale docs and build metadata` |
+| `revert` | 回滚先前提交 | `revert: revert previous commit <hash>` |
 
 ### 2.3 scope（推荐）
 
@@ -51,11 +53,13 @@
 
 跨模块或不好归类时可省略 scope，写 `feat: xxx`。
 
-### 2.4 subject 规则
+### 2.4 subject 规则（英文）
 
-- 用**中文**，动词开头，祈使语气（"修复/新增/优化/移除"），**不加句号**。
-- 一句话说清"改了什么 + 关键手法/数值"，避免"优化了一下""调整"这类空话。
-- 破坏性变更用 `!` 标记（`feat!: xxx` 或 `fix(ui)!: xxx`），并在 footer 写 `BREAKING CHANGE: ...`。
+- 用**英文**，动词原形开头，祈使语气（`fix` / `add` / `optimize` / `remove`），首字母小写，**不加句号**。
+- 一句话说清 "what changed + how / key numbers"，避免 "optimize", "adjust", "minor changes" 这类空话。
+- 使用 ASCII 标点，不写中文、全角符号或 emoji。
+- 破坏性变更用 `!` 标记（`feat!: xxx` 或 `fix(ui)!: xxx`），并在 footer 写 `BREAKING CHANGE: ...`（英文说明）。
+- body / footer 同样使用英文；关联 issue 写 `Refs: #123` / `Closes: #123`。
 
 ---
 
@@ -116,7 +120,7 @@ buildcode = 1       # 构建流水号，每次 commit 自增，机器维护
 
 1. 取范围内 `git log`，按 §2.2 的 type 归类。
 2. 过滤 `chore` / `style` 等噪音，或合并到「其他」小节，不逐条堆砌。
-3. **用中文重写成面向用户的描述**，不要照抄 commit message；带关键数值（如 `48kbps`、`8→3`、`1 MiB`）。
+3. commit message 为英文（见 §2）；**变更记录仍用中文重写成面向用户的描述**，不要照抄 commit message；带关键数值（如 `48kbps`、`8→3`、`1 MiB`）。
 4. 在 `change-history.md` **顶部追加**新版本章节（新版本在上，降序），填写日期、version、buildcode。
 5. 给版本升级那次 commit 打 tag `v<version>`，作为下次 diff 的起点。
 
@@ -155,7 +159,7 @@ buildcode = 1       # 构建流水号，每次 commit 自增，机器维护
 
 ```
 [ ] buildcode +1，并写入 firepush.toml，包含进本次 commit
-[ ] commit message 符合 §2 的 Conventional Commits
+[ ] commit message 符合 §2 的 Conventional Commits，且 subject/body/footer 全部为英文、无中文字符
 [ ] 若本次升级 version：明确目标版本 → 生成变更记录 → 更新 change-history.md → 打 tag v<version>
 [ ] cargo build --release 通过（用户要求发布构建亲自测试）
 [ ] 未提交 target/、FFmpeg/、*.log、临时文件

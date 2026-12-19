@@ -177,6 +177,7 @@ pub struct StreamingConfig {
     /// 推流自动重连策略（开播时传入引擎；达到写失败阈值后按此策略重建 RTMP 连接恢复推流）。
     pub reconnect: ReconnectPolicy,
     /// 本地视频源音轨（开播时从视频解码器收集，接入 MixerBus 混流）
+    #[cfg(feature = "live")]
     #[serde(default)]
     pub video_audio_sources: Vec<video_file::VideoAudioSource>,
 }
@@ -233,6 +234,7 @@ impl Default for StreamingConfig {
             rtmp_backup_url: None,
             test_tone: false,
             reconnect: ReconnectPolicy::default(),
+            #[cfg(feature = "live")]
             video_audio_sources: vec![],
         }
     }

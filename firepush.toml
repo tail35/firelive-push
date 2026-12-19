@@ -2,4 +2,4 @@
 base_url = "http://127.0.0.1:5630/api/v1"
 env = "pro"
 version = "1.0.0"
-buildcode = 4
+buildcode = 5
