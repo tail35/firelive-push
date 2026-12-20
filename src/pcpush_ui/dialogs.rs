@@ -49,6 +49,7 @@ pub(crate) fn save_session_keep_layout(mut s: super::config::Session) {
         s.out_w = old.out_w;
         s.out_h = old.out_h;
         s.stream_fps = old.stream_fps;
+        s.preview_scale_mode = old.preview_scale_mode;
         s.audio_mix_rate = old.audio_mix_rate;
         s.audio_mix_channels = old.audio_mix_channels;
         s.video_encoder = old.video_encoder;
@@ -1506,7 +1507,7 @@ impl Render for SettingsWindow {
                             .child(nav_btn("\u{76f4}\u{64ad}\u{8bbe}\u{7f6e}", 0, tab, cx))
                             .child(nav_btn("\u{5f55}\u{5236}\u{8bbe}\u{7f6e}", 1, tab, cx))
                             .child(nav_btn("音频", 4, tab, cx))
-                            .child(nav_btn("视频", 5, tab, cx))
+                            .child(nav_btn("画布", 5, tab, cx))
                             .child(nav_btn("\u{70ed}\u{952e}\u{8bbe}\u{7f6e}", 2, tab, cx))
                             .child(nav_btn("\u{901a}\u{7528}\u{8bbe}\u{7f6e}", 3, tab, cx))
                             .child(nav_btn("\u{9ad8}\u{7ea7}", 6, tab, cx))
@@ -2261,7 +2262,7 @@ fn video_tab(
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     div().flex().flex_col().gap(px(10.0))
-        .child(sec_title("视频输出"))
+        .child(sec_title("画布输出"))
         .child(
             div().flex().flex_col().gap(px(8.0))
                 .child(

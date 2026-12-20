@@ -12,7 +12,7 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::scroll::ScrollableElement;
 use super::types::*;
 use super::dialogs::*;
-use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, save_recording_settings, save_reconnect_settings, load_custom_push_urls, save_custom_push_urls, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
+use super::config::{load_session, save_session, save_window_geom, save_output_audio, save_encoding_settings, save_recording_settings, save_reconnect_settings, save_preview_scale_mode, load_custom_push_urls, save_custom_push_urls, http_get_json, http_post_json, read_server_base_url, token_is_expired, Session};
 use super::source_props::open_source_props_window;
 use super::audio_props::open_audio_props_window;
 use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of_source_type};
@@ -125,6 +125,22 @@ fn apply_and_save(
         push_urls: push,
         ..Session::default()
     });
+}
+
+/// 预览缩放档位：沿用 OBS「预览缩放」概念但只保留两档。
+/// firepush 合成/推流/录制共用一套分辨率（stream_out_w×h），不存在独立输出缩放分辨率，
+/// 故 OBS 的「缩放至输出」在此等价「缩放至画布」，省略不重复。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PreviewScaleMode {
+    /// 缩放至预览框（默认）：整幅画布等比缩放至蓝色预览框，完整可见（现状行为）。
+    FitWindow,
+    /// 缩放至画布真实尺寸：按画布分辨率 1:1 像素显示，超出视口部分可平移/缩放查看。
+    Canvas,
+}
+
+impl PreviewScaleMode {
+    fn from_u8(v: u8) -> Self { if v == 1 { PreviewScaleMode::Canvas } else { PreviewScaleMode::FitWindow } }
+    fn as_u8(self) -> u8 { match self { PreviewScaleMode::FitWindow => 0, PreviewScaleMode::Canvas => 1 } }
 }
 
 /// 可拖拽的分隔线类型（决定改哪个布局尺寸、横向还是纵向）
@@ -857,6 +873,25 @@ pub struct PcpushApp {
     /// 预览框真实像素尺寸（由主 render 依据窗口 content size 与布局常量算出，每帧刷新）。
     /// 合成器据此 1:1 输出，避免写死 1280×720 再被 GPU 拉伸导致的糊；也满足「原生尺寸、不降采样」。
     preview_box_size: Size<Pixels>,
+    /// 预览缩放档位（右键「预览缩放」子菜单切换，持久化到 prefs.json）。
+    preview_scale_mode: PreviewScaleMode,
+    /// 预览区右键菜单浮层（复用 CtxMenuState，source_id 固定为空表示预览区菜单）。
+    preview_scale_menu: Option<CtxMenuState>,
+    /// 「预览缩放」子菜单是否展开（点击父项展开，点子项切档）。
+    preview_scale_submenu_open: bool,
+    /// 缩放至画布档：视口平移偏移（像素，画布 1:1 坐标）与缩放倍率（1.0=100%）。
+    canvas_pan_x: f32,
+    canvas_pan_y: f32,
+    canvas_zoom: f32,
+    /// 空格 + 左键拖拽平移的起点：(起始鼠标 x/y, 起始 pan x/y)。
+    canvas_pan_drag: Option<(f32, f32, f32, f32)>,
+    /// 启动恢复为画布档时，构造期只有默认预览框尺寸，需首帧拿到真实尺寸后再居中。
+    canvas_view_pending_center: bool,
+    /// 空格键是否按下（用于画布档的平移手势；由输入框之外的捕获订阅维护）。
+    canvas_space_down: bool,
+    /// 预览框视口左上角在窗口坐标中的位置（render 期间按布局算好，供滚轮缩放锚点用）。
+    preview_box_origin_x: f32,
+    preview_box_origin_y: f32,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
     /// 本地视频源预览：source_id → VideoFileHandle（ffmpeg 解码线程 + 最新帧 + 音频队列）
@@ -1028,6 +1063,7 @@ impl PcpushApp {
         let out_w = session.as_ref().map(|s| s.out_w).unwrap_or(1280);
         let out_h = session.as_ref().map(|s| s.out_h).unwrap_or(720);
         let out_fps = session.as_ref().map(|s| s.stream_fps).unwrap_or(30);
+        let preview_scale_mode = PreviewScaleMode::from_u8(session.as_ref().map(|s| s.preview_scale_mode).unwrap_or(0));
         let out_sr = session.as_ref().map(|s| s.audio_mix_rate).unwrap_or(44100);
         let out_ch = session.as_ref().map(|s| s.audio_mix_channels).unwrap_or(2);
 
@@ -1119,6 +1155,17 @@ impl PcpushApp {
             cam_previews: HashMap::new(),
             preview_canvas: Some(preview_canvas),
             preview_box_size: Size::new(px(1280.0), px(720.0)),
+            preview_scale_mode,
+            preview_scale_menu: None,
+            preview_scale_submenu_open: false,
+            canvas_pan_x: 0.0,
+            canvas_pan_y: 0.0,
+            canvas_zoom: 1.0,
+            canvas_pan_drag: None,
+            canvas_view_pending_center: preview_scale_mode == PreviewScaleMode::Canvas,
+            canvas_space_down: false,
+            preview_box_origin_x: 0.0,
+            preview_box_origin_y: 0.0,
             screen_previews: HashMap::new(),
             #[cfg(feature = "live")]
             video_previews: HashMap::new(),
@@ -2054,6 +2101,83 @@ impl PcpushApp {
         }
     }
 
+    // ── 预览缩放（右键菜单 + 画布档视口交互）──
+
+    /// 预览区右键：打开「预览缩放」菜单浮层。
+    fn open_preview_scale_menu(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.preview_scale_menu = Some(CtxMenuState {
+            source_id: String::new(),
+            x: e.position.x.as_f32(),
+            y: e.position.y.as_f32(),
+        });
+        self.preview_scale_submenu_open = false;
+        cx.notify();
+    }
+
+    /// 切换预览缩放档位并持久化；切到画布档时重置视口到 100% 居中。
+    fn set_preview_scale_mode(&mut self, mode: PreviewScaleMode, cx: &mut Context<Self>) {
+        if self.preview_scale_mode != mode {
+            self.preview_scale_mode = mode;
+            self.canvas_zoom = 1.0;
+            if mode == PreviewScaleMode::Canvas {
+                self.center_canvas_view();
+            } else {
+                self.canvas_pan_x = 0.0;
+                self.canvas_pan_y = 0.0;
+            }
+            save_preview_scale_mode(mode.as_u8());
+        }
+        self.preview_scale_menu = None;
+        self.preview_scale_submenu_open = false;
+        cx.notify();
+    }
+
+    /// 画布档：按预览框真实尺寸把画布居中。
+    /// pan 是内层画布 div 相对预览框左上角的屏幕像素偏移，故中心对齐为 (视口 - 画布×zoom)/2；
+    /// 画布 1:1 大于视口时 pan 为负，四周被裁但中心对准，正是「缩放至画布真实尺寸」的预期。
+    fn center_canvas_view(&mut self) {
+        let vw = self.preview_box_size.width.as_f32();
+        let vh = self.preview_box_size.height.as_f32();
+        let zw = self.stream_out_w as f32 * self.canvas_zoom;
+        let zh = self.stream_out_h as f32 * self.canvas_zoom;
+        self.canvas_pan_x = (vw - zw) / 2.0;
+        self.canvas_pan_y = (vh - zh) / 2.0;
+    }
+
+    /// 画布档：滚轮围绕鼠标位置缩放（连续 ×1.15 步进，clamp 25%~800%）。
+    fn canvas_wheel_zoom(&mut self, e: &ScrollEvent, cx: &mut Context<Self>) {
+        let dy = match e.delta {
+            ScrollDelta::Pixels(p) => p.y.as_f32(),
+            ScrollDelta::Lines(p) => p.y * 16.0,
+        };
+        if dy.abs() < 0.001 { return; }
+        // GPUI 中向上滚动 delta.y 为正 → 放大；向下为负 → 缩小。
+        let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+        // 以鼠标位置为锚点：缩放前后鼠标指到的画布像素保持不变。
+        let mx = e.position.x.as_f32();
+        let my = e.position.y.as_f32();
+        let old = self.canvas_zoom;
+        let new = (old * factor).clamp(0.25, 8.0);
+        if (new - old).abs() < 0.0001 { return; }
+        // pan 是视口左上角在「画布 1:1 像素坐标」中的偏移；鼠标处画布坐标 = pan + 屏幕偏移/zoom。
+        let rel_x = mx - self.preview_box_origin_x;
+        let rel_y = my - self.preview_box_origin_y;
+        // pan 为「内层画布 div 相对视口的屏幕像素偏移」；鼠标处画布 1:1 像素 = (rel - pan)/zoom。
+        let img_x = (rel_x - self.canvas_pan_x) / old;
+        let img_y = (rel_y - self.canvas_pan_y) / old;
+        self.canvas_pan_x = rel_x - img_x * new;
+        self.canvas_pan_y = rel_y - img_y * new;
+        self.canvas_zoom = new;
+        cx.notify();
+    }
+
+    /// 画布档：双击还原 100% 并居中。
+    fn canvas_reset_view(&mut self, cx: &mut Context<Self>) {
+        self.canvas_zoom = 1.0;
+        self.center_canvas_view();
+        cx.notify();
+    }
+
     /// 打开某音频通道的三点菜单浮层（重命名 / 滤镜 / 设置）。
     fn open_audio_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
         self.audio_menu = Some(CtxMenuState { source_id: id.clone(), x, y });
@@ -2336,10 +2460,26 @@ impl Render for PcpushApp {
         let mut bh = bw * 9.0 / 16.0;
         if bh > inner_h { bh = inner_h; bw = bh * 16.0 / 9.0; }
         self.preview_box_size = Size::new(px(bw), px(bh));
+        // 启动恢复为画布档时，构造期没有真实预览框尺寸，首帧在此补做居中。
+        if self.canvas_view_pending_center {
+            if self.preview_scale_mode == PreviewScaleMode::Canvas {
+                self.center_canvas_view();
+            }
+            self.canvas_view_pending_center = false;
+        }
+        // 预览框视口左上角在窗口坐标中的位置（预览面板 left=0，10px 内边距，flex 居中）。
+        self.preview_box_origin_x = 10.0 + (inner_w - bw) / 2.0;
+        self.preview_box_origin_y = TITLEBAR_H + 10.0 + (inner_h - bh) / 2.0;
         self.ensure_inputs(window, cx);
         let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
         let am_overlay = self.audio_menu.as_ref().map(|cm| audio_menu_overlay(cm, cx));
         let account_overlay = self.account_menu.as_ref().map(|cm| account_menu_overlay(cm, cx));
+        let preview_scale_overlay = self.preview_scale_menu.as_ref().map(|cm| {
+            let submenu_open = self.preview_scale_submenu_open;
+            let mode = self.preview_scale_mode;
+            let (w, h) = (self.stream_out_w, self.stream_out_h);
+            preview_scale_menu_overlay(cm, submenu_open, mode, w, h, cx)
+        });
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
             .child(title_bar(self, cx))
             .child(div().flex_1().relative().flex().flex_row().overflow_hidden()
@@ -2353,6 +2493,7 @@ impl Render for PcpushApp {
             .when_some(cm_overlay, |w, el| w.child(el))
             .when_some(am_overlay, |w, el| w.child(el))
             .when_some(account_overlay, |w, el| w.child(el))
+            .when_some(preview_scale_overlay, |w, el| w.child(el))
     }
 }
 
@@ -2422,10 +2563,33 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
                 .hover(|s| s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff)))))
 }
 
+/// 源拖拽/缩放的坐标基准：返回 (屏幕像素/虚拟像素 的 scale, 参考原点 x, y)。
+/// 虚拟画布恒为 1920×1080；合成图按 stream_out_w×h 出图。
+/// - 窗口档：预览框尺寸 bw，scale=bw/1920，原点=预览框左上角。
+/// - 画布档：内层画布宽 = stream_out_w×zoom，scale=(stream_out_w×zoom)/1920，
+///   原点 = 预览框左上角 + pan（pan 为内层画布 div 相对视口的屏幕像素偏移）。
+fn drag_coord_basis(app: &PcpushApp, bounds: Bounds<Pixels>) -> (f32, f32, f32) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    match app.preview_scale_mode {
+        PreviewScaleMode::Canvas => {
+            let scale = (app.stream_out_w as f32 * app.canvas_zoom) / 1920.0;
+            (scale, ox + app.canvas_pan_x, oy + app.canvas_pan_y)
+        }
+        PreviewScaleMode::FitWindow => (bounds.size.width.as_f32() / 1920.0, ox, oy),
+    }
+}
+
 fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     let sid = app.active_scene_id.clone();
     let srcs: Vec<PcpushSource> = app.scenes.iter().filter(|s| s.id == sid).flat_map(|s| s.sources.iter()).cloned().collect();
     let active_id = app.active_source_id.clone();
+    let mode = app.preview_scale_mode;
+    let zoom = app.canvas_zoom;
+    let pan_x = app.canvas_pan_x;
+    let pan_y = app.canvas_pan_y;
+    let cw = app.stream_out_w as f32;
+    let ch = app.stream_out_h as f32;
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
@@ -2433,21 +2597,79 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .bg(rgb(BG_SECONDARY))
                     .border_1().border_color(rgb(ACCENT))
                     .rounded_sm().overflow_hidden().relative()
-                    // 唯一的合成器预览画布：所有视频源合成到这一张图，作为背景铺满整个预览区。
-                    // 它自驱刷新、仅重绘自身，主界面其余部分因 GPUI 保留模式缓存复用而零重绘。
-                    .child(if let Some(c) = &app.preview_canvas {
-                        div().absolute().inset_0().child(c.clone()).into_any_element()
-                    } else {
-                        div().into_any_element()
+                    // ── 两档渲染：共用同一张合成图，仅容器几何不同 ──
+                    .when(mode == PreviewScaleMode::FitWindow, |d| {
+                        // 缩放至预览框（默认）：合成图等比铺满 16:9 预览框，整幅可见。
+                        d.child(if let Some(c) = &app.preview_canvas {
+                            div().absolute().inset_0().child(c.clone()).into_any_element()
+                        } else {
+                            div().into_any_element()
+                        })
+                        .children(build_source_stack(app, &srcs, &active_id, cx))
                     })
-                    .children(build_source_stack(app, &srcs, &active_id, cx))
+                    .when(mode == PreviewScaleMode::Canvas, |d| {
+                        // 缩放至画布真实尺寸：内层画布按 1:1 像素（再乘 zoom）摆放，超出视口部分裁切。
+                        d.child(
+                            div().absolute()
+                                .left(px(pan_x)).top(px(pan_y))
+                                .w(px(cw * zoom)).h(px(ch * zoom))
+                                .child(if let Some(c) = &app.preview_canvas {
+                                    div().absolute().inset_0().child(c.clone()).into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                })
+                                .children(build_source_stack(app, &srcs, &active_id, cx))
+                        )
+                        // 缩放倍率角标
+                        .child(
+                            div().absolute().bottom(px(6.0)).right(px(6.0))
+                                .px(px(6.0)).py(px(2.0)).rounded_sm()
+                                .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(TEXT_SECONDARY))
+                                .child(format!("{}% · 中键平移", (zoom * 100.0).round() as i32))
+                        )
+                    })
+                    // ── 通用交互：右键菜单 / 滚轮缩放 / 中键平移 / 双击还原 ──
+                    .on_mouse_down(MouseButton::Right, cx.listener(|app, e: &MouseDownEvent, _w, cx| {
+                        app.open_preview_scale_menu(e, cx);
+                    }))
+                    .on_scroll(cx.listener(|app, e: &ScrollEvent, _w, cx| {
+                        if app.preview_scale_mode == PreviewScaleMode::Canvas {
+                            app.canvas_wheel_zoom(e, cx);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(|app, e: &MouseDownEvent, _w, cx| {
+                        if app.preview_scale_mode == PreviewScaleMode::Canvas {
+                            app.canvas_pan_drag = Some((e.position.x.as_f32(), e.position.y.as_f32(), app.canvas_pan_x, app.canvas_pan_y));
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(|app, e: &MouseMoveEvent, _w, cx| {
+                        if app.preview_scale_mode == PreviewScaleMode::Canvas {
+                            if let Some((mx0, my0, px0, py0)) = app.canvas_pan_drag {
+                                // pan 单位就是屏幕像素，随鼠标 1:1 移动。
+                                app.canvas_pan_x = px0 + (e.position.x.as_f32() - mx0);
+                                app.canvas_pan_y = py0 + (e.position.y.as_f32() - my0);
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(|app, _e, _w, cx| {
+                        app.canvas_pan_drag = None; cx.notify();
+                    }))
+                    .on_mouse_up_out(MouseButton::Middle, cx.listener(|app, _e, _w, cx| {
+                        app.canvas_pan_drag = None; cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|app, e: &MouseDownEvent, _w, cx| {
+                        // 双击还原 100%（点在源上会被源 handler 拦截，点空白处生效）。
+                        if app.preview_scale_mode == PreviewScaleMode::Canvas && e.click_count >= 2 {
+                            app.canvas_reset_view(cx);
+                        }
+                    }))
                     // 拖动移动
                     .on_drag_move::<SourceDragMove>(cx.listener(|app, e: &DragMoveEvent<SourceDragMove>, _w, cx| {
                         if let Some(ds) = app.drag_state.clone() {
                             if matches!(ds.mode, DragMode::Move) {
-                                let scale = e.bounds.size.width.as_f32() / 1920.0;
+                                let (scale, ox, oy) = drag_coord_basis(app, e.bounds);
                                 if scale < 0.001 { return; }
-                                let ox = e.bounds.origin.x.as_f32(); let oy = e.bounds.origin.y.as_f32();
                                 let cur_vx = (e.event.position.x.as_f32() - ox) / scale;
                                 let cur_vy = (e.event.position.y.as_f32() - oy) / scale;
                                 let start_vx = (ds.start_mx - ox) / scale;
@@ -2461,9 +2683,8 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .on_drag_move::<SourceDragResize>(cx.listener(|app, e: &DragMoveEvent<SourceDragResize>, _w, cx| {
                         if let Some(ds) = app.drag_state.clone() {
                             if let DragMode::Resize(h) = ds.mode {
-                                let scale = e.bounds.size.width.as_f32() / 1920.0;
+                                let (scale, ox, oy) = drag_coord_basis(app, e.bounds);
                                 if scale < 0.001 { return; }
-                                let ox = e.bounds.origin.x.as_f32(); let oy = e.bounds.origin.y.as_f32();
                                 let cur_vx = (e.event.position.x.as_f32() - ox) / scale;
                                 let cur_vy = (e.event.position.y.as_f32() - oy) / scale;
                                 let start_vx = (ds.start_mx - ox) / scale;
@@ -2818,6 +3039,79 @@ fn ctx_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElemen
                             app.ctx_menu = None;
                             if let Some(id) = id { app.start_rename(id, w, cx); } else { cx.notify(); }
                         })))
+            )
+    ).with_priority(1).into_any_element()
+}
+
+/// 预览区右键「预览缩放」嵌套菜单：父项点击展开子项（缩放至预览框 / 缩放至画布真实尺寸 WxH）。
+fn preview_scale_menu_overlay(
+    cm: &CtxMenuState,
+    submenu_open: bool,
+    mode: PreviewScaleMode,
+    out_w: u32,
+    out_h: u32,
+    cx: &mut Context<PcpushApp>,
+) -> AnyElement {
+    let pos = Point::new(px(cm.x), px(cm.y));
+    deferred(
+        anchored()
+            .position(pos)
+            .snap_to_window_with_margin(px(8.))
+            .anchor(Anchor::TopLeft)
+            .child(
+                div()
+                    .id("preview-scale-menu")
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|app, _e, _w, cx| {
+                        app.preview_scale_menu = None;
+                        app.preview_scale_submenu_open = false;
+                        cx.notify();
+                    }))
+                    .min_w(px(176.0))
+                    .popover_style(cx)
+                    .p_1().rounded_sm()
+                    .text_color(rgb(TEXT_SECONDARY))
+                    // 父项：预览缩放 ›（点击展开子菜单）
+                    .child(div().flex().items_center().justify_between().gap(px(8.0))
+                        .px(px(10.0)).py(px(6.0)).rounded_sm()
+                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                        .child(div().text_xs().child("预览缩放"))
+                        .child(div().text_xs().child("›"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
+                            app.preview_scale_submenu_open = !app.preview_scale_submenu_open;
+                            cx.notify();
+                        })))
+                    .when(submenu_open, |d| {
+                        let fit = mode == PreviewScaleMode::FitWindow;
+                        let canvas = mode == PreviewScaleMode::Canvas;
+                        let sel_dot = |on: bool| -> AnyElement {
+                            if on {
+                                div().w(px(10.0)).h(px(10.0)).rounded_full().bg(rgb(ACCENT)).into_any_element()
+                            } else {
+                                div().w(px(10.0)).h(px(10.0)).rounded_full().border_1().border_color(rgb(BORDER)).into_any_element()
+                            }
+                        };
+                        d.child(
+                            div().absolute().left(px(148.0)).top(px(-4.0))
+                                .min_w(px(232.0))
+                                .popover_style(cx)
+                                .p_1().rounded_sm()
+                                .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                                    .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                    .child(sel_dot(fit))
+                                    .child(div().text_xs().child("缩放至预览框"))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
+                                        app.set_preview_scale_mode(PreviewScaleMode::FitWindow, cx);
+                                    })))
+                                .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                                    .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                                    .child(sel_dot(canvas))
+                                    .child(div().text_xs().child(format!("缩放至画布真实尺寸 ({}×{})", out_w, out_h)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
+                                        app.set_preview_scale_mode(PreviewScaleMode::Canvas, cx);
+                                    })))
+                        )
+                    })
             )
     ).with_priority(1).into_any_element()
 }
