@@ -2563,9 +2563,49 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
                 .hover(|s| s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff)))))
 }
 
+/// 预览框档：聚焦活跃源（无选中则用全部可见源的并集），把它 cover 放大铺满蓝色预览框。
+/// 返回 (虚拟画布→屏幕 scale, 画布原点相对预览框左上角的偏移 x, y)；无可见源时 None = 退回整幅 fit。
+/// 注意：这样预览画面是「源特写」，与实际推流画面（整幅画布布局）不同——用户明确要求铺满预览框。
+fn focus_transform(app: &PcpushApp) -> Option<(f32, f32, f32)> {
+    let sid = app.active_scene_id.clone();
+    let srcs: Vec<&PcpushSource> = app.scenes.iter()
+        .filter(|s| s.id == sid)
+        .flat_map(|s| s.sources.iter())
+        .filter(|s| s.visible)
+        .collect();
+    if srcs.is_empty() { return None; }
+    let rect = app.active_source_id.as_ref()
+        .and_then(|aid| srcs.iter().find(|s| s.id.as_str() == aid.as_str()))
+        .map(|s| (s.x, s.y, s.width as f32, s.height as f32))
+        .unwrap_or_else(|| {
+            let (mut x0, mut y0) = (f32::MAX, f32::MAX);
+            let (mut x1, mut y1) = (f32::MIN, f32::MIN);
+            for s in &srcs {
+                x0 = x0.min(s.x); y0 = y0.min(s.y);
+                x1 = x1.max(s.x + s.width as f32); y1 = y1.max(s.y + s.height as f32);
+            }
+            (x0, y0, x1 - x0, y1 - y0)
+        });
+    let (fx, fy, fw, fh) = rect;
+    if fw < 1.0 || fh < 1.0 { return None; }
+    let vw = app.preview_box_size.width.as_f32();
+    let vh = app.preview_box_size.height.as_f32();
+    if vw < 1.0 || vh < 1.0 { return None; }
+    // 源在「整幅画布 fit」下的显示尺寸，再 cover 放大到铺满预览框（短边对齐、长边裁切）。
+    let sw = fw / 1920.0 * vw;
+    let sh = fh / 1080.0 * vh;
+    if sw < 1.0 || sh < 1.0 { return None; }
+    let k = (vw / sw).max(vh / sh);
+    let disp_w = vw * k;
+    let disp_h = vh * k;
+    let off_x = -(fx / 1920.0) * disp_w + (vw - sw * k) / 2.0;
+    let off_y = -(fy / 1080.0) * disp_h + (vh - sh * k) / 2.0;
+    Some((disp_w / 1920.0, off_x, off_y))
+}
+
 /// 源拖拽/缩放的坐标基准：返回 (屏幕像素/虚拟像素 的 scale, 参考原点 x, y)。
 /// 虚拟画布恒为 1920×1080；合成图按 stream_out_w×h 出图。
-/// - 窗口档：预览框尺寸 bw，scale=bw/1920，原点=预览框左上角。
+/// - 预览框档：聚焦源时 scale=disp_w/1920，原点=预览框左上角+聚焦偏移；无源时退回 bw/1920。
 /// - 画布档：内层画布宽 = stream_out_w×zoom，scale=(stream_out_w×zoom)/1920，
 ///   原点 = 预览框左上角 + pan（pan 为内层画布 div 相对视口的屏幕像素偏移）。
 fn drag_coord_basis(app: &PcpushApp, bounds: Bounds<Pixels>) -> (f32, f32, f32) {
@@ -2576,7 +2616,13 @@ fn drag_coord_basis(app: &PcpushApp, bounds: Bounds<Pixels>) -> (f32, f32, f32) 
             let scale = (app.stream_out_w as f32 * app.canvas_zoom) / 1920.0;
             (scale, ox + app.canvas_pan_x, oy + app.canvas_pan_y)
         }
-        PreviewScaleMode::FitWindow => (bounds.size.width.as_f32() / 1920.0, ox, oy),
+        PreviewScaleMode::FitWindow => {
+            if let Some((scale, fx, fy)) = focus_transform(app) {
+                (scale, ox + fx, oy + fy)
+            } else {
+                (bounds.size.width.as_f32() / 1920.0, ox, oy)
+            }
+        }
     }
 }
 
@@ -2590,6 +2636,8 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
     let pan_y = app.canvas_pan_y;
     let cw = app.stream_out_w as f32;
     let ch = app.stream_out_h as f32;
+    // 预览框档的聚焦变换（源特写铺满蓝框）；无可见源时为 None。
+    let focus = focus_transform(app);
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
@@ -2599,13 +2647,27 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .rounded_sm().overflow_hidden().relative()
                     // ── 两档渲染：共用同一张合成图，仅容器几何不同 ──
                     .when(mode == PreviewScaleMode::FitWindow, |d| {
-                        // 缩放至预览框（默认）：合成图等比铺满 16:9 预览框，整幅可见。
-                        d.child(if let Some(c) = &app.preview_canvas {
-                            div().absolute().inset_0().child(c.clone()).into_any_element()
+                        // 缩放至预览框（默认）：聚焦活跃源 cover 放大铺满蓝框（源特写）；
+                        // 源栈红框/手柄放进同一缩放容器，百分比定位自动对齐。无源时退回整幅 fit。
+                        if let Some((scale, off_x, off_y)) = focus {
+                            d.child(
+                                div().absolute().left(px(off_x)).top(px(off_y))
+                                    .w(px(1920.0 * scale)).h(px(1080.0 * scale))
+                                    .child(if let Some(c) = &app.preview_canvas {
+                                        div().absolute().inset_0().child(c.clone()).into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                                    .children(build_source_stack(app, &srcs, &active_id, cx))
+                            )
                         } else {
-                            div().into_any_element()
-                        })
-                        .children(build_source_stack(app, &srcs, &active_id, cx))
+                            d.child(if let Some(c) = &app.preview_canvas {
+                                div().absolute().inset_0().child(c.clone()).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            })
+                            .children(build_source_stack(app, &srcs, &active_id, cx))
+                        }
                     })
                     .when(mode == PreviewScaleMode::Canvas, |d| {
                         // 缩放至画布真实尺寸：内层画布按 1:1 像素（再乘 zoom）摆放，超出视口部分裁切。
