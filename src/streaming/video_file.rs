@@ -6,7 +6,7 @@
 //!
 //! 支持循环播放：到文件尾时 seek 0 重新解码。音画均以解码时间戳节流，避免跑太快。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,9 +44,13 @@ pub struct VideoFileHandle {
     pub audio: SharedAudio,
     pub audio_rate: u32,
     pub audio_channels: u16,
+    /// 源文件平均帧率（诊断 / 预览节奏核对用）。
+    pub source_fps: f64,
     /// 当前解码的路径与循环状态（供 UI 判断是否需重启解码）
     pub path: String,
     pub loop_play: bool,
+    /// 已发布到预览/推流共享画布的视频帧数（诊断用，单调递增）。
+    pub published_frames: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
@@ -97,6 +101,18 @@ pub fn spawn_video_file(path: String, loop_play: bool) -> Result<VideoFileHandle
     let mut ictx = input(&path).map_err(|e| StreamingError::Ffmpeg(format!("open {}: {}", path, e)))?;
     let vstream = ictx.streams().best(Type::Video).ok_or_else(|| StreamingError::Ffmpeg("no video stream".into()))?;
     let vidx = vstream.index();
+    // 源视频节奏：avg_frame_rate（如 30000/1001）优先，r_frame_rate 兜底；time_base 用于 PTS→ms。
+    let avg_fps = vstream.avg_frame_rate();
+    let r_fps = vstream.rate();
+    let fps = if avg_fps.0 > 0 && avg_fps.1 > 0 { avg_fps } else { r_fps };
+    let tb = vstream.time_base();
+    let source_frames = vstream.frames();
+    let source_fps = if fps.1 != 0 { fps.0 as f64 / fps.1 as f64 } else { 30.0 };
+    log::info!(
+        "[VideoFile] source fps={}/{} ({:.3} fps) time_base={}/{} frames={} duration={} start_pts={}",
+        fps.0, fps.1, source_fps,
+        tb.0, tb.1, source_frames, vstream.duration(), vstream.start_time()
+    );
     let astream = ictx.streams().best(Type::Audio);
     let aidx = astream.as_ref().map(|s| s.index());
     let (audio_rate, audio_channels) = if let Some(a) = astream.as_ref() {
@@ -113,18 +129,21 @@ pub fn spawn_video_file(path: String, loop_play: bool) -> Result<VideoFileHandle
     let updated = Arc::new(AtomicBool::new(false));
     let audio: SharedAudio = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let published_frames = Arc::new(AtomicU64::new(0));
 
     let video_c = video.clone();
     let updated_c = updated.clone();
     let audio_c = audio.clone();
     let stop_c = stop.clone();
+    let published_c = published_frames.clone();
     let path_c = path.clone();
 
     std::thread::Builder::new()
         .name(format!("vfile-dec-{}", path))
         .spawn(move || {
             if let Err(e) = decode_loop(&path_c, loop_play, vidx, aidx, audio_rate, audio_channels,
-                                        &video_c, &updated_c, &audio_c, &stop_c) {
+                                        (fps.0, fps.1), (tb.0, tb.1),
+                                        &video_c, &updated_c, &audio_c, &published_c, &stop_c) {
                 log::error!("[VideoFile] decode error: {}", e);
             }
             log::info!("[VideoFile] decode thread exiting: {}", path_c);
@@ -132,8 +151,8 @@ pub fn spawn_video_file(path: String, loop_play: bool) -> Result<VideoFileHandle
         .map_err(|e| StreamingError::Ffmpeg(format!("spawn decode thread: {}", e)))?;
 
     Ok(VideoFileHandle {
-        video, updated, audio, audio_rate, audio_channels,
-        path, loop_play, stop,
+        video, updated, audio, audio_rate, audio_channels, source_fps,
+        path, loop_play, published_frames, stop,
     })
 }
 
@@ -145,9 +164,12 @@ fn decode_loop(
     aidx: Option<usize>,
     audio_rate: u32,
     audio_channels: u16,
+    fps: (i32, i32),
+    time_base: (i32, i32),
     video: &SharedVideo,
     updated: &AtomicBool,
     audio: &SharedAudio,
+    published: &AtomicU64,
     stop: &AtomicBool,
 ) -> Result<(), StreamingError> {
     let mut ictx = input(path).map_err(|e| StreamingError::Ffmpeg(format!("open {}: {}", path, e)))?;
@@ -171,10 +193,34 @@ fn decode_loop(
         ).ok()
     } else { None };
 
-    let play_start = Instant::now();
-    let mut last_frame = Instant::now();
-    // 目标帧间隔：30fps
-    let frame_interval = Duration::from_millis(33);
+    // ── 按「源时间」而不是「固定 30fps」驱动播放 ────────────────────────────
+    // 旧实现：demux 全速跑，只有距上次发布 >=33ms 才发布 → 24fps 源被压成
+    // 约 30fps 播放（实测 24fps 源跑出 28fps，≈1.17x 快进）。
+    // 新实现：优先按帧 PTS（time_base 换算成毫秒）等到该帧的呈现时刻再发布；
+    // PTS 不可用时退回源 avg_frame_rate 推导的精确帧间隔（如 30000/1001）。
+    let fps_hint = if fps.0 > 0 && fps.1 > 0 { fps.0 as f64 / fps.1 as f64 } else { 30.0 };
+    let frame_interval = if fps.0 > 0 && fps.1 > 0 {
+        Duration::from_nanos((1_000_000_000u128 * fps.1 as u128 / fps.0 as u128).max(1) as u64)
+    } else {
+        Duration::from_millis(33)
+    };
+    let tb_scale = if time_base.1 != 0 { time_base.0 as f64 / time_base.1 as f64 } else { 0.0 };
+    log::info!(
+        "[VideoFile] pacing enabled: frame_interval={:?} ({:.3}fps) time_base={}/{}",
+        frame_interval, fps_hint, time_base.0, time_base.1
+    );
+
+    let mut video_base_pts: Option<i64> = None;
+    let mut video_epoch = Instant::now();
+    let mut fallback_next = Instant::now();
+    let mut audio_epoch = Instant::now();
+    let mut audio_samples_played: u64 = 0;
+    /// PTS 缺失时的媒体位置估算（按源帧间隔累计），仅用于日志诊断。
+    let mut fallback_frames: u64 = 0;
+    let mut loops = 0u32;
+    // 发布速率诊断窗口（每 2s 一行）：源 fps vs 发布 fps，speed 应为 1.00x。
+    let mut stat_start = Instant::now();
+    let mut stat_published: u64 = 0;
 
     'outer: loop {
         if stop.load(Ordering::Relaxed) { break; }
@@ -185,6 +231,8 @@ fn decode_loop(
                 if vdec.send_packet(&packet).is_ok() {
                     let mut decoded = VideoFrameFF::empty();
                     while vdec.receive_frame(&mut decoded).is_ok() {
+                        // 取帧的实际呈现时间戳（stream time_base），用于按源节奏发布。
+                        let frame_pts = decoded.timestamp();
                         let mut bgra = VideoFrameFF::empty();
                         if scaler.run(&decoded, &mut bgra).is_ok() {
                             let w = bgra.width() as u32;
@@ -199,16 +247,64 @@ fn decode_loop(
                                 let d = y * row_bytes;
                                 data[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
                             }
-                            // 帧率节流：到点才发布，避免快速解码冲漫画布
-                            let now = Instant::now();
-                            if now.duration_since(last_frame) >= frame_interval {
-                                *video.lock().unwrap() = Some(Arc::new(VideoFrame {
-                                    data, width: w, height: h,
-                                    timestamp_ms: play_start.elapsed().as_millis() as u64,
-                                }));
-                                updated.store(true, Ordering::Relaxed);
-                                last_frame = now;
-                                got_frame = true;
+
+                            // 计算该帧应发布的时刻：PTS 相对首帧的偏移，映射到墙钟。
+                            let mut media_ms = 0u64;
+                            let mut target = fallback_next;
+                            let mut used_pts = false;
+                            if tb_scale > 0.0 {
+                                if let Some(pts) = frame_pts {
+                                    if video_base_pts.is_none() {
+                                        video_base_pts = Some(pts);
+                                        video_epoch = Instant::now();
+                                    }
+                                    let delta_ms = (pts - video_base_pts.unwrap()) as f64
+                                        * tb_scale * 1000.0;
+                                    if delta_ms >= 0.0 && delta_ms < 60_000.0 {
+                                        media_ms = delta_ms as u64;
+                                        target = video_epoch + Duration::from_secs_f64(delta_ms / 1000.0);
+                                        used_pts = true;
+                                    }
+                                }
+                            }
+                            // 异常大跳（seek/坏 PTS）直接重同步，避免睡死或瞬间放完。
+                            if target > Instant::now() + Duration::from_secs(2) {
+                                log::warn!("[VideoFile] pts jump {:.0}ms, resync pace clock", media_ms as f64);
+                                video_base_pts = None;
+                                video_epoch = Instant::now();
+                                media_ms = 0;
+                                target = video_epoch;
+                            }
+                            sleep_until(target, stop);
+                            fallback_next = Instant::now() + frame_interval;
+                            if !used_pts {
+                                media_ms = (fallback_frames as f64 * frame_interval.as_secs_f64()
+                                    * 1000.0) as u64;
+                                fallback_frames += 1;
+                            }
+
+                            *video.lock().unwrap() = Some(Arc::new(VideoFrame {
+                                data, width: w, height: h,
+                                // timestamp_ms 现在表示「源媒体时间」，可用于日志/同步诊断。
+                                timestamp_ms: media_ms,
+                            }));
+                            updated.store(true, Ordering::Relaxed);
+                            published.fetch_add(1, Ordering::Relaxed);
+                            stat_published += 1;
+                            got_frame = true;
+
+                            // 每 2s 输出一次实际发布节奏，speed≈1.00 即与源帧率一致。
+                            let elapsed = stat_start.elapsed().as_secs_f64();
+                            if elapsed >= 2.0 {
+                                let actual = stat_published as f64 / elapsed;
+                                log::info!(
+                                    "[VideoFile] pace: source={:.2}fps published={:.2}fps speed={:.2}x pos={}ms total={} audio_queue={}",
+                                    fps_hint, actual, actual / fps_hint.max(0.001), media_ms,
+                                    published.load(Ordering::Relaxed),
+                                    audio.lock().map(|q| q.len()).unwrap_or(0)
+                                );
+                                stat_start = Instant::now();
+                                stat_published = 0;
                             }
                         }
                     }
@@ -227,6 +323,17 @@ fn decode_loop(
                                 bytemuck::cast_slice(frame.data(0)).to_vec()
                             };
                             if !samples.is_empty() {
+                                // 音频同样按真实时间入队，避免全速解码导致音画错位。
+                                let target = audio_epoch + Duration::from_secs_f64(
+                                    audio_samples_played as f64 / audio_rate.max(1) as f64,
+                                );
+                                if target > Instant::now() + Duration::from_secs(2) {
+                                    audio_epoch = Instant::now();
+                                    audio_samples_played = 0;
+                                }
+                                sleep_until(target, stop);
+                                audio_samples_played += (samples.len() / audio_channels.max(1) as usize) as u64;
+
                                 let data = bytemuck::cast_slice(&samples).to_vec();
                                 let mut q = audio.lock().unwrap();
                                 // 未推流时无人 drain，队列会无限增长（实测 40 分钟 7.5GB）。
@@ -256,6 +363,67 @@ fn decode_loop(
         if ictx.seek(0, 0..i64::MAX).is_err() { break; }
         vdec.flush();
         if let Some(d) = adec.as_mut() { d.flush(); }
+        loops += 1;
+        // ★ 循环播放必须重置播放时钟：否则下一轮 PTS 从 0 开始，target 落在过去，
+        //   会瞬间把整段视频放完（表现为「预览速度飞快」）。
+        video_base_pts = None;
+        video_epoch = Instant::now();
+        fallback_next = Instant::now();
+        audio_epoch = Instant::now();
+        audio_samples_played = 0;
+        fallback_frames = 0;
+        log::info!("[VideoFile] loop #{}: seek to start, pace clock reset", loops);
     }
     Ok(())
+}
+
+/// 可中断的定时等待：分段 sleep，保证用户停止解码时能立刻退出。
+fn sleep_until(target: Instant, stop: &AtomicBool) {
+    loop {
+        let now = Instant::now();
+        if now >= target || stop.load(Ordering::Relaxed) { break; }
+        std::thread::sleep((target - now).min(Duration::from_millis(20)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::thread;
+
+    /// 诊断：实测「源 fps vs 发布 fps」。路径可用 VIDEO_FPS_PROBE 环境变量覆盖。
+    /// 运行：cargo test --features live video_file::tests::probe_playback_pace -- --nocapture
+    #[test]
+    fn probe_playback_pace() {
+        crate::logging::init_logging();
+        if let Err(e) = crate::streaming::init_ffmpeg() {
+            eprintln!("init_ffmpeg failed: {e}");
+            return;
+        }
+        let path = std::env::var("VIDEO_FPS_PROBE")
+            .unwrap_or_else(|_| r"D:\work\weimiao\saas-live\c.mp4".to_string());
+        if !Path::new(&path).exists() {
+            eprintln!("probe video not found: {path}");
+            return;
+        }
+        let h = spawn_video_file(path.clone(), false).expect("spawn_video_file");
+        let started = Instant::now();
+        thread::sleep(Duration::from_secs(7));
+        let secs = started.elapsed().as_secs_f64();
+        let total = h.published_frames.load(Ordering::Relaxed);
+        let measured = total as f64 / secs;
+        let speed = measured / h.source_fps.max(0.001);
+        log::info!(
+            "[VideoFileTest] path={} elapsed={:.2}s published={} source_fps={:.2} measured_fps={:.2} speed={:.3}x",
+            path, secs, total, h.source_fps, measured, speed
+        );
+        h.stop();
+        // 修复前 24fps 源实测 ≈28fps（1.17x）；修复后必须回到 1.00x ±10%。
+        assert!(
+            (0.90..=1.10).contains(&speed),
+            "playback speed {:.3}x deviates from source fps {:.2}",
+            speed, h.source_fps
+        );
+    }
 }
