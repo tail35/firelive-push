@@ -411,6 +411,91 @@ pub enum ResizeHandle {
     TL, TR, BL, BR, T, B, L, R,
 }
 
+impl ResizeHandle {
+    /// 四角手柄（对角锚点固定；四边手柄为对边锚点固定 + 另一轴居中）。
+    pub fn is_corner(self) -> bool {
+        matches!(self, ResizeHandle::TL | ResizeHandle::TR | ResizeHandle::BL | ResizeHandle::BR)
+    }
+}
+
+/// 等比缩放最小边长（虚拟坐标），与 `PcpushApp::update_source_rect` 的 `max(32.0)` 对齐。
+pub const RESIZE_MIN_SIZE: f32 = 32.0;
+
+/// 把 (w, h) 校正到满足 `w/h == aspect` 且两边都不小于 `RESIZE_MIN_SIZE`。
+fn fit_aspect(mut w: f32, aspect: f32) -> (f32, f32) {
+    let mut h = w / aspect;
+    if h < RESIZE_MIN_SIZE {
+        h = RESIZE_MIN_SIZE;
+        w = h * aspect;
+    }
+    (w.max(RESIZE_MIN_SIZE), h)
+}
+
+/// 计算拖拽缩放后的源矩形（纯函数，无 GPUI 依赖，便于单元测试）。
+///
+/// - `handle`: 被拖的手柄
+/// - `aspect`: 锁定的宽高比 `w/h`；<=0.001 时回退为起始矩形比例，再回退 16:9
+/// - `orig`: 拖拽起始矩形 `(x, y, w, h)`，1920×1080 虚拟坐标
+/// - `dx`, `dy`: 鼠标位移（虚拟坐标，调用方已按 scale 换算）
+/// - `lock`: true=等比（UI 默认，四角 + 四边手柄全部等比）；false=自由拉伸（按住 Shift 临时解锁）
+///
+/// 返回 `(nx, ny, nw, nh)`。等比时严格保证 `nw/nh == aspect`，且对角/对边锚点不漂移。
+/// 四角手柄：对角锚点固定；四边手柄：对边锚点固定，另一轴以中心为锚点。
+pub fn compute_resize_rect(
+    handle: ResizeHandle,
+    aspect: f32,
+    orig: (f32, f32, f32, f32),
+    dx: f32,
+    dy: f32,
+    lock: bool,
+) -> (f32, f32, f32, f32) {
+    let (ox, oy, ow, oh) = orig;
+    let right = matches!(handle, ResizeHandle::R | ResizeHandle::TR | ResizeHandle::BR);
+    let left = matches!(handle, ResizeHandle::L | ResizeHandle::TL | ResizeHandle::BL);
+    let bottom = matches!(handle, ResizeHandle::B | ResizeHandle::BL | ResizeHandle::BR);
+    let top = matches!(handle, ResizeHandle::T | ResizeHandle::TL | ResizeHandle::TR);
+
+    // 自由拉伸：完全保持改造前的行为（含 min clamp），不改变任何用户预期。
+    if !lock {
+        let (mut nx, mut ny, mut nw, mut nh) = (ox, oy, ow, oh);
+        if right { nw = ow + dx; }
+        if left { nx = ox + dx; nw = ow - dx; }
+        if bottom { nh = oh + dy; }
+        if top { ny = oy + dy; nh = oh - dy; }
+        return (nx, ny, nw.max(RESIZE_MIN_SIZE), nh.max(RESIZE_MIN_SIZE));
+    }
+
+    let aspect = if aspect > 0.001 { aspect } else { ow / oh.max(1.0) };
+    let aspect = if aspect > 0.001 { aspect } else { 16.0 / 9.0 };
+
+    if handle.is_corner() {
+        // 对角锚点固定：取相对变化更大的轴作为主导，避免只沿一个方向拖时缩不动。
+        let want_w = (ow + if right { dx } else { -dx }).max(RESIZE_MIN_SIZE);
+        let want_h = (oh + if bottom { dy } else { -dy }).max(RESIZE_MIN_SIZE);
+        let sx = want_w / ow.max(1.0);
+        let sy = want_h / oh.max(1.0);
+        let scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() { sx } else { sy };
+        let (nw, nh) = fit_aspect(ow * scale, aspect);
+        let nx = if right { ox } else { ox + ow - nw };
+        let ny = if bottom { oy } else { oy + oh - nh };
+        (nx, ny, nw, nh)
+    } else if left || right {
+        // 左右手柄等比：改宽，高按 aspect 推导，垂直中心不动。
+        let want_w = (ow + if right { dx } else { -dx }).max(RESIZE_MIN_SIZE);
+        let (nw, nh) = fit_aspect(want_w, aspect);
+        let nx = if right { ox } else { ox + ow - nw };
+        let ny = oy + (oh - nh) / 2.0;
+        (nx, ny, nw, nh)
+    } else {
+        // 上下手柄等比：改高，宽按 aspect 推导，水平中心不动。
+        let want_h = (oh + if bottom { dy } else { -dy }).max(RESIZE_MIN_SIZE);
+        let (nw, nh) = fit_aspect(want_h * aspect, aspect);
+        let nx = ox + (ow - nw) / 2.0;
+        let ny = if bottom { oy } else { oy + oh - nh };
+        (nx, ny, nw, nh)
+    }
+}
+
 /// 拖拽模式
 #[derive(Debug, Clone, Copy)]
 pub enum DragMode {
@@ -431,6 +516,9 @@ pub struct DragState {
     pub orig_y: f32,
     pub orig_w: f32,
     pub orig_h: f32,
+    /// 等比缩放锁定的宽高比 (w/h)，拖拽开始时一次性算好，整段拖拽保持不变。
+    /// 优先取视频源真实帧比例，Image/Color 等回退到起始矩形比例。Move 模式忽略此字段。
+    pub aspect: f32,
 }
 
 /// 右键菜单状态（手动浮层菜单）
@@ -439,4 +527,239 @@ pub struct CtxMenuState {
     pub source_id: String,
     pub x: f32,
     pub y: f32,
+}
+
+// ════════════ 等比缩放单元测试 + 人工模拟拖拽测试 ════════════
+#[cfg(test)]
+mod resize_aspect_tests {
+    use super::*;
+
+    fn close(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+    /// 通用断言：宽高比锁定 + 两边不小于最小尺寸
+    fn assert_aspect(rect: (f32, f32, f32, f32), aspect: f32) {
+        let (_, _, w, h) = rect;
+        assert!(w >= RESIZE_MIN_SIZE - 0.01, "w={} < min", w);
+        assert!(h >= RESIZE_MIN_SIZE - 0.01, "h={} < min", h);
+        assert!(close(w / h, aspect), "w/h={} != aspect={}", w / h, aspect);
+    }
+
+    // ── 自动化测试：四角手柄等比 + 对角锚点固定 ──
+    #[test]
+    fn corner_br_locks_aspect_and_anchors_top_left() {
+        let orig = (100.0, 100.0, 320.0, 180.0); // 16:9
+        let a = 16.0 / 9.0;
+        // 只向右拖 180（水平位移主导）→ 等比放大，左上角不动
+        let r = compute_resize_rect(ResizeHandle::BR, a, orig, 180.0, 0.0, true);
+        assert_aspect(r, a);
+        assert!(close(r.0, 100.0) && close(r.1, 100.0), "BR 锚点应固定在左上: {:?}", r);
+        assert!(r.2 > 320.0, "应变宽: {:?}", r);
+
+        // 只向下拖 90（垂直位移主导）→ 等比放大，左上角不动
+        let r2 = compute_resize_rect(ResizeHandle::BR, a, orig, 0.0, 90.0, true);
+        assert_aspect(r2, a);
+        assert!(close(r2.0, 100.0) && close(r2.1, 100.0), "BR 锚点应固定在左上: {:?}", r2);
+        assert!(r2.3 > 180.0, "应变高: {:?}", r2);
+    }
+
+    #[test]
+    fn corner_tl_locks_aspect_and_anchors_bottom_right() {
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        let a = 16.0 / 9.0;
+        let r = compute_resize_rect(ResizeHandle::TL, a, orig, -160.0, 0.0, true);
+        assert_aspect(r, a);
+        // 右下角固定：x+w == 420, y+h == 280
+        assert!(close(r.0 + r.2, 420.0), "TL 右下锚点 x 漂移: {:?}", r);
+        assert!(close(r.1 + r.3, 280.0), "TL 右下锚点 y 漂移: {:?}", r);
+    }
+
+    #[test]
+    fn corner_tr_bl_anchors_opposite_corner() {
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        let a = 16.0 / 9.0;
+        // TR：左下角固定 (x, y+h)
+        let r = compute_resize_rect(ResizeHandle::TR, a, orig, 160.0, 0.0, true);
+        assert_aspect(r, a);
+        assert!(close(r.0, 100.0) && close(r.1 + r.3, 280.0), "TR 锚点漂移: {:?}", r);
+        // BL：右上角固定 (x+w, y)
+        let r = compute_resize_rect(ResizeHandle::BL, a, orig, 0.0, 90.0, true);
+        assert_aspect(r, a);
+        assert!(close(r.0 + r.2, 420.0) && close(r.1, 100.0), "BL 锚点漂移: {:?}", r);
+    }
+
+    // ── 自动化测试：四边手柄默认等比（对边固定 + 另一轴居中）──
+    #[test]
+    fn edge_r_locks_aspect_and_keeps_vertical_center() {
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        let a = 16.0 / 9.0;
+        let r = compute_resize_rect(ResizeHandle::R, a, orig, 180.0, 0.0, true);
+        assert_aspect(r, a);
+        assert!(close(r.1 + r.3 / 2.0, 190.0), "R 垂直中心应不变: {:?}", r);
+        assert!(close(r.0, 100.0), "R 左边应固定: {:?}", r);
+    }
+
+    #[test]
+    fn edge_t_locks_aspect_and_keeps_horizontal_center() {
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        let a = 16.0 / 9.0;
+        let r = compute_resize_rect(ResizeHandle::T, a, orig, 0.0, -90.0, true);
+        assert_aspect(r, a);
+        assert!(close(r.0 + r.2 / 2.0, 260.0), "T 水平中心应不变: {:?}", r);
+        // 上边 y 应变小（向上扩）
+        assert!(r.1 < 100.0, "T 应向上扩: {:?}", r);
+    }
+
+    // ── 自动化测试：自由拉伸回归（lock=false 保持旧行为）──
+    #[test]
+    fn free_resize_keeps_legacy_behavior() {
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        let a = 16.0 / 9.0;
+        let r = compute_resize_rect(ResizeHandle::BR, a, orig, 100.0, 50.0, false);
+        assert!(close(r.2, 420.0) && close(r.3, 230.0), "自由拉伸应各轴独立: {:?}", r);
+        // 自由模式不要求比例
+        assert!(!close(r.2 / r.3, a));
+    }
+
+    // ── 自动化测试：全部 8 个手柄默认等比 + 锚点不漂移 ──
+    #[test]
+    fn all_eight_handles_lock_aspect_by_default() {
+        let a = 16.0 / 9.0;
+        let orig = (400.0, 200.0, 640.0, 360.0); // 右下锚点 (1040, 560)，中心 (720, 380)
+        let cases: [(ResizeHandle, f32, f32); 8] = [
+            (ResizeHandle::TL, -100.0, -56.25),
+            (ResizeHandle::TR,  100.0, -56.25),
+            (ResizeHandle::BL, -100.0,  56.25),
+            (ResizeHandle::BR,  100.0,  56.25),
+            (ResizeHandle::L,  -100.0,   0.0),
+            (ResizeHandle::R,   100.0,   0.0),
+            (ResizeHandle::T,     0.0, -56.25),
+            (ResizeHandle::B,     0.0,  56.25),
+        ];
+        for (h, dx, dy) in cases {
+            let r = compute_resize_rect(h, a, orig, dx, dy, true);
+            assert_aspect(r, a);
+            assert!(r.2 > orig.2 - 0.01 && r.3 > orig.3 - 0.01, "{:?} 应放大: {:?}", h, r);
+            match h {
+                ResizeHandle::TL => assert!(close(r.0 + r.2, 1040.0) && close(r.1 + r.3, 560.0), "{:?} 对角锚点漂移: {:?}", h, r),
+                ResizeHandle::TR => assert!(close(r.0, 400.0) && close(r.1 + r.3, 560.0), "{:?} 对角锚点漂移: {:?}", h, r),
+                ResizeHandle::BL => assert!(close(r.0 + r.2, 1040.0) && close(r.1, 200.0), "{:?} 对角锚点漂移: {:?}", h, r),
+                ResizeHandle::BR => assert!(close(r.0, 400.0) && close(r.1, 200.0), "{:?} 对角锚点漂移: {:?}", h, r),
+                ResizeHandle::L => assert!(close(r.0 + r.2, 1040.0) && close(r.1 + r.3 / 2.0, 380.0), "{:?} 对边/中心锚点漂移: {:?}", h, r),
+                ResizeHandle::R => assert!(close(r.0, 400.0) && close(r.1 + r.3 / 2.0, 380.0), "{:?} 对边/中心锚点漂移: {:?}", h, r),
+                ResizeHandle::T => assert!(close(r.1 + r.3, 560.0) && close(r.0 + r.2 / 2.0, 720.0), "{:?} 对边/中心锚点漂移: {:?}", h, r),
+                ResizeHandle::B => assert!(close(r.1, 200.0) && close(r.0 + r.2 / 2.0, 720.0), "{:?} 对边/中心锚点漂移: {:?}", h, r),
+            }
+        }
+    }
+
+    // ── 自动化测试：边手柄等比缩小 ──
+    #[test]
+    fn edge_handles_shrink_with_aspect_locked() {
+        let a = 16.0 / 9.0;
+        let orig = (400.0, 200.0, 640.0, 360.0);
+        // R 向左拖 → 等比缩小，左边固定、垂直中心不变
+        let r = compute_resize_rect(ResizeHandle::R, a, orig, -300.0, 0.0, true);
+        assert_aspect(r, a);
+        assert!(r.2 < orig.2, "R 缩小失败: {:?}", r);
+        assert!(close(r.0, 400.0) && close(r.1 + r.3 / 2.0, 380.0), "R 锚点漂移: {:?}", r);
+        // B 向上拖 → 等比缩小，上边固定、水平中心不变
+        let r2 = compute_resize_rect(ResizeHandle::B, a, orig, 0.0, -180.0, true);
+        assert_aspect(r2, a);
+        assert!(r2.3 < orig.3, "B 缩小失败: {:?}", r2);
+        assert!(close(r2.1, 200.0) && close(r2.0 + r2.2 / 2.0, 720.0), "B 锚点漂移: {:?}", r2);
+    }
+
+    // ── 自动化测试：按住 Shift 时任意手柄都临时自由拉伸 ──
+    #[test]
+    fn shift_unlocks_any_handle_to_free_resize() {
+        let a = 16.0 / 9.0;
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        // 边手柄 Shift 自由：只改宽，高不动
+        let r = compute_resize_rect(ResizeHandle::R, a, orig, 100.0, 50.0, false);
+        assert!(close(r.2, 420.0) && close(r.3, 180.0), "Shift 边手柄应自由: {:?}", r);
+        // 角手柄 Shift 自由：宽高各轴独立
+        let r2 = compute_resize_rect(ResizeHandle::BR, a, orig, 100.0, 50.0, false);
+        assert!(close(r2.2, 420.0) && close(r2.3, 230.0), "Shift 角手柄应自由: {:?}", r2);
+    }
+
+    // ── 自动化测试：最小尺寸 + 比例回退 ──
+    #[test]
+    fn min_size_clamp_never_breaks_aspect() {
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        let a = 16.0 / 9.0;
+        // 极端缩小
+        let r = compute_resize_rect(ResizeHandle::BR, a, orig, -10000.0, -10000.0, true);
+        assert_aspect(r, a);
+        // 极端放大
+        let r2 = compute_resize_rect(ResizeHandle::TL, a, orig, 10000.0, 10000.0, true);
+        assert_aspect(r2, a);
+    }
+
+    #[test]
+    fn aspect_falls_back_to_orig_ratio_then_16_9() {
+        let orig = (100.0, 100.0, 320.0, 180.0);
+        // aspect 非法 → 回退到 orig 比例 16:9
+        let r = compute_resize_rect(ResizeHandle::BR, 0.0, orig, 100.0, 100.0, true);
+        assert_aspect(r, 320.0 / 180.0);
+        // orig 也拿不到合法比例（w=0）→ 回退 16:9
+        let bad = (0.0, 0.0, 0.0, 180.0);
+        let r2 = compute_resize_rect(ResizeHandle::BR, 0.0, bad, 100.0, 100.0, true);
+        assert_aspect(r2, 16.0 / 9.0);
+    }
+
+    // ── 存储取整后比例仍在容差内（对应 update_source_rect 的 round() as u32）──
+    #[test]
+    fn rounded_u32_storage_keeps_aspect_within_tolerance() {
+        let a = 16.0 / 9.0;
+        let orig = (400.0, 200.0, 640.0, 360.0);
+        for &(dx, dy) in &[(317.0, 0.0), (0.0, 179.0), (-283.0, 0.0), (123.0, 70.0)] {
+            let r = compute_resize_rect(ResizeHandle::BR, a, orig, dx, dy, true);
+            let w = r.2.round() as u32;
+            let h = r.3.round() as u32;
+            let rounded = w as f32 / h as f32;
+            assert!((rounded - a).abs() < 0.02, "取整后比例偏差过大: {}x{} = {}", w, h, rounded);
+        }
+    }
+
+    // ── 人工模拟测试：模拟真实鼠标逐帧拖拽 BR 手柄 ──
+    // 场景：源 640×360 @ (400,200)，用户从手柄按下后逐帧移动鼠标向右下，
+    // 每帧只给出增量位移（相对拖拽起点），验证整段拖拽中比例恒定、锚点不漂移、单调放大。
+    #[test]
+    fn simulated_drag_br_monotonic_and_aspect_stable() {
+        let a = 16.0 / 9.0;
+        let orig = (400.0, 200.0, 640.0, 360.0);
+        let mut last_w = orig.2;
+        // 模拟鼠标路径（相对起点的累计位移）：先右下放大，再略回收
+        let path: [(f32, f32); 8] = [
+            (20.0, 5.0), (60.0, 20.0), (120.0, 50.0), (200.0, 90.0),
+            (280.0, 140.0), (350.0, 190.0), (300.0, 170.0), (260.0, 150.0),
+        ];
+        for &(dx, dy) in &path {
+            let r = compute_resize_rect(ResizeHandle::BR, a, orig, dx, dy, true);
+            assert_aspect(r, a);
+            assert!(close(r.0, 400.0) && close(r.1, 200.0), "BR 锚点漂移: {:?}", r);
+            assert!(r.2 >= RESIZE_MIN_SIZE, "宽异常: {:?}", r);
+        }
+        // 放大段单调性
+        let big = compute_resize_rect(ResizeHandle::BR, a, orig, 350.0, 190.0, true);
+        assert!(big.2 > last_w);
+        last_w = big.2;
+        let back = compute_resize_rect(ResizeHandle::BR, a, orig, 260.0, 150.0, true);
+        assert!(back.2 < last_w && back.2 > orig.2, "回收后应仍大于原尺寸且小于峰值");
+    }
+
+    // ── 人工模拟测试：只沿单轴拖（最容易暴露"缩不动"的 bug）──
+    #[test]
+    fn simulated_drag_single_axis_shrink_works() {
+        let a = 16.0 / 9.0;
+        let orig = (400.0, 200.0, 640.0, 360.0);
+        // 只水平向左拖，缩到很小：应真实缩小而非卡住
+        let r = compute_resize_rect(ResizeHandle::BR, a, orig, -500.0, 0.0, true);
+        assert_aspect(r, a);
+        assert!(r.2 < orig.2, "单轴缩小失败: {:?}", r);
+        // 只垂直向下拖（TL 手柄向下 = 缩小），同样缩小
+        let r2 = compute_resize_rect(ResizeHandle::TL, a, orig, 0.0, 300.0, true);
+        assert_aspect(r2, a);
+        assert!(r2.3 < orig.3, "单轴缩小失败: {:?}", r2);
+    }
 }

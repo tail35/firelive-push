@@ -23,6 +23,7 @@ use crate::streaming::capture::{CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
+use crate::compositor::{CompositorManager, ComposeSource};
 use crate::streaming::{ReconnectPolicy, StreamSnapshot};
 #[cfg(feature = "live")]
 use crate::streaming::{RecordingParams, StreamStatus, StreamingConfig, StreamingEngine, VideoSource};
@@ -132,7 +133,7 @@ fn apply_and_save(
 /// 故 OBS 的「缩放至输出」在此等价「缩放至画布」，省略不重复。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PreviewScaleMode {
-    /// 缩放至预览框（默认）：整幅画布等比缩放至蓝色预览框，完整可见（现状行为）。
+    /// 缩放至窗口（默认）：把选中源 cover 放大铺满蓝色预览框（源特写）；无选中源时整幅 contain。
     FitWindow,
     /// 缩放至画布真实尺寸：按画布分辨率 1:1 像素显示，超出视口部分可平移/缩放查看。
     Canvas,
@@ -413,85 +414,32 @@ pub fn composite_preview(app: &mut PcpushApp, want_preview: bool) -> Option<Arc<
     // 输出尺寸固定为推流输出分辨率：预览与推流共用同一张画布（所见即所推，OBS 式单次合成）。
     let W = app.stream_out_w.max(1);
     let H = app.stream_out_h.max(1);
-    // 复用合成缓冲：尺寸变化才重新分配；否则原地清黑（仅 rgb，alpha 保持 255），
+    // 复用合成缓冲：尺寸变化才重新分配；否则交给 compositor 原地清黑（仅 rgb，alpha 保持 255），
     // 避免每帧 `vec![0u8; W*H*4]` 反复申请/释放 ~3.6MB 大块，降低内存碎片与分配抖动。
-    let canvas_bgra: Vec<u8> = {
-        // 占位尺寸用 (0,0)，确保首次（或尺寸变化）进入时 buf.0 != W，
-        // 必然走重新分配分支；否则若占位即 (W,H)，首次会误判尺寸已匹配、
-        // 跳过分配而 buf.2 仍为空 Vec，合成时越界 panic → 启动闪退。
-        let buf = app.composite_buf.get_or_insert_with(|| (0u32, 0u32, Vec::new()));
-        if buf.0 != W || buf.1 != H {
-            buf.0 = W; buf.1 = H;
-            buf.2 = vec![0u8; (W * H * 4) as usize];
-            for px in buf.2.chunks_mut(4) { px[3] = 255; } // 初始化不透明黑底
-        } else {
-            // 原地清黑：仅清零 rgb，保留 alpha=255（避免重复全量零初始化 + 置 alpha）。
-            let mut i = 0;
-            let n = buf.2.len();
-            while i < n {
-                buf.2[i] = 0; buf.2[i + 1] = 0; buf.2[i + 2] = 0;
-                i += 4;
-            }
-        }
-        // 自底向上合成（场景源顺序 index 大者在上层）
-        for (latest, x, y, w, h) in video_srcs.iter().rev() {
-            let Some(vf) = latest.lock().ok().and_then(|g| g.clone()) else { continue };
-            let (sw, sh) = (vf.width as i32, vf.height as i32);
-            if sw <= 0 || sh <= 0 || vf.data.len() < (sw * sh * 4) as usize { continue; }
-            let bx = (x / 1920.0 * W as f32).round().clamp(0.0, W as f32) as i32;
-            let by = (y / 1080.0 * H as f32).round().clamp(0.0, H as f32) as i32;
-            let bw = (w / 1920.0 * W as f32).round().clamp(1.0, W as f32) as i32;
-            let bh = (h / 1080.0 * H as f32).round().clamp(1.0, H as f32) as i32;
-            let x0 = bx.max(0);
-            let y0 = by.max(0);
-            let x1 = (bx + bw).min(W as i32);
-            let y1 = (by + bh).min(H as i32);
-            // ⚡ 优化 3（gpu.txt）：消除内层逐像素 float 运算。
-            //  - y 映射改整数算术（每行 1 次乘除，替代原每行 float 除乘）；
-            //  - 水平 1:1（bw == sw）时整行 copy_from_slice（近 memcpy 速度），
-            //    随后仅做一遍 alpha=255 修正（无 float、可被自动向量化）；
-            //  - 有水平缩放时预计算 x 映射 LUT（源行内字节偏移），内层只剩
-            //    整数索引拷贝，消掉原每像素 2 次 float 除乘。
-            let row_px = (x1 - x0) as usize;
-            if row_px == 0 { continue; }
-            let no_hscale = bw == sw;
-            // x LUT：目标列 → 源行内字节偏移（仅缩放路径需要；每源每帧一次）
-            let x_lut: Vec<u32> = if no_hscale {
-                Vec::new()
-            } else {
-                (x0..x1)
-                    .map(|tx| {
-                        let sx = ((tx - bx) as i64 * sw as i64 / bw as i64)
-                            .clamp(0, (sw - 1) as i64);
-                        (sx * 4) as u32
-                    })
-                    .collect()
-            };
-            for ty in y0..y1 {
-                let sy = ((ty - by) as i64 * sh as i64 / bh as i64)
-                    .clamp(0, (sh - 1) as i64) as i32;
-                let src_row = (sy as usize) * (sw as usize) * 4;
-                let dst_off = ((ty * W as i32 + x0) as usize) * 4;
-                let dst = &mut buf.2[dst_off..dst_off + row_px * 4];
-                if no_hscale {
-                    let src_off = src_row + ((x0 - bx) as usize) * 4;
-                    dst.copy_from_slice(&vf.data[src_off..src_off + row_px * 4]);
-                    // 源 alpha 不可信（WGC/相机帧可能带 0 alpha），统一置 255
-                    for px in dst.chunks_exact_mut(4) { px[3] = 255; }
-                } else {
-                    for (i, &sxb) in x_lut.iter().enumerate() {
-                        let si = src_row + sxb as usize;
-                        let d = i * 4;
-                        dst[d] = vf.data[si];
-                        dst[d + 1] = vf.data[si + 1];
-                        dst[d + 2] = vf.data[si + 2];
-                        dst[d + 3] = 255;
-                    }
-                }
-            }
-            }
-        buf.2.clone()
-    };
+    // 占位尺寸用 (0,0)，确保首次（或尺寸变化）进入时 buf.0 != W，必然走重新分配分支。
+    let buf = app.composite_buf.get_or_insert_with(|| (0u32, 0u32, Vec::new()));
+    if buf.0 != W || buf.1 != H {
+        buf.0 = W; buf.1 = H;
+        buf.2 = crate::compositor::new_composite_buffer(W, H);
+    }
+    // 锁住每源最新帧，构造合成器输入（guard 存活到 compose 结束，借用帧 data 零拷贝）。
+    let guards: Vec<_> = video_srcs.iter()
+        .map(|(latest, x, y, w, h)| (latest.lock().ok(), *x, *y, *w, *h))
+        .collect();
+    let mut sources: Vec<ComposeSource<'_>> = Vec::new();
+    for (guard, x, y, w, h) in &guards {
+        let Some(g) = guard else { continue };
+        let Some(vf) = g.as_ref() else { continue };
+        sources.push(ComposeSource {
+            data: &vf.data, sw: vf.width as i32, sh: vf.height as i32,
+            x: *x, y: *y, w: *w, h: *h,
+        });
+    }
+    // P1/P2/P3：走合成后端管理器（D3D11 优先，失败自动降级 CPU，行为零变化）。
+    // 先结束对 composite_buf 的借用，再借 compositor_manager（两个字段，互不冲突）。
+    let out_buf = &mut buf.2;
+    let _ = app.compositor_manager.compose(W, H, &sources, out_buf);
+    let canvas_bgra: Vec<u8> = buf.2.clone();
     let img = match ImageBuffer::<ImageRgba<u8>, Vec<u8>>::from_raw(W, H, canvas_bgra) {
         Some(img) => img,
         None => return None,
@@ -865,6 +813,8 @@ pub struct PcpushApp {
     notice: Option<String>,
     /// 预览区源拖拽/缩放进行中状态
     drag_state: Option<DragState>,
+    /// P4 OBS 对齐：鼠标悬停命中的源 id（画蓝色 hover 框，无手柄；选中态仍走 active_source_id）。
+    hover_source_id: Option<String>,
     /// 摄像头源预览：source_id → CamPreview（持有 CameraCapture + 最新帧）
     cam_previews: HashMap<String, CamPreview>,
     /// 预览画布（合成器单图）实体：整条预览流水线只有这一个实体，按 ~8fps 把各视频源
@@ -902,6 +852,8 @@ pub struct PcpushApp {
     /// 合成器复用缓冲（W, H, BGRA 像素）：按输出分辨率一次性分配，每帧原地清黑+覆写，
     /// 避免 `composite_preview` 每帧 `vec![0u8; W*H*4]` 反复申请/释放 ~3.6MB 大块，减少内存碎片与分配抖动。
     composite_buf: Option<(u32, u32, Vec<u8>)>,
+    /// P1/P2/P3：合成后端管理器（D3D11 优先，失败自动降级 CPU，推流不中断）。
+    compositor_manager: CompositorManager,
     /// 场景结构版本号：任何改动场景源集合/可见性/布局/选场景/合成分辨率的操作都 +1，
     /// 让预览合成器在「结构变化」时也重合成（解决删空源后旧画面残留）。
     scene_rev: u64,
@@ -1152,6 +1104,7 @@ impl PcpushApp {
             rename_ent: None,
             rename_blur_sub: None,
             drag_state: None,
+            hover_source_id: None,
             cam_previews: HashMap::new(),
             preview_canvas: Some(preview_canvas),
             preview_box_size: Size::new(px(1280.0), px(720.0)),
@@ -1171,6 +1124,7 @@ impl PcpushApp {
             video_previews: HashMap::new(),
             live_canvas: LiveCanvas::new(out_w, out_h),
             composite_buf: None,
+            compositor_manager: CompositorManager::new(out_w, out_h),
             scene_rev: 0,
             last_composite_rev: 0,
             last_composite_empty: false,
@@ -1635,8 +1589,9 @@ impl PcpushApp {
     }
     /// 预览拖动/缩放写回源矩形（虚拟坐标）。
     pub fn update_source_rect(&mut self, id: &str, x: f32, y: f32, w: f32, h: f32) {
-        let w = w.max(32.0) as u32;
-        let h = h.max(32.0) as u32;
+        // round 而非截断：等比缩放产生的 f32 宽高（如 191.2）截断会引入 1px 抖动、破坏比例观感。
+        let w = w.max(32.0).round() as u32;
+        let h = h.max(32.0).round() as u32;
         for sc in &mut self.scenes {
             for s in &mut sc.sources {
                 if s.id == id { s.x = x; s.y = y; s.width = w; s.height = h; }
@@ -2132,14 +2087,17 @@ impl PcpushApp {
         cx.notify();
     }
 
-    /// 画布档：按预览框真实尺寸把画布居中。
-    /// pan 是内层画布 div 相对预览框左上角的屏幕像素偏移，故中心对齐为 (视口 - 画布×zoom)/2；
-    /// 画布 1:1 大于视口时 pan 为负，四周被裁但中心对准，正是「缩放至画布真实尺寸」的预期。
+    /// 画布档：把 contain 铺满的画布按当前 zoom 居中。
+    /// pan 是变换容器相对预览框左上角的屏幕像素偏移，故中心对齐为 (视口 - 容器尺寸)/2；
+    /// 100% 时容器 = 视口，pan=0（无黑矩形）；放大后 pan 为负、四周被裁但中心对准。
     fn center_canvas_view(&mut self) {
         let vw = self.preview_box_size.width.as_f32();
         let vh = self.preview_box_size.height.as_f32();
-        let zw = self.stream_out_w as f32 * self.canvas_zoom;
-        let zh = self.stream_out_h as f32 * self.canvas_zoom;
+        let fit = canvas_fit_scale(self);
+        let ow = self.stream_out_w.max(1) as f32;
+        let oh = self.stream_out_h.max(1) as f32;
+        let zw = ow * fit * self.canvas_zoom;
+        let zh = oh * fit * self.canvas_zoom;
         self.canvas_pan_x = (vw - zw) / 2.0;
         self.canvas_pan_y = (vh - zh) / 2.0;
     }
@@ -2563,67 +2521,132 @@ fn title_bar(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEleme
                 .hover(|s| s.bg(rgb(BG_DANGER)).text_color(rgb(0xffffff)))))
 }
 
-/// 预览框档：聚焦活跃源（无选中则用全部可见源的并集），把它 cover 放大铺满蓝色预览框。
-/// 返回 (虚拟画布→屏幕 scale, 画布原点相对预览框左上角的偏移 x, y)；无可见源时 None = 退回整幅 fit。
-/// 注意：这样预览画面是「源特写」，与实际推流画面（整幅画布布局）不同——用户明确要求铺满预览框。
-fn focus_transform(app: &PcpushApp) -> Option<(f32, f32, f32)> {
-    let sid = app.active_scene_id.clone();
-    let srcs: Vec<&PcpushSource> = app.scenes.iter()
-        .filter(|s| s.id == sid)
-        .flat_map(|s| s.sources.iter())
-        .filter(|s| s.visible)
-        .collect();
-    if srcs.is_empty() { return None; }
-    let rect = app.active_source_id.as_ref()
-        .and_then(|aid| srcs.iter().find(|s| s.id.as_str() == aid.as_str()))
-        .map(|s| (s.x, s.y, s.width as f32, s.height as f32))
-        .unwrap_or_else(|| {
-            let (mut x0, mut y0) = (f32::MAX, f32::MAX);
-            let (mut x1, mut y1) = (f32::MIN, f32::MIN);
-            for s in &srcs {
-                x0 = x0.min(s.x); y0 = y0.min(s.y);
-                x1 = x1.max(s.x + s.width as f32); y1 = y1.max(s.y + s.height as f32);
-            }
-            (x0, y0, x1 - x0, y1 - y0)
-        });
-    let (fx, fy, fw, fh) = rect;
-    if fw < 1.0 || fh < 1.0 { return None; }
-    let vw = app.preview_box_size.width.as_f32();
-    let vh = app.preview_box_size.height.as_f32();
-    if vw < 1.0 || vh < 1.0 { return None; }
-    // 源在「整幅画布 fit」下的显示尺寸，再 cover 放大到铺满预览框（短边对齐、长边裁切）。
+/// OBS `GetScaleAndCenterPos` 等价：把合成图（stream_out_w×h）contain 铺满蓝框视口。
+/// 返回 contain 基准 scale（合成图像素 → 屏幕逻辑像素）；zoom 在此基准上叠乘。
+/// 两档共用它，合成图边界 = 视口边界，消除此前「小矩形嵌蓝框、四周露深蓝底」的黑矩形。
+fn canvas_fit_scale(app: &PcpushApp) -> f32 {
+    contain_fit_scale(app.preview_box_size.width.as_f32(), app.preview_box_size.height.as_f32(),
+        app.stream_out_w.max(1) as f32, app.stream_out_h.max(1) as f32)
+}
+
+/// 纯函数版 contain 基准 scale，供单元测试直接验证几何。
+fn contain_fit_scale(vw: f32, vh: f32, ow: f32, oh: f32) -> f32 {
+    if vw < 1.0 || vh < 1.0 || ow < 1.0 || oh < 1.0 { return 1.0; }
+    (vw / ow).min(vh / oh)
+}
+
+/// 纯函数版变换几何：返回 (left, top, width, height)。
+/// contain 档（zoom=1）时 w=ow*fit、h=oh*fit，居中于 (vw,vh)，边界贴视口 → 无黑矩形。
+/// canvas 档叠 zoom 与 pan。
+fn contain_geom(vw: f32, vh: f32, ow: f32, oh: f32, zoom: f32, pan_x: Option<f32>, pan_y: Option<f32>) -> (f32, f32, f32, f32) {
+    let fit = contain_fit_scale(vw, vh, ow, oh);
+    let w = ow * fit * zoom;
+    let h = oh * fit * zoom;
+    let x = pan_x.unwrap_or((vw - w) / 2.0);
+    let y = pan_y.unwrap_or((vh - h) / 2.0);
+    (x, y, w, h)
+}
+
+/// "缩放至窗口"档：把选中源（虚拟坐标 1920×1080 上的 fx/fy/fw/fh）cover 放大铺满蓝框视口，
+/// 返回变换容器几何 (left, top, width, height)，与 contain_geom 同格式，供三层结构共用。
+///
+/// 数学与 ab43459 的 focus_transform 一致：源在整幅 fit 下的显示尺寸 (sw,sh)，
+/// 取 k=max(vw/sw, vh/sh) 让源短边贴框、长边裁切（cover），再反推整幅画布的容器尺寸与偏移，
+/// 使源恰好铺满视口。返回 None 表示源非法 / 无有效视口，调用方回退 contain 整幅。
+fn focus_geom(vw: f32, vh: f32, src: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    let (fx, fy, fw, fh) = src;
+    if fw < 1.0 || fh < 1.0 || vw < 1.0 || vh < 1.0 { return None; }
+    // 源在「整幅画布 fit」下的显示尺寸（虚拟画布恒 1920×1080）。
     let sw = fw / 1920.0 * vw;
     let sh = fh / 1080.0 * vh;
     if sw < 1.0 || sh < 1.0 { return None; }
+    // cover：短边对齐、长边裁切。
     let k = (vw / sw).max(vh / sh);
     let disp_w = vw * k;
     let disp_h = vh * k;
     let off_x = -(fx / 1920.0) * disp_w + (vw - sw * k) / 2.0;
     let off_y = -(fy / 1080.0) * disp_h + (vh - sh * k) / 2.0;
-    Some((disp_w / 1920.0, off_x, off_y))
+    Some((off_x, off_y, disp_w, disp_h))
+}
+
+/// 预览变换几何：返回 (left, top, width, height)，相对蓝框左上角、屏幕逻辑像素。
+/// 画面层 / 交互虚影层 / 实色层三层共用，保证严格对齐。
+/// - 预览框档：合成图 contain 铺满蓝框（zoom=1，居中，无 pan）——所见即整幅合成图，与推流一致。
+/// - 画布档：contain 基准 × zoom，位置由 canvas_pan_x/y 给出（默认居中，可滚轮缩放/中键平移）。
+fn preview_geom(app: &PcpushApp, mode: PreviewScaleMode) -> (f32, f32, f32, f32) {
+    let vw = app.preview_box_size.width.as_f32();
+    let vh = app.preview_box_size.height.as_f32();
+    let ow = app.stream_out_w.max(1) as f32;
+    let oh = app.stream_out_h.max(1) as f32;
+    match mode {
+        PreviewScaleMode::FitWindow => {
+            // "缩放至窗口"：把选中源 cover 放大铺满蓝框；无选中/无可见源时回退整幅 contain。
+            let sid = app.active_scene_id.clone();
+            let srcs: Vec<&PcpushSource> = app.scenes.iter()
+                .filter(|s| s.id == sid)
+                .flat_map(|s| s.sources.iter())
+                .filter(|s| s.visible)
+                .collect();
+            let rect = app.active_source_id.as_ref()
+                .and_then(|aid| srcs.iter().find(|s| s.id.as_str() == aid.as_str()))
+                .map(|s| (s.x, s.y, s.width as f32, s.height as f32))
+                .or_else(|| {
+                    // 无选中源：用全部可见源并集，保持"缩放至窗口"仍有特写效果。
+                    if srcs.is_empty() { return None; }
+                    let (mut x0, mut y0) = (f32::MAX, f32::MAX);
+                    let (mut x1, mut y1) = (f32::MIN, f32::MIN);
+                    for s in &srcs {
+                        x0 = x0.min(s.x); y0 = y0.min(s.y);
+                        x1 = x1.max(s.x + s.width as f32); y1 = y1.max(s.y + s.height as f32);
+                    }
+                    Some((x0, y0, x1 - x0, y1 - y0))
+                });
+            rect.and_then(|r| focus_geom(vw, vh, r))
+                .unwrap_or_else(|| contain_geom(vw, vh, ow, oh, 1.0, None, None))
+        }
+        PreviewScaleMode::Canvas => contain_geom(vw, vh, ow, oh, app.canvas_zoom,
+            Some(app.canvas_pan_x), Some(app.canvas_pan_y)),
+    }
+}
+
+/// 把若干元素装进「相对蓝框左上角」的绝对定位变换容器。
+fn wrap_preview_transform(children: Vec<AnyElement>, gx: f32, gy: f32, gw: f32, gh: f32) -> AnyElement {
+    div().absolute().left(px(gx)).top(px(gy)).w(px(gw)).h(px(gh))
+        .children(children).into_any_element()
 }
 
 /// 源拖拽/缩放的坐标基准：返回 (屏幕像素/虚拟像素 的 scale, 参考原点 x, y)。
-/// 虚拟画布恒为 1920×1080；合成图按 stream_out_w×h 出图。
-/// - 预览框档：聚焦源时 scale=disp_w/1920，原点=预览框左上角+聚焦偏移；无源时退回 bw/1920。
-/// - 画布档：内层画布宽 = stream_out_w×zoom，scale=(stream_out_w×zoom)/1920，
-///   原点 = 预览框左上角 + pan（pan 为内层画布 div 相对视口的屏幕像素偏移）。
+/// 虚拟画布恒为 1920×1080；变换容器尺寸 = preview_geom 的 (gw, gh)。
+/// 两档统一：scale = gw/1920（容器宽对应整幅虚拟画布），原点 = 预览框左上角 + 容器偏移。
 fn drag_coord_basis(app: &PcpushApp, bounds: Bounds<Pixels>) -> (f32, f32, f32) {
     let ox = bounds.origin.x.as_f32();
     let oy = bounds.origin.y.as_f32();
-    match app.preview_scale_mode {
-        PreviewScaleMode::Canvas => {
-            let scale = (app.stream_out_w as f32 * app.canvas_zoom) / 1920.0;
-            (scale, ox + app.canvas_pan_x, oy + app.canvas_pan_y)
-        }
-        PreviewScaleMode::FitWindow => {
-            if let Some((scale, fx, fy)) = focus_transform(app) {
-                (scale, ox + fx, oy + fy)
-            } else {
-                (bounds.size.width.as_f32() / 1920.0, ox, oy)
-            }
-        }
+    let (gx, gy, gw, _gh) = preview_geom(app, app.preview_scale_mode);
+    (gw / 1920.0, ox + gx, oy + gy)
+}
+
+/// 取源在等比缩放时应锁定的宽高比 (w/h)。
+/// - Camera/Screen/Video：优先取最新视频帧的真实分辨率比例（源固有比例，不随拉框变形）。
+/// - Image/Color/Text 等：无固有比例，回退到当前源的 (w/h)。
+/// 取不到帧或比例非法时也回退到当前矩形比例。
+fn source_aspect(app: &PcpushApp, s: &PcpushSource) -> f32 {
+    let frame_wh: Option<(u32, u32)> = match s.source_type {
+        SourceType::Camera => app.cam_previews.get(&s.id)
+            .and_then(|c| c.latest.lock().ok())
+            .and_then(|g| g.as_ref().map(|f| (f.width, f.height))),
+        SourceType::Screen => app.screen_previews.get(&s.id)
+            .and_then(|c| c.latest.lock().ok())
+            .and_then(|g| g.as_ref().map(|f| (f.width, f.height))),
+        #[cfg(feature = "live")]
+        SourceType::Video => app.video_previews.get(&s.id)
+            .and_then(|v| v.video.lock().ok())
+            .and_then(|g| g.as_ref().map(|f| (f.width, f.height))),
+        _ => None,
+    };
+    if let Some((w, h)) = frame_wh {
+        if w > 0 && h > 0 { return w as f32 / h as f32; }
     }
+    s.width as f32 / s.height.max(1) as f32
 }
 
 fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
@@ -2632,64 +2655,51 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
     let active_id = app.active_source_id.clone();
     let mode = app.preview_scale_mode;
     let zoom = app.canvas_zoom;
-    let pan_x = app.canvas_pan_x;
-    let pan_y = app.canvas_pan_y;
-    let cw = app.stream_out_w as f32;
-    let ch = app.stream_out_h as f32;
-    // 预览框档的聚焦变换（源特写铺满蓝框）；无可见源时为 None。
-    let focus = focus_transform(app);
+    let backend_label = app.compositor_manager.status_label();
+    // 三层共用同一变换几何（相对蓝框左上角、屏幕像素），保证画面/标记严格对齐。
+    let (gx, gy, gw, gh) = preview_geom(app, mode);
+    // 三层源栈：画面内容（Image/Color/占位）/ 交互虚影标记 / 框内实色标记。
+    let stack_picture = build_source_stack(app, &srcs, &active_id, cx, StackLayer::Picture);
+    let stack_ghost = build_source_stack(app, &srcs, &active_id, cx, StackLayer::Ghost);
+    let stack_solid = build_source_stack(app, &srcs, &active_id, cx, StackLayer::Solid);
+    // 层1 内容 = 合成图（Camera/Screen 统一绘制）+ Picture 源内容。
+    let mut layer1: Vec<AnyElement> = vec![if let Some(c) = &app.preview_canvas {
+        div().absolute().inset_0().child(c.clone()).into_any_element()
+    } else {
+        div().into_any_element()
+    }];
+    layer1.extend(stack_picture);
     div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
                 .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full()
                     .bg(rgb(BG_SECONDARY))
                     .border_1().border_color(rgb(ACCENT))
-                    .rounded_sm().overflow_hidden().relative()
-                    // ── 两档渲染：共用同一张合成图，仅容器几何不同 ──
-                    .when(mode == PreviewScaleMode::FitWindow, |d| {
-                        // 缩放至预览框（默认）：聚焦活跃源 cover 放大铺满蓝框（源特写）；
-                        // 源栈红框/手柄放进同一缩放容器，百分比定位自动对齐。无源时退回整幅 fit。
-                        if let Some((scale, off_x, off_y)) = focus {
-                            d.child(
-                                div().absolute().left(px(off_x)).top(px(off_y))
-                                    .w(px(1920.0 * scale)).h(px(1080.0 * scale))
-                                    .child(if let Some(c) = &app.preview_canvas {
-                                        div().absolute().inset_0().child(c.clone()).into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    })
-                                    .children(build_source_stack(app, &srcs, &active_id, cx))
-                            )
-                        } else {
-                            d.child(if let Some(c) = &app.preview_canvas {
-                                div().absolute().inset_0().child(c.clone()).into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .children(build_source_stack(app, &srcs, &active_id, cx))
-                        }
-                    })
-                    .when(mode == PreviewScaleMode::Canvas, |d| {
-                        // 缩放至画布真实尺寸：内层画布按 1:1 像素（再乘 zoom）摆放，超出视口部分裁切。
-                        d.child(
-                            div().absolute()
-                                .left(px(pan_x)).top(px(pan_y))
-                                .w(px(cw * zoom)).h(px(ch * zoom))
-                                .child(if let Some(c) = &app.preview_canvas {
-                                    div().absolute().inset_0().child(c.clone()).into_any_element()
-                                } else {
-                                    div().into_any_element()
-                                })
-                                .children(build_source_stack(app, &srcs, &active_id, cx))
-                        )
-                        // 缩放倍率角标
-                        .child(
-                            div().absolute().bottom(px(6.0)).right(px(6.0))
-                                .px(px(6.0)).py(px(2.0)).rounded_sm()
-                                .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(TEXT_SECONDARY))
-                                .child(format!("{}% · 中键平移", (zoom * 100.0).round() as i32))
-                        )
-                    })
+                    .rounded_sm().relative()
+                    // ── 三层结构（z 从下到上）：画面裁在蓝框内，标记可溢出蓝框、越界段显示虚影 ──
+                    // 层1 画面层：合成图 + 源内容，严格裁在蓝框内（overflow_hidden），输出范围不变。
+                    .child(div().absolute().inset_0().overflow_hidden()
+                        .child(wrap_preview_transform(layer1, gx, gy, gw, gh)))
+                    // 层2 交互虚影层：不裁切，整层半透明 → 溢出蓝框的标记显示为虚影；
+                    //     交互命中和拖拽 handler 挂在这一层，框外手柄也能拖。
+                    .child(div().absolute().inset_0().opacity(0.38)
+                        .child(wrap_preview_transform(stack_ghost, gx, gy, gw, gh)))
+                    // 层3 实色层：裁在蓝框内、无交互，框内实色盖住层2 虚影；框外层3 被裁 → 只剩虚影。
+                    .child(div().absolute().inset_0().overflow_hidden()
+                        .child(wrap_preview_transform(stack_solid, gx, gy, gw, gh)))
+                    // 缩放倍率角标（仅画布档）+ P3 合成后端状态（两档都显示于右下角）
+                    .when(mode == PreviewScaleMode::Canvas, |d| d.child(
+                        div().absolute().bottom(px(22.0)).right(px(6.0))
+                            .px(px(6.0)).py(px(2.0)).rounded_sm()
+                            .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(TEXT_SECONDARY))
+                            .child(format!("{}% · 中键平移", (zoom * 100.0).round() as i32))
+                    ))
+                    .child(
+                        div().absolute().bottom(px(6.0)).right(px(6.0))
+                            .px(px(6.0)).py(px(2.0)).rounded_sm()
+                            .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(TEXT_MUTED))
+                            .child(backend_label.clone())
+                    )
                     // ── 通用交互：右键菜单 / 滚轮缩放 / 中键平移 / 双击还原 ──
                     .on_mouse_down(MouseButton::Right, cx.listener(|app, e: &MouseDownEvent, _w, cx| {
                         app.open_preview_scale_menu(e, cx);
@@ -2713,6 +2723,28 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                                 cx.notify();
                             }
                         }
+                        // P4 OBS 对齐：hover 蓝框命中。用坐标换算而非 on_hover，
+                        // 避免 GPUI 键盘抑制 hover 的 modality 行为干扰；逆序取最上层命中源。
+                        let (gx, gy, gw, _) = preview_geom(app, app.preview_scale_mode);
+                        let scale = gw / 1920.0;
+                        let new_hover = if scale > 0.001 {
+                            let vx = (e.position.x.as_f32() - app.preview_box_origin_x - gx) / scale;
+                            let vy = (e.position.y.as_f32() - app.preview_box_origin_y - gy) / scale;
+                            let sid = app.active_scene_id.clone();
+                            app.scenes.iter().find(|s| s.id == sid)
+                                .and_then(|scene| scene.sources.iter().rev().find(|s| {
+                                    s.visible && vx >= s.x && vx <= s.x + s.width as f32
+                                        && vy >= s.y && vy <= s.y + s.height as f32
+                                }))
+                                .map(|s| s.id.clone())
+                        } else { None };
+                        if app.hover_source_id != new_hover {
+                            app.hover_source_id = new_hover;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_exit(cx.listener(|app, _e, _w, cx| {
+                        if app.hover_source_id.take().is_some() { cx.notify(); }
                     }))
                     .on_mouse_up(MouseButton::Middle, cx.listener(|app, _e, _w, cx| {
                         app.canvas_pan_drag = None; cx.notify();
@@ -2752,11 +2784,14 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                                 let start_vx = (ds.start_mx - ox) / scale;
                                 let start_vy = (ds.start_my - oy) / scale;
                                 let dx = cur_vx - start_vx; let dy = cur_vy - start_vy;
-                                let (mut nx, mut ny, mut nw, mut nh) = (ds.orig_x, ds.orig_y, ds.orig_w, ds.orig_h);
-                                if matches!(h, ResizeHandle::R | ResizeHandle::TR | ResizeHandle::BR) { nw = ds.orig_w + dx; }
-                                if matches!(h, ResizeHandle::L | ResizeHandle::TL | ResizeHandle::BL) { nx = ds.orig_x + dx; nw = ds.orig_w - dx; }
-                                if matches!(h, ResizeHandle::B | ResizeHandle::BL | ResizeHandle::BR) { nh = ds.orig_h + dy; }
-                                if matches!(h, ResizeHandle::T | ResizeHandle::TL | ResizeHandle::TR) { ny = ds.orig_y + dy; nh = ds.orig_h - dy; }
+                                // OBS 规则：所有红手柄（四角 + 四边）默认等比缩放；
+                                // 按住 Shift 临时解锁为自由拉伸（与 OBS 的 Shift 一致）。
+                                let lock_aspect = !e.event.modifiers.shift;
+                                let (nx, ny, nw, nh) = compute_resize_rect(
+                                    h, ds.aspect,
+                                    (ds.orig_x, ds.orig_y, ds.orig_w, ds.orig_h),
+                                    dx, dy, lock_aspect,
+                                );
                                 app.update_source_rect(&ds.source_id, nx, ny, nw, nh);
                                 cx.notify();
                             }
@@ -2764,8 +2799,13 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     })))))
 }
 
+/// 源栈渲染层次：画面层只画内容、虚影交互层画标记+交互、实色视觉层只画标记（框内盖住虚影）。
+#[derive(Clone, Copy, PartialEq)]
+enum StackLayer { Picture, Ghost, Solid }
+
 /// 预览画布内的源栈：逆序渲染（index0 最后画=最上层），选中项叠加红框、四边间距线、8 缩放手柄。
-fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>) -> Vec<AnyElement> {
+/// layer 控制渲染哪些部分与是否挂交互，避免三层重复 id/handler。
+fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option<String>, cx: &mut Context<PcpushApp>, layer: StackLayer) -> Vec<AnyElement> {
     let mut v: Vec<AnyElement> = Vec::new();
     if srcs.is_empty() {
         // 空场景：零占位文字，预览区只显示深底。
@@ -2782,27 +2822,42 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
         let mut boxdiv = div().absolute()
             .left(relative(left)).top(relative(top))
             .w(relative(wpct)).h(relative(hpct));
-        if selected { boxdiv = boxdiv.border_1().border_color(rgb(0xe74c3c)); }
-        // 内容层：拖动移动
+        // 选中框只画在标记层（Ghost/Solid），画面层（Picture）不画。
+        // P4 OBS 对齐：恒定 2px 实线（百分比定位 + px 边框，不随 zoom 变粗）。
+        if selected && layer != StackLayer::Picture {
+            boxdiv = boxdiv.border_2().border_color(rgb(0xe74c3c));
+        } else if !selected && layer != StackLayer::Picture
+            && app.hover_source_id.as_ref().map_or(false, |h| h == &s.id) {
+            // P4 OBS 对齐：hover 蓝色框（无手柄），选中态优先画红框。
+            boxdiv = boxdiv.border_2().border_color(rgb(0x4a9eff));
+        }
+        // 内容层：画面层画源画面（无交互）；虚影层画透明命中盒+交互；实色层不画内容（让画面层透出）。
         let idc = s.id.clone();
-        let content = div().id(SharedString::from(format!("sc-{}", s.id))).size_full()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
-                app.active_source_id = Some(idc.clone());
-                app.drag_state = Some(DragState {
-                    source_id: idc.clone(), mode: DragMode::Move,
-                    start_mx: e.position.x.as_f32(), start_my: e.position.y.as_f32(),
-                    orig_x: sx, orig_y: sy, orig_w: sw, orig_h: sh,
-                });
-                // 关键: GPUI 的 on_mouse_down 默认不阻止冒泡, 重叠源的底层 handler 也会触发
-                // 并覆盖 drag_state(冒泡顺序使底层后跑). 这里 stop 掉, 让最顶层(视觉在上)源独占点击.
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .on_drag(SourceDragMove { id: s.id.clone() }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
-            .child(source_preview_content(app, s));
+        let content: AnyElement = if layer == StackLayer::Picture {
+            div().size_full().child(source_preview_content(app, s)).into_any_element()
+        } else if layer == StackLayer::Ghost {
+            div().size_full().id(SharedString::from(format!("sc-{}", s.id)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
+                    app.active_source_id = Some(idc.clone());
+                    app.drag_state = Some(DragState {
+                        source_id: idc.clone(), mode: DragMode::Move,
+                        start_mx: e.position.x.as_f32(), start_my: e.position.y.as_f32(),
+                        orig_x: sx, orig_y: sy, orig_w: sw, orig_h: sh,
+                        aspect: 1.0, // Move 模式忽略 aspect
+                    });
+                    // 关键: GPUI 的 on_mouse_down 默认不阻止冒泡, 重叠源的底层 handler 也会触发
+                    // 并覆盖 drag_state(冒泡顺序使底层后跑). 这里 stop 掉, 让最顶层(视觉在上)源独占点击.
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .on_drag(SourceDragMove { id: s.id.clone() }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
+                .into_any_element()
+        } else {
+            div().size_full().into_any_element()
+        };
         boxdiv = boxdiv.child(content);
-        // 选中时叠加 8 缩放手柄
-        if selected {
+        // 选中时叠加 8 缩放手柄：Ghost 层挂 id+交互（框外也能拖），Solid 层纯视觉（无 id，避免重复）。
+        if selected && layer != StackLayer::Picture {
             for (handle, (hl, ht)) in [
                 (ResizeHandle::TL, (0.0, 0.0)), (ResizeHandle::TR, (1.0, 0.0)),
                 (ResizeHandle::BL, (0.0, 1.0)), (ResizeHandle::BR, (1.0, 1.0)),
@@ -2810,36 +2865,43 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
                 (ResizeHandle::L, (0.0, 0.5)), (ResizeHandle::R, (1.0, 0.5)),
             ] {
                 let idh = s.id.clone();
+                let src_aspect = source_aspect(app, s);
                 let cur = match handle {
                     ResizeHandle::TL | ResizeHandle::BR => CursorStyle::ResizeUpLeftDownRight,
                     ResizeHandle::TR | ResizeHandle::BL => CursorStyle::ResizeUpRightDownLeft,
                     ResizeHandle::T | ResizeHandle::B => CursorStyle::ResizeUpDown,
                     ResizeHandle::L | ResizeHandle::R => CursorStyle::ResizeLeftRight,
                 };
-                boxdiv = boxdiv.child(
-                    div().id(SharedString::from(format!("hd-{}-{:?}", s.id, handle)))
-                        .absolute().left(relative(hl)).top(relative(ht))
-                        .ml(px(-5.0)).mt(px(-5.0))
-                        .w(px(10.0)).h(px(10.0))
-                        .border_2().border_color(rgb(0xe74c3c))
-                        .cursor(cur)
+                // P4 OBS 对齐：8 手柄改红色实心方块（8px），不再用空心 border。
+                let hd_base = div().absolute().left(relative(hl)).top(relative(ht))
+                    .ml(px(-4.0)).mt(px(-4.0))
+                    .w(px(8.0)).h(px(8.0))
+                    .bg(rgb(0xe74c3c))
+                    .cursor(cur);
+                let hd: AnyElement = if layer == StackLayer::Ghost {
+                    hd_base.id(SharedString::from(format!("hd-{}-{:?}", s.id, handle)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
                             app.active_source_id = Some(idh.clone());
                             app.drag_state = Some(DragState {
                                 source_id: idh.clone(), mode: DragMode::Resize(handle),
                                 start_mx: e.position.x.as_f32(), start_my: e.position.y.as_f32(),
                                 orig_x: sx, orig_y: sy, orig_w: sw, orig_h: sh,
+                                aspect: src_aspect,
                             });
                             // 同上: 点缩放手柄时阻止冒泡, 避免底层源 body 的 Move handler 也触发
                             cx.stop_propagation();
                             cx.notify();
                         }))
                         .on_drag(SourceDragResize { id: s.id.clone(), handle }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
-                );
+                        .into_any_element()
+                } else {
+                    hd_base.into_any_element()
+                };
+                boxdiv = boxdiv.child(hd);
             }
         }
         v.push(boxdiv.into_any_element());
-        if selected {
+        if selected && layer != StackLayer::Picture {
             let cx_pct = (s.x + s.width as f32 / 2.0) / 1920.0;
             let cy_pct = (s.y + s.height as f32 / 2.0) / 1080.0;
             let bot_pct = (s.y + s.height as f32) / 1080.0;
@@ -2866,11 +2928,23 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
     v
 }
 
+/// 该类型的源是否由合成图统一绘制、此处应返回透明 div 透传（而非画占位盒盖住画面）。
+/// Camera / Screen / Video 都是「帧源」，画面由 preview_canvas 合成；缺一就会无画面。
+fn preview_passthrough(t: SourceType) -> bool {
+    matches!(t, SourceType::Camera | SourceType::Screen | SourceType::Video)
+}
+
 fn source_preview_content(app: &PcpushApp, s: &PcpushSource) -> AnyElement {
     let placeholder = |txt: &str| -> AnyElement {
         div().w_full().h_full().flex().items_center().justify_center()
             .text_color(rgb(TEXT_MUTED)).text_xs().child(txt.to_string()).into_any_element()
     };
+    // 帧源（Camera/Screen/Video）由唯一合成图 preview_canvas 绘制，此处透明透传；
+    // 选中框 / 缩放手柄仍由 build_source_stack 叠加在该透明盒子上，交互完全保留。
+    // 本地视频曾漏在这里落到 `_ => placeholder()`，画占位盒盖住合成图 → 无画面。
+    if preview_passthrough(s.source_type) {
+        return div().w_full().h_full().into_any_element();
+    }
     match s.source_type {
         SourceType::Image => {
             let path = serde_json::from_value::<ImageProps>(s.config.clone()).map(|p| p.path).unwrap_or_default();
@@ -2881,12 +2955,6 @@ fn source_preview_content(app: &PcpushApp, s: &PcpushSource) -> AnyElement {
             }
         }
         SourceType::Color => div().w_full().h_full().bg(src_dot(&s.source_type)).into_any_element(),
-        // 摄像头 / 屏幕：视频源由唯一的合成器预览画布（preview_canvas）统一绘制，
-        // 此处返回空透明 div，让背后的合成画面透出来；选中框 / 缩放手柄仍由
-        // build_source_stack 叠加在该透明盒子上，交互完全保留。
-        SourceType::Camera | SourceType::Screen => {
-            div().w_full().h_full().into_any_element()
-        }
         _ => placeholder(&s.name),
     }
 }
@@ -3105,7 +3173,7 @@ fn ctx_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElemen
     ).with_priority(1).into_any_element()
 }
 
-/// 预览区右键「预览缩放」嵌套菜单：父项点击展开子项（缩放至预览框 / 缩放至画布真实尺寸 WxH）。
+/// 预览区右键「预览缩放」嵌套菜单：父项点击展开子项（缩放至窗口 / 缩放至画布真实尺寸 WxH）。
 fn preview_scale_menu_overlay(
     cm: &CtxMenuState,
     submenu_open: bool,
@@ -3161,7 +3229,7 @@ fn preview_scale_menu_overlay(
                                 .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
                                     .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                     .child(sel_dot(fit))
-                                    .child(div().text_xs().child("缩放至预览框"))
+                                    .child(div().text_xs().child("缩放至窗口"))
                                     .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
                                         app.set_preview_scale_mode(PreviewScaleMode::FitWindow, cx);
                                     })))
@@ -3758,4 +3826,140 @@ fn chat_tab_btn(label: &str, active: bool, cx: &mut Context<PcpushApp>, tab: u8)
         .text_color(if active { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
         .text_xs().cursor_pointer().child(label.to_string())
         .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_chat_tab(tab, cx)))
+}
+
+// ════════════ 单元测试：P4 OBS 对齐几何 ════════════
+#[cfg(test)]
+mod p4_geometry_tests {
+    use super::{contain_fit_scale, contain_geom, focus_geom, preview_passthrough, SourceType};
+
+    #[test]
+    fn fit_scale_contains_without_letterbox() {
+        // 16:9 视口 1280×720，输出 1280×720 → fit=1，几何严格铺满，零留白（黑矩形消失）。
+        let (vw, vh, ow, oh) = (1280.0, 720.0, 1280.0, 720.0);
+        let fit = contain_fit_scale(vw, vh, ow, oh);
+        assert!((fit - 1.0).abs() < 1e-6, "fit={}", fit);
+        let (x, y, w, h) = contain_geom(vw, vh, ow, oh, 1.0, None, None);
+        assert!((x - 0.0).abs() < 1e-6 && (y - 0.0).abs() < 1e-6);
+        assert!((w - vw).abs() < 1e-6 && (h - vh).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fit_scale_smaller_viewport_scales_down_uniformly() {
+        // 视口 800×450，输出 1920×1080 → fit=800/1920，等比缩放后正好铺满视口。
+        let (vw, vh, ow, oh) = (800.0, 450.0, 1920.0, 1080.0);
+        let fit = contain_fit_scale(vw, vh, ow, oh);
+        let expected = 800.0 / 1920.0;
+        assert!((fit - expected).abs() < 1e-6, "fit={} expected={}", fit, expected);
+        let (x, y, w, h) = contain_geom(vw, vh, ow, oh, 1.0, None, None);
+        assert!((w - vw).abs() < 1e-5 && (h - vh).abs() < 1e-5, "w={} h={}", w, h);
+        assert!(x.abs() < 1e-5 && y.abs() < 1e-5);
+    }
+
+    #[test]
+    fn non_16_9_output_letterboxes_centered() {
+        // 竖屏输出 720×1280 放进 16:9 视口 1280×720 → 按高缩放，左右留黑边（OBS 行为），居中。
+        let (vw, vh, ow, oh) = (1280.0, 720.0, 720.0, 1280.0);
+        let (x, y, w, h) = contain_geom(vw, vh, ow, oh, 1.0, None, None);
+        assert!((h - vh).abs() < 1e-5, "h={}", h);
+        assert!((w - 720.0 * (720.0 / 1280.0)).abs() < 1e-5, "w={}", w);
+        assert!((x - (vw - w) / 2.0).abs() < 1e-6 && y.abs() < 1e-6);
+    }
+
+    #[test]
+    fn canvas_zoom_scales_about_center_and_drag_scale_matches() {
+        // Canvas 档 zoom=2：容器宽 = 视口宽*2，pan 居中为负；拖拽 scale = 容器宽/1920。
+        let (vw, vh, ow, oh) = (1000.0, 562.5, 1280.0, 720.0);
+        let (x, y, w, h) = contain_geom(vw, vh, ow, oh, 2.0, None, None);
+        assert!((w - vw * 2.0).abs() < 1e-5, "w={}", w);
+        assert!((h - vh * 2.0).abs() < 1e-5, "h={}", h);
+        assert!((x + vw / 2.0).abs() < 1e-5, "x={}", x); // pan = (1000-2000)/2 = -500
+        // drag_coord_basis 的 scale = gw/1920；虚拟画布 1920 宽映射到容器宽 w。
+        let drag_scale = w / 1920.0;
+        assert!((drag_scale - (ow * contain_fit_scale(vw, vh, ow, oh) * 2.0) / 1920.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn explicit_pan_overrides_center() {
+        let (vw, vh, ow, oh) = (1000.0, 562.5, 1280.0, 720.0);
+        let (x, y, _, _) = contain_geom(vw, vh, ow, oh, 1.5, Some(-100.0), Some(-50.0));
+        assert!((x + 100.0).abs() < 1e-6 && (y + 50.0).abs() < 1e-6);
+    }
+
+    // ── "缩放至窗口"：选中源 cover 铺满蓝框 ──
+    fn close(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
+
+    /// 把源矩形经 focus_geom 变换后，映射回视口坐标，应恰好覆盖视口（cover：至少一边贴满，另一边裁切）。
+    fn map_src_to_viewport(vw: f32, vh: f32, src: (f32, f32, f32, f32), geom: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        let (ox, oy, gw, _) = geom;
+        let (fx, fy, fw, fh) = src;
+        // 虚拟画布 1920×1080 映射到容器 (gw, gh)；容器左上角在视口 (ox, oy)。
+        let sx = gw / 1920.0;
+        let sy = sx; // 等比
+        (ox + fx * sx, oy + fy * sy, fw * sx, fh * sy)
+    }
+
+    #[test]
+    fn focus_geom_covers_full_source_in_viewport() {
+        let (vw, vh) = (1000.0, 562.5); // 16:9 视口
+        // 源置于画布右上小块 480×270（16:9），位置 (960, 270)。
+        let src = (960.0, 270.0, 480.0, 270.0);
+        let g = focus_geom(vw, vh, src).expect("应有聚焦几何");
+        let (mx, my, mw, mh) = map_src_to_viewport(vw, vh, src, g);
+        // 16:9 源放进 16:9 视口：cover 后源应恰好铺满整个视口。
+        assert!(close(mx, 0.0) && close(my, 0.0), "源左上应贴视口左上: ({}, {})", mx, my);
+        assert!(close(mw, vw) && close(mh, vh), "源应铺满视口: {}x{}", mw, mh);
+    }
+
+    #[test]
+    fn focus_geom_cover_crops_long_edge() {
+        let (vw, vh) = (800.0, 450.0); // 16:9 视口
+        // 竖屏源 360×640（9:16）放画布中央 → cover 时宽贴满、高超出被上下裁切。
+        let src = (780.0, 220.0, 360.0, 640.0);
+        let g = focus_geom(vw, vh, src).expect("应有聚焦几何");
+        let (mx, my, mw, mh) = map_src_to_viewport(vw, vh, src, g);
+        assert!(close(mw, vw), "源宽应贴满视口: {}", mw);
+        assert!(mh > vh, "源高应超出视口被裁切: {}", mh);
+        // 宽贴满 → 左右无溢出；高超出 → 垂直居中裁切。
+        assert!(close(mx, 0.0), "源左应贴视口左: {}", mx);
+        assert!(close(my + mh / 2.0, vh / 2.0), "源应垂直居中: cy={}", my + mh / 2.0);
+    }
+
+    #[test]
+    fn focus_geom_rejects_invalid_source() {
+        let (vw, vh) = (800.0, 450.0);
+        assert!(focus_geom(vw, vh, (0.0, 0.0, 0.0, 0.0)).is_none(), "零尺寸源应回退 contain");
+        assert!(focus_geom(0.0, 0.0, (0.0, 0.0, 640.0, 360.0)).is_none(), "零视口应回退 contain");
+    }
+
+    // ── 模拟手工点击测试：右键菜单点"缩放至窗口" → 模式切换 → 几何变化 ──
+    // ── 模拟手工测试：本地视频源必须走合成图透传（回归：曾漏掉导致无画面）──
+    #[test]
+    fn local_video_source_passes_through_composite_canvas() {
+        // 帧源三类都必须透传，否则占位盒盖住合成图。
+        assert!(preview_passthrough(SourceType::Camera), "摄像头源应透传");
+        assert!(preview_passthrough(SourceType::Screen), "屏幕源应透传");
+        assert!(preview_passthrough(SourceType::Video), "本地视频源应透传（失败即'无画面'回归）");
+        // 非帧源不应透传（各画自己的内容）。
+        assert!(!preview_passthrough(SourceType::Image), "图片源不应透传");
+        assert!(!preview_passthrough(SourceType::Color), "色源不应透传");
+        assert!(!preview_passthrough(SourceType::Text), "文本源不应透传");
+    }
+
+    #[test]
+    fn simulated_click_scale_to_window_changes_geometry() {
+        // 模拟：用户在 16:9 视口下，源为画布中央 640×360。
+        let (vw, vh) = (1000.0, 562.5);
+        let src = (640.0, 360.0, 640.0, 360.0); // 画布中央
+        // 点击前（默认整幅 contain）：源只占视口的 1/3 宽，居中。
+        let contain = contain_geom(vw, vh, 1920.0, 1080.0, 1.0, None, None);
+        let before = map_src_to_viewport(vw, vh, src, contain);
+        assert!(close(before.2, vw / 3.0), "点击前源宽应为视口 1/3: {}", before.2);
+        // 点击"缩放至窗口"后：源 cover 铺满视口。
+        let after_geom = focus_geom(vw, vh, src).expect("应有聚焦几何");
+        let after = map_src_to_viewport(vw, vh, src, after_geom);
+        assert!(close(after.2, vw) && close(after.3, vh), "点击后源应铺满视口: {}x{}", after.2, after.3);
+        // 关键回归断言：点击前后几何必须不同（否则用户看到"不起作用"）。
+        assert!((after.2 - before.2).abs() > vw / 4.0, "点击前后源尺寸应显著变化");
+    }
 }

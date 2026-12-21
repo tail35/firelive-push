@@ -4,6 +4,7 @@ use gpui_kit_assets::Assets as BaseAssets;
 use std::borrow::Cow;
 mod pcpush_ui;
 mod config;
+mod compositor;
 mod streaming;
 mod logging;
 use pcpush_ui::app::PcpushApp;

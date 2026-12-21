@@ -2,6 +2,7 @@
 tmp/
 firepush-launcher.exe
 firepush-launcher.exe.lnk
+release-firepush-launcher.exe.lnk
 target/
 local_selftest.flv
 selftest.log
