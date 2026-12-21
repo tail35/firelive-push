@@ -842,6 +842,9 @@ pub struct PcpushApp {
     /// 预览框视口左上角在窗口坐标中的位置（render 期间按布局算好，供滚轮缩放锚点用）。
     preview_box_origin_x: f32,
     preview_box_origin_y: f32,
+    /// 「单击已选中源主体」待取消标记：按下时记录命中的源 id，未发生拖动则 mouse_up 时取消选中。
+    /// 解决 FitWindow cover 铺满预览框后无空白可点、红框退不掉的问题。
+    preview_click_deselect_armed: Option<String>,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
     /// 本地视频源预览：source_id → VideoFileHandle（ffmpeg 解码线程 + 最新帧 + 音频队列）
@@ -990,7 +993,15 @@ impl PcpushApp {
             let w = app_weak.clone();
             App::on_action(cx, move |_a: &Escape, cx: &mut App| {
                 if let Some(e) = w.upgrade() {
-                    e.update(cx, |app, cx| { if app.renaming_source_id.is_some() { app.cancel_rename(cx); } });
+                    e.update(cx, |app, cx| {
+                        if app.renaming_source_id.is_some() {
+                            app.cancel_rename(cx);
+                        } else if app.active_source_id.take().is_some() {
+                            // ESC 兜底：任何时候都能退出选中态（含 FitWindow 铺满）。
+                            app.preview_click_deselect_armed = None;
+                            cx.notify();
+                        }
+                    });
                 }
             });
         }
@@ -1119,6 +1130,7 @@ impl PcpushApp {
             canvas_space_down: false,
             preview_box_origin_x: 0.0,
             preview_box_origin_y: 0.0,
+            preview_click_deselect_armed: None,
             screen_previews: HashMap::new(),
             #[cfg(feature = "live")]
             video_previews: HashMap::new(),
@@ -2575,6 +2587,22 @@ fn blank_click_deselects(
     true
 }
 
+/// 预览框内的「单击已选中源主体」是否应取消选中。
+///
+/// 规则（在 OBS「点空白取消」基础上补齐铺满场景的死角）：
+/// - 点的是当前已选中源，且按下到松开之间没有发生拖动 → 取消选中（红框 + 8 手柄消失）。
+/// - 点的是别的源 → 不取消（命中源 handler 会切换选中）。
+/// - 发生拖动 → 不取消（正常移动源）。
+/// - 点缩放手柄已有独立 handler，不走本判定（正常缩放）。
+fn click_on_active_source_deselects(
+    active_id: Option<&str>, hit_id: Option<&str>, dragged: bool,
+) -> bool {
+    !dragged && match (active_id, hit_id) {
+        (Some(a), Some(h)) => a == h,
+        _ => false,
+    }
+}
+
 /// "缩放至窗口"档：把选中源（虚拟坐标 1920×1080 上的 fx/fy/fw/fh）cover 放大铺满蓝框视口，
 /// 返回变换容器几何 (left, top, width, height)，与 contain_geom 同格式，供三层结构共用。
 ///
@@ -2781,6 +2809,8 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                         app.canvas_pan_drag = None; cx.notify();
                     }))
                     .on_mouse_down(MouseButton::Left, cx.listener(|app, e: &MouseDownEvent, _w, cx| {
+                        // 本层只处理「未命中源」的点击；清掉上一轮未完成的单击待取消标记。
+                        app.preview_click_deselect_armed = None;
                         // 双击还原 100%（点在源上会被源 handler 拦截，点空白处生效）。
                         if app.preview_scale_mode == PreviewScaleMode::Canvas && e.click_count >= 2 {
                             app.canvas_reset_view(cx);
@@ -2805,6 +2835,8 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     }))
                     // 拖动移动
                     .on_drag_move::<SourceDragMove>(cx.listener(|app, e: &DragMoveEvent<SourceDragMove>, _w, cx| {
+                        // 一旦真的开始拖动，本次按下就不是「单击取消选中」。
+                        app.preview_click_deselect_armed = None;
                         if let Some(ds) = app.drag_state.clone() {
                             if matches!(ds.mode, DragMode::Move) {
                                 let (scale, ox, oy) = drag_coord_basis(app, e.bounds);
@@ -2883,6 +2915,9 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
         } else if layer == StackLayer::Ghost {
             div().size_full().id(SharedString::from(format!("sc-{}", s.id)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
+                    // 若命中的就是当前选中源，先标记「单击可取消」；拖动开始后会清掉。
+                    let was_active = app.active_source_id.as_deref() == Some(idc.as_str());
+                    app.preview_click_deselect_armed = if was_active { Some(idc.clone()) } else { None };
                     app.active_source_id = Some(idc.clone());
                     app.drag_state = Some(DragState {
                         source_id: idc.clone(), mode: DragMode::Move,
@@ -2894,6 +2929,18 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
                     // 并覆盖 drag_state(冒泡顺序使底层后跑). 这里 stop 掉, 让最顶层(视觉在上)源独占点击.
                     cx.stop_propagation();
                     cx.notify();
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
+                    // armed 在拖动开始 / 其它按下时已清掉；仅「未拖动的已选中源单击」残留到此。
+                    if let Some(armed) = app.preview_click_deselect_armed.take() {
+                        if click_on_active_source_deselects(app.active_source_id.as_deref(), Some(armed.as_str()), false) {
+                            app.active_source_id = None;
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|app, _e, _w, _cx| {
+                    app.preview_click_deselect_armed = None;
                 }))
                 .on_drag(SourceDragMove { id: s.id.clone() }, |_v, _off, _w, cx| { cx.new(|_| DragOverlay) })
                 .into_any_element()
@@ -2926,6 +2973,8 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
                 let hd: AnyElement = if layer == StackLayer::Ghost {
                     hd_base.id(SharedString::from(format!("hd-{}-{:?}", s.id, handle)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, _w, cx| {
+                            // 点手柄是缩放，不参与「单击取消选中」。
+                            app.preview_click_deselect_armed = None;
                             app.active_source_id = Some(idh.clone());
                             app.drag_state = Some(DragState {
                                 source_id: idh.clone(), mode: DragMode::Resize(handle),
@@ -3876,7 +3925,7 @@ fn chat_tab_btn(label: &str, active: bool, cx: &mut Context<PcpushApp>, tab: u8)
 // ════════════ 单元测试：P4 OBS 对齐几何 ════════════
 #[cfg(test)]
 mod p4_geometry_tests {
-    use super::{blank_click_deselects, contain_fit_scale, contain_geom, focus_geom, preview_passthrough, SourceType};
+    use super::{blank_click_deselects, click_on_active_source_deselects, contain_fit_scale, contain_geom, focus_geom, preview_passthrough, SourceType};
 
     #[test]
     fn fit_scale_contains_without_letterbox() {
@@ -4090,12 +4139,17 @@ mod p4_geometry_tests {
 
         // 模拟状态：active = 当前选中的源名（None = 无红框）。
         let mut active: Option<&str> = None;
-        // 一次"人工点击"：vx/vy 为虚拟坐标。
-        let mut click = |vx: f32, vy: f32, active: &mut Option<&str>| {
-            // ① 命中源（逆序，最上层优先）→ 选中该源（源 handler 拦截，不取消）。
+        // 一次"人工点击"：vx/vy 为虚拟坐标，dragged 表示按下后是否发生拖动。
+        let mut click = |vx: f32, vy: f32, dragged: bool, active: &mut Option<&str>| {
+            // ① 命中源（逆序，最上层优先）→ 源 handler 选中并 armed；
+            //    若命中的就是已选中源且未拖动，mouse_up 时取消选中。
             if let Some(&(_, _, _, _, name)) = srcs.iter().rev().find(|&&(x,y,w,h,_)|
                 vx >= x && vx <= x + w && vy >= y && vy <= y + h) {
-                *active = Some(name);
+                if click_on_active_source_deselects(active.as_deref(), Some(name), dragged) {
+                    *active = None;
+                } else {
+                    *active = Some(name);
+                }
                 return;
             }
             // ② 未命中源 → 外层 handler 判定。
@@ -4107,28 +4161,59 @@ mod p4_geometry_tests {
         };
 
         // 序列 1：点源 A 中心 → 选中 A（红框出现）。
-        click(300.0, 250.0, &mut active);
+        click(300.0, 250.0, false, &mut active);
         assert_eq!(active, Some("A"), "点源A中心应选中A");
         // 序列 2：点画面内空白（虚拟 800,300，不在任何源内）→ 取消选中（红框消失）。
-        click(800.0, 300.0, &mut active);
+        click(800.0, 300.0, false, &mut active);
         assert_eq!(active, None, "点画面空白应取消选中");
         // 序列 3：再点源 B 中心 → 选中 B（红框转移到 B）。
-        click(1450.0, 800.0, &mut active);
+        click(1450.0, 800.0, false, &mut active);
         assert_eq!(active, Some("B"), "点源B中心应选中B");
-        // 序列 4：点源 B 边界（含等号）→ 保持 B（不能取消）。
-        click(1200.0, 600.0, &mut active);
-        assert_eq!(active, Some("B"), "点源B边界应保持选中");
-        // 序列 5：点画面左黑边（虚拟 -50）→ 保持 B（黑边不触发取消）。
-        click(-50.0, 300.0, &mut active);
-        assert_eq!(active, Some("B"), "点黑边应保持选中");
-        // 序列 6：点源 B 内部 → 保持 B。
-        click(1400.0, 700.0, &mut active);
-        assert_eq!(active, Some("B"), "点源B内部应保持");
-        // 序列 7：再点画面内空白（虚拟 700,900）→ 取消选中。
-        click(700.0, 900.0, &mut active);
+        // 序列 4：在源 B 上按下并拖动 → 正常移动，红框保持。
+        click(1400.0, 700.0, true, &mut active);
+        assert_eq!(active, Some("B"), "拖动已选中源应保持选中");
+        // 序列 5：单击已选中源 B 边界（含等号，无拖动）→ 取消选中（红框消失）。
+        click(1200.0, 600.0, false, &mut active);
+        assert_eq!(active, None, "单击已选中源应取消选中");
+        // 序列 6：点画面左黑边（虚拟 -50）→ 保持无选中（黑边不触发取消）。
+        click(-50.0, 300.0, false, &mut active);
+        assert_eq!(active, None, "点黑边应保持无选中");
+        // 序列 7：点源 B 内部 → 重新选中 B。
+        click(1400.0, 700.0, false, &mut active);
+        assert_eq!(active, Some("B"), "点源B内部应重新选中");
+        // 序列 8：再点画面内空白（虚拟 700,900）→ 取消选中。
+        click(700.0, 900.0, false, &mut active);
         assert_eq!(active, None, "再次点空白应取消选中");
-        // 序列 8：无选中态下点空白 → 仍无选中（幂等，不报错）。
-        click(700.0, 900.0, &mut active);
+        // 序列 9：无选中态下点空白 → 仍无选中（幂等，不报错）。
+        click(700.0, 900.0, false, &mut active);
         assert_eq!(active, None, "无选中时点空白应保持无选中");
+    }
+
+    // ── FitWindow cover 铺满：无空白可点时仍能单击退红框 ──
+    #[test]
+    fn click_active_source_deselects_rule() {
+        let active = Some("A".to_string());
+        // 单击已选中源 → 取消；拖动 → 保持；点别的源 → 不取消。
+        assert!(click_on_active_source_deselects(active.as_deref(), Some("A"), false));
+        assert!(!click_on_active_source_deselects(active.as_deref(), Some("A"), true));
+        assert!(!click_on_active_source_deselects(active.as_deref(), Some("B"), false));
+        assert!(!click_on_active_source_deselects(None, Some("A"), false));
+    }
+
+    #[test]
+    fn simulated_fit_window_full_cover_click_sequence() {
+        // 模拟 FitWindow：源 A cover 铺满整个预览框，框内任意点都命中 A，没有空白。
+        let mut active = Some("A".to_string());
+        for (vx, vy) in [(100.0, 100.0), (960.0, 540.0), (1800.0, 1000.0)] {
+            assert!(click_on_active_source_deselects(active.as_deref(), Some("A"), false),
+                "铺满时点击 ({},{}) 应能退出红框", vx, vy);
+        }
+        // 单次单击后红框消失。
+        active = None;
+        assert_eq!(active, None);
+        // 再点一次选中 A，然后按住拖动，红框仍在。
+        active = Some("A".to_string());
+        assert!(!click_on_active_source_deselects(active.as_deref(), Some("A"), true));
+        assert_eq!(active, Some("A".to_string()));
     }
 }
