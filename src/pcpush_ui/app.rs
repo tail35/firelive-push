@@ -128,14 +128,14 @@ fn apply_and_save(
     });
 }
 
-/// 预览缩放档位：沿用 OBS「预览缩放」概念但只保留两档。
+/// 预览缩放档位：仅 FitWindow 有菜单入口（「缩放至预览窗口」），Canvas 档保留供历史配置兼容。
 /// firepush 合成/推流/录制共用一套分辨率（stream_out_w×h），不存在独立输出缩放分辨率，
 /// 故 OBS 的「缩放至输出」在此等价「缩放至画布」，省略不重复。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PreviewScaleMode {
-    /// 缩放至窗口（默认）：把选中源 cover 放大铺满蓝色预览框（源特写）；无选中源时整幅 contain。
+    /// 缩放至预览窗口（默认）：整幅输出画布 contain 铺满预览框；菜单点击时先把选中源适配画布。
     FitWindow,
-    /// 缩放至画布真实尺寸：按画布分辨率 1:1 像素显示，超出视口部分可平移/缩放查看。
+    /// 历史画布档：保留滚轮缩放 / 中键平移 / 双击还原，不再提供菜单入口。
     Canvas,
 }
 
@@ -823,12 +823,10 @@ pub struct PcpushApp {
     /// 预览框真实像素尺寸（由主 render 依据窗口 content size 与布局常量算出，每帧刷新）。
     /// 合成器据此 1:1 输出，避免写死 1280×720 再被 GPU 拉伸导致的糊；也满足「原生尺寸、不降采样」。
     preview_box_size: Size<Pixels>,
-    /// 预览缩放档位（右键「预览缩放」子菜单切换，持久化到 prefs.json）。
+    /// 预览缩放档位（FitWindow / 历史 Canvas 档，持久化到 prefs.json）。
     preview_scale_mode: PreviewScaleMode,
-    /// 预览区右键菜单浮层（复用 CtxMenuState，source_id 固定为空表示预览区菜单）。
+    /// 预览区右键一级菜单浮层（复用 CtxMenuState，source_id 固定为空表示预览区菜单）。
     preview_scale_menu: Option<CtxMenuState>,
-    /// 「预览缩放」子菜单是否展开（点击父项展开，点子项切档）。
-    preview_scale_submenu_open: bool,
     /// 缩放至画布档：视口平移偏移（像素，画布 1:1 坐标）与缩放倍率（1.0=100%）。
     canvas_pan_x: f32,
     canvas_pan_y: f32,
@@ -1110,7 +1108,6 @@ impl PcpushApp {
             preview_box_size: Size::new(px(1280.0), px(720.0)),
             preview_scale_mode,
             preview_scale_menu: None,
-            preview_scale_submenu_open: false,
             canvas_pan_x: 0.0,
             canvas_pan_y: 0.0,
             canvas_zoom: 1.0,
@@ -2058,14 +2055,13 @@ impl PcpushApp {
 
     // ── 预览缩放（右键菜单 + 画布档视口交互）──
 
-    /// 预览区右键：打开「预览缩放」菜单浮层。
+    /// 预览区右键：直接打开一级菜单（唯一项「缩放至预览窗口」）。
     fn open_preview_scale_menu(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
         self.preview_scale_menu = Some(CtxMenuState {
             source_id: String::new(),
             x: e.position.x.as_f32(),
             y: e.position.y.as_f32(),
         });
-        self.preview_scale_submenu_open = false;
         cx.notify();
     }
 
@@ -2105,7 +2101,6 @@ impl PcpushApp {
             save_preview_scale_mode(mode.as_u8());
         }
         self.preview_scale_menu = None;
-        self.preview_scale_submenu_open = false;
         cx.notify();
     }
 
@@ -2468,12 +2463,8 @@ impl Render for PcpushApp {
         let cm_overlay = self.ctx_menu.as_ref().map(|cm| ctx_menu_overlay(cm, cx));
         let am_overlay = self.audio_menu.as_ref().map(|cm| audio_menu_overlay(cm, cx));
         let account_overlay = self.account_menu.as_ref().map(|cm| account_menu_overlay(cm, cx));
-        let preview_scale_overlay = self.preview_scale_menu.as_ref().map(|cm| {
-            let submenu_open = self.preview_scale_submenu_open;
-            let mode = self.preview_scale_mode;
-            let (w, h) = (self.stream_out_w, self.stream_out_h);
-            preview_scale_menu_overlay(cm, submenu_open, mode, w, h, cx)
-        });
+        let preview_scale_overlay = self.preview_scale_menu.as_ref()
+            .map(|cm| preview_scale_menu_overlay(cm, cx));
         div().size_full().flex().flex_col().bg(rgb(BG_PRIMARY)).text_color(rgb(TEXT_PRIMARY))
             .child(title_bar(self, cx))
             .child(div().flex_1().relative().flex().flex_row().overflow_hidden()
@@ -2629,21 +2620,8 @@ fn menu_outside_left_click_deselects(button: MouseButton) -> bool {
     button == MouseButton::Left
 }
 
-/// 「预览缩放 ›」子菜单相对父菜单的布局（与 preview_scale_menu_overlay 共享）。
-const PREVIEW_SUBMENU_LEFT: f32 = 148.0;
-const PREVIEW_SUBMENU_WIDTH: f32 = 232.0;
-const PREVIEW_SUBMENU_TOP: f32 = -8.0;
-const PREVIEW_SUBMENU_HEIGHT: f32 = 96.0;
-
-/// 点击是否落在「预览缩放 ›」子菜单内。
-/// 子菜单用 absolute 溢出父菜单 hitbox，父菜单的 on_mouse_down_out 只按几何判定，
-/// 必须显式排除该区域，否则点「缩放至窗口」等子菜单项会被误判为「点菜单外」。
-fn point_in_preview_submenu(mx: f32, my: f32, menu_x: f32, menu_y: f32) -> bool {
-    mx >= menu_x + PREVIEW_SUBMENU_LEFT
-        && mx <= menu_x + PREVIEW_SUBMENU_LEFT + PREVIEW_SUBMENU_WIDTH
-        && my >= menu_y + PREVIEW_SUBMENU_TOP
-        && my <= menu_y + PREVIEW_SUBMENU_TOP + PREVIEW_SUBMENU_HEIGHT
-}
+/// 预览区右键一级菜单的唯一项文案（无二级子菜单）。
+const PREVIEW_SCALE_MENU_LABEL: &str = "缩放至预览窗口";
 
 /// "缩放至窗口"档：整幅输出画布 contain 等比缩放进蓝框视口，与 OBS 画布预览一致。
 ///
@@ -3275,13 +3253,10 @@ fn ctx_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElemen
     ).with_priority(1).into_any_element()
 }
 
-/// 预览区右键「预览缩放」嵌套菜单：父项点击展开子项（缩放至窗口 / 缩放至画布真实尺寸 WxH）。
+/// 预览区右键一级菜单：唯一项「缩放至预览窗口」，点击执行 OBS 适配画布。
+/// 历史 Canvas 档代码保留（滚轮缩放 / 中键平移 / 双击还原），但不再提供菜单入口。
 fn preview_scale_menu_overlay(
     cm: &CtxMenuState,
-    submenu_open: bool,
-    mode: PreviewScaleMode,
-    out_w: u32,
-    out_h: u32,
     cx: &mut Context<PcpushApp>,
 ) -> AnyElement {
     let pos = Point::new(px(cm.x), px(cm.y));
@@ -3294,66 +3269,21 @@ fn preview_scale_menu_overlay(
                 div()
                     .id("preview-scale-menu")
                     .occlude()
-                    .on_mouse_down_out(cx.listener(|app, e: &MouseDownEvent, w, cx| {
-                        // 子菜单 absolute 溢出父菜单 hitbox，点子菜单项不算「点菜单外」。
-                        if app.preview_scale_submenu_open {
-                            let p = w.mouse_position();
-                            if let Some(cm) = &app.preview_scale_menu {
-                                if point_in_preview_submenu(p.x.as_f32(), p.y.as_f32(), cm.x, cm.y) {
-                                    return;
-                                }
-                            }
-                        }
+                    .on_mouse_down_out(cx.listener(|app, e: &MouseDownEvent, _w, cx| {
                         app.clear_selection_on_menu_dismiss(e.button);
                         app.preview_scale_menu = None;
-                        app.preview_scale_submenu_open = false;
                         cx.notify();
                     }))
                     .min_w(px(176.0))
                     .popover_style(cx)
                     .p_1().rounded_sm()
                     .text_color(rgb(TEXT_SECONDARY))
-                    // 父项：预览缩放 ›（点击展开子菜单）
-                    .child(div().flex().items_center().justify_between().gap(px(8.0))
-                        .px(px(10.0)).py(px(6.0)).rounded_sm()
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
                         .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                        .child(div().text_xs().child("预览缩放"))
-                        .child(div().text_xs().child("›"))
+                        .child(div().text_xs().child(PREVIEW_SCALE_MENU_LABEL))
                         .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
-                            app.preview_scale_submenu_open = !app.preview_scale_submenu_open;
-                            cx.notify();
+                            app.fit_active_source_to_canvas(cx);
                         })))
-                    .when(submenu_open, |d| {
-                        let fit = mode == PreviewScaleMode::FitWindow;
-                        let canvas = mode == PreviewScaleMode::Canvas;
-                        let sel_dot = |on: bool| -> AnyElement {
-                            if on {
-                                div().w(px(10.0)).h(px(10.0)).rounded_full().bg(rgb(ACCENT)).into_any_element()
-                            } else {
-                                div().w(px(10.0)).h(px(10.0)).rounded_full().border_1().border_color(rgb(BORDER)).into_any_element()
-                            }
-                        };
-                        d.child(
-                            div().absolute().left(px(PREVIEW_SUBMENU_LEFT)).top(px(-4.0))
-                                .min_w(px(PREVIEW_SUBMENU_WIDTH))
-                                .popover_style(cx)
-                                .p_1().rounded_sm()
-                                .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
-                                    .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                                    .child(sel_dot(fit))
-                                    .child(div().text_xs().child("缩放至窗口"))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
-                                        app.fit_active_source_to_canvas(cx);
-                                    })))
-                                .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
-                                    .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                                    .child(sel_dot(canvas))
-                                    .child(div().text_xs().child(format!("缩放至画布真实尺寸 ({}×{})", out_w, out_h)))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
-                                        app.set_preview_scale_mode(PreviewScaleMode::Canvas, cx);
-                                    })))
-                        )
-                    })
             )
     ).with_priority(1).into_any_element()
 }
@@ -3952,7 +3882,7 @@ fn chat_tab_btn(label: &str, active: bool, cx: &mut Context<PcpushApp>, tab: u8)
 // ════════════ 单元测试：P4 OBS 对齐几何 ════════════
 #[cfg(test)]
 mod p4_geometry_tests {
-    use super::{blank_click_deselects, contain_fit_scale, contain_geom, fit_source_to_canvas_rect, fit_window_geom, menu_outside_left_click_deselects, outside_left_click_deselects, point_in_preview_submenu, preview_passthrough, MouseButton, SourceType};
+    use super::{blank_click_deselects, contain_fit_scale, contain_geom, fit_source_to_canvas_rect, fit_window_geom, menu_outside_left_click_deselects, outside_left_click_deselects, preview_passthrough, PREVIEW_SCALE_MENU_LABEL, MouseButton, SourceType};
 
     #[test]
     fn fit_scale_contains_without_letterbox() {
@@ -4075,7 +4005,6 @@ mod p4_geometry_tests {
         assert!(close(x, 0.0) && close(y, (1080.0 - h) / 2.0), "x={} y={}", x, y);
     }
 
-    // ── 模拟手工点击测试：右键菜单点"缩放至窗口" → 模式切换 → 几何变化 ──
     // ── 模拟手工测试：本地视频源必须走合成图透传（回归：曾漏掉导致无画面）──
     #[test]
     fn local_video_source_passes_through_composite_canvas() {
@@ -4091,7 +4020,7 @@ mod p4_geometry_tests {
 
     #[test]
     fn simulated_click_scale_to_window_fits_source_to_canvas() {
-        // 模拟人工操作：选中 16:9 源 A（默认 640×360 居画布中央）→ 右键「预览缩放 ›」→ 点「缩放至窗口」→ 点预览框外左键。
+        // 模拟人工操作：选中 16:9 源 A（默认 640×360 居画布中央）→ 右键 → 直接点一级菜单「缩放至预览窗口」→ 点预览框外左键。
         let (vw, vh, ow, oh) = (1000.0, 562.5, 1280.0, 720.0);
         let src_before = (640.0, 360.0, 640.0, 360.0);
         let geom = fit_window_geom(vw, vh, ow, oh);
@@ -4262,12 +4191,10 @@ mod p4_geometry_tests {
     }
 
     #[test]
-    fn preview_submenu_point_is_not_menu_outside() {
-        // 父菜单原点 (200,100)，子菜单起点 x=348、宽 232、y=-8..88。
-        assert!(point_in_preview_submenu(400.0, 120.0, 200.0, 100.0), "子菜单项应判为菜单内");
-        assert!(!point_in_preview_submenu(250.0, 120.0, 200.0, 100.0), "父菜单自身区域不是子菜单");
-        assert!(!point_in_preview_submenu(620.0, 120.0, 200.0, 100.0), "子菜单右侧是菜单外");
-        assert!(!point_in_preview_submenu(400.0, 260.0, 200.0, 100.0), "子菜单下方是菜单外");
+    fn preview_scale_menu_is_single_first_level_item() {
+        // 右键菜单收敛为一级单入口（不再有「预览缩放 ›」二级子菜单）。
+        assert_eq!(PREVIEW_SCALE_MENU_LABEL, "缩放至预览窗口");
+        assert!(!PREVIEW_SCALE_MENU_LABEL.contains('›'), "不得再出现二级展开箭头");
     }
 
     #[derive(Clone, Copy)]
