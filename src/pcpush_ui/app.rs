@@ -2547,6 +2547,34 @@ fn contain_geom(vw: f32, vh: f32, ow: f32, oh: f32, zoom: f32, pan_x: Option<f32
     (x, y, w, h)
 }
 
+/// OBS 对齐：判定一次预览区左键按下是否应「取消选中」（点画面内空白）。
+///
+/// - `mx/my` 为窗口坐标；`box_ox/box_oy` 为蓝框原点；`gx/gy/gw/gh` 为画面变换几何。
+/// - `sources` 为当前场景可见源的 `(x, y, w, h)`（虚拟坐标），按逆序（最上层在前）。
+/// - 命中任一源 → 返回 false（源/手柄 handler 已 stop_propagation，此处为双保险）。
+/// - 点在画面有效区外（黑边/留白）→ 返回 false。
+/// - 点在画面内空白 → 返回 true。
+fn blank_click_deselects(
+    mx: f32, my: f32,
+    box_ox: f32, box_oy: f32,
+    gx: f32, gy: f32, gw: f32, gh: f32,
+    sources: &[(f32, f32, f32, f32)],
+) -> bool {
+    let scale = gw / 1920.0;
+    if scale < 0.001 || gw < 1.0 || gh < 1.0 { return false; }
+    let vx = (mx - box_ox - gx) / scale;
+    let vy = (my - box_oy - gy) / scale;
+    // 画面有效区（虚拟坐标）：0..1920 × 0..(gh/gw*1920)，排除黑边/留白。
+    let canvas_w = gw / scale;              // 恒 1920
+    let canvas_h = gh / scale;              // 随视口比例，16:9 视口下为 1080
+    if vx < 0.0 || vx > canvas_w || vy < 0.0 || vy > canvas_h { return false; }
+    // 命中任一可见源 → 不取消（与 OBS DoSelect 的 hit-test 一致）。
+    if sources.iter().any(|&(x, y, w, h)| vx >= x && vx <= x + w && vy >= y && vy <= y + h) {
+        return false;
+    }
+    true
+}
+
 /// "缩放至窗口"档：把选中源（虚拟坐标 1920×1080 上的 fx/fy/fw/fh）cover 放大铺满蓝框视口，
 /// 返回变换容器几何 (left, top, width, height)，与 contain_geom 同格式，供三层结构共用。
 ///
@@ -2756,6 +2784,23 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                         // 双击还原 100%（点在源上会被源 handler 拦截，点空白处生效）。
                         if app.preview_scale_mode == PreviewScaleMode::Canvas && e.click_count >= 2 {
                             app.canvas_reset_view(cx);
+                        }
+                        // OBS 对齐：点击预览画面内空白 → 取消选中（红框 + 手柄消失）。
+                        // 命中源/手柄时其 handler 已 stop_propagation，不会冒泡到本 handler。
+                        // 本层再按坐标判定一次（双保险），并排除黑边/留白。
+                        let (gx, gy, gw, gh) = preview_geom(app, app.preview_scale_mode);
+                        let sid = app.active_scene_id.clone();
+                        let vis_srcs: Vec<(f32, f32, f32, f32)> = app.scenes.iter()
+                            .find(|s| s.id == sid)
+                            .map(|sc| sc.sources.iter().filter(|s| s.visible)
+                                .map(|s| (s.x, s.y, s.width as f32, s.height as f32)).collect())
+                            .unwrap_or_default();
+                        let mx = e.position.x.as_f32(); let my = e.position.y.as_f32();
+                        if blank_click_deselects(mx, my,
+                            app.preview_box_origin_x, app.preview_box_origin_y,
+                            gx, gy, gw, gh, &vis_srcs) && app.active_source_id.is_some() {
+                            app.active_source_id = None;
+                            cx.notify();
                         }
                     }))
                     // 拖动移动
@@ -3831,7 +3876,7 @@ fn chat_tab_btn(label: &str, active: bool, cx: &mut Context<PcpushApp>, tab: u8)
 // ════════════ 单元测试：P4 OBS 对齐几何 ════════════
 #[cfg(test)]
 mod p4_geometry_tests {
-    use super::{contain_fit_scale, contain_geom, focus_geom, preview_passthrough, SourceType};
+    use super::{blank_click_deselects, contain_fit_scale, contain_geom, focus_geom, preview_passthrough, SourceType};
 
     #[test]
     fn fit_scale_contains_without_letterbox() {
@@ -3961,5 +4006,129 @@ mod p4_geometry_tests {
         assert!(close(after.2, vw) && close(after.3, vh), "点击后源应铺满视口: {}x{}", after.2, after.3);
         // 关键回归断言：点击前后几何必须不同（否则用户看到"不起作用"）。
         assert!((after.2 - before.2).abs() > vw / 4.0, "点击前后源尺寸应显著变化");
+    }
+
+    // ── 点击预览空白取消选中（OBS DoSelect 对齐）──
+    // 视口：蓝框原点 (100, 60)，画面几何 gx=0 gy=0 gw=960 gh=540（scale=0.5）。
+    // 画面有效区虚拟坐标 0..1920 × 0..1080。
+    const BO: (f32, f32) = (100.0, 60.0);
+    const G: (f32, f32, f32, f32) = (0.0, 0.0, 960.0, 540.0);
+    // 一个源：虚拟 (400,200,640,360) → 屏幕 (100+400*0.5, 60+200*0.5) = (300,160) 起 320×180。
+    fn one_src() -> Vec<(f32, f32, f32, f32)> { vec![(400.0, 200.0, 640.0, 360.0)] }
+
+    #[test]
+    fn blank_click_empty_area_deselects() {
+        // 画面内、源外的空白（虚拟 100,100 → 屏幕 150,110）。
+        let mx = BO.0 + 100.0 * 0.5; let my = BO.1 + 100.0 * 0.5;
+        assert!(blank_click_deselects(mx, my, BO.0, BO.1, G.0, G.1, G.2, G.3, &one_src()));
+    }
+
+    #[test]
+    fn blank_click_on_source_keeps_selection() {
+        // 点在源中心（虚拟 720,380 → 屏幕 460,250）。
+        let mx = BO.0 + 720.0 * 0.5; let my = BO.1 + 380.0 * 0.5;
+        assert!(!blank_click_deselects(mx, my, BO.0, BO.1, G.0, G.1, G.2, G.3, &one_src()));
+    }
+
+    #[test]
+    fn blank_click_on_source_edge_keeps_selection() {
+        // 点源边界（含等号，虚拟 400,200 → 屏幕 300,160）。
+        let mx = BO.0 + 400.0 * 0.5; let my = BO.1 + 200.0 * 0.5;
+        assert!(!blank_click_deselects(mx, my, BO.0, BO.1, G.0, G.1, G.2, G.3, &one_src()));
+    }
+
+    #[test]
+    fn blank_click_outside_canvas_keeps_selection() {
+        // 画面外黑边（虚拟 -50 → 屏幕 75），在蓝框内但画面区外。
+        let mx = BO.0 + (-50.0) * 0.5; let my = BO.1 + 100.0 * 0.5;
+        assert!(!blank_click_deselects(mx, my, BO.0, BO.1, G.0, G.1, G.2, G.3, &one_src()));
+        // 画面下方黑边（虚拟 y=1100 > 1080）。
+        let mx = BO.0 + 100.0 * 0.5; let my = BO.1 + 1100.0 * 0.5;
+        assert!(!blank_click_deselects(mx, my, BO.0, BO.1, G.0, G.1, G.2, G.3, &one_src()));
+    }
+
+    #[test]
+    fn blank_click_with_no_visible_source_deselects() {
+        // 无可见源时，画面内任意点都应取消（空场景）。
+        let mx = BO.0 + 960.0 * 0.5; let my = BO.1 + 540.0 * 0.5;
+        assert!(blank_click_deselects(mx, my, BO.0, BO.1, G.0, G.1, G.2, G.3, &[]));
+    }
+
+    #[test]
+    fn blank_click_zero_size_geometry_keeps_selection() {
+        // 几何非法（未布局）时不误清。
+        assert!(!blank_click_deselects(200.0, 200.0, BO.0, BO.1, 0.0, 0.0, 0.0, 0.0, &[]));
+    }
+
+    #[test]
+    fn blank_click_with_offset_geometry_deselects() {
+        // Canvas 档缩放/平移后 gx/gy/gw 有偏移：模拟 gx=50 gy=20 gw=800 gh=450（scale=800/1920）。
+        let (ox, oy, gwx, ghy, gww, ghw) = (BO.0, BO.1, 50.0, 20.0, 800.0, 450.0);
+        let scale = gww / 1920.0;
+        // 画面内空白（虚拟 100,100）。
+        let mx = ox + gwx + 100.0 * scale; let my = oy + ghy + 100.0 * scale;
+        assert!(blank_click_deselects(mx, my, ox, oy, gwx, ghy, gww, ghw, &one_src()));
+        // 源中心（虚拟 720,380）。
+        let mx = ox + gwx + 720.0 * scale; let my = oy + ghy + 380.0 * scale;
+        assert!(!blank_click_deselects(mx, my, ox, oy, gwx, ghy, gww, ghw, &one_src()));
+    }
+
+    // ── 模拟人工点击序列：完整状态流转（选中 → 取消 → 再选中 → 边界/黑边 → 切档）──
+    // 模拟真实 UI 的左键分发：命中源 → 源 handler 选中并 stop_propagation；
+    // 未命中源 → 外层 handler 用 blank_click_deselects 判定是否取消。
+    #[test]
+    fn simulated_manual_click_sequence_deselect_state_machine() {
+        // 两个源：A=(100,100,400,300)、B=(1200,600,500,400)，均可见。
+        let srcs: Vec<(f32, f32, f32, f32, &str)> = vec![
+            (100.0, 100.0, 400.0, 300.0, "A"),
+            (1200.0, 600.0, 500.0, 400.0, "B"),
+        ];
+        let rects: Vec<(f32, f32, f32, f32)> = srcs.iter().map(|&(x,y,w,h,_)| (x,y,w,h)).collect();
+        // 视口/几何（scale=0.5，蓝框原点 BO）。
+        let (ox, oy, gx, gy, gw, gh) = (BO.0, BO.1, G.0, G.1, G.2, G.3);
+        let scale = gw / 1920.0;
+
+        // 模拟状态：active = 当前选中的源名（None = 无红框）。
+        let mut active: Option<&str> = None;
+        // 一次"人工点击"：vx/vy 为虚拟坐标。
+        let mut click = |vx: f32, vy: f32, active: &mut Option<&str>| {
+            // ① 命中源（逆序，最上层优先）→ 选中该源（源 handler 拦截，不取消）。
+            if let Some(&(_, _, _, _, name)) = srcs.iter().rev().find(|&&(x,y,w,h,_)|
+                vx >= x && vx <= x + w && vy >= y && vy <= y + h) {
+                *active = Some(name);
+                return;
+            }
+            // ② 未命中源 → 外层 handler 判定。
+            let mx = ox + gx + vx * scale;
+            let my = oy + gy + vy * scale;
+            if blank_click_deselects(mx, my, ox, oy, gx, gy, gw, gh, &rects) {
+                *active = None;
+            }
+        };
+
+        // 序列 1：点源 A 中心 → 选中 A（红框出现）。
+        click(300.0, 250.0, &mut active);
+        assert_eq!(active, Some("A"), "点源A中心应选中A");
+        // 序列 2：点画面内空白（虚拟 800,300，不在任何源内）→ 取消选中（红框消失）。
+        click(800.0, 300.0, &mut active);
+        assert_eq!(active, None, "点画面空白应取消选中");
+        // 序列 3：再点源 B 中心 → 选中 B（红框转移到 B）。
+        click(1450.0, 800.0, &mut active);
+        assert_eq!(active, Some("B"), "点源B中心应选中B");
+        // 序列 4：点源 B 边界（含等号）→ 保持 B（不能取消）。
+        click(1200.0, 600.0, &mut active);
+        assert_eq!(active, Some("B"), "点源B边界应保持选中");
+        // 序列 5：点画面左黑边（虚拟 -50）→ 保持 B（黑边不触发取消）。
+        click(-50.0, 300.0, &mut active);
+        assert_eq!(active, Some("B"), "点黑边应保持选中");
+        // 序列 6：点源 B 内部 → 保持 B。
+        click(1400.0, 700.0, &mut active);
+        assert_eq!(active, Some("B"), "点源B内部应保持");
+        // 序列 7：再点画面内空白（虚拟 700,900）→ 取消选中。
+        click(700.0, 900.0, &mut active);
+        assert_eq!(active, None, "再次点空白应取消选中");
+        // 序列 8：无选中态下点空白 → 仍无选中（幂等，不报错）。
+        click(700.0, 900.0, &mut active);
+        assert_eq!(active, None, "无选中时点空白应保持无选中");
     }
 }
