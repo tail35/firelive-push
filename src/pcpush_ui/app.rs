@@ -2069,6 +2069,28 @@ impl PcpushApp {
         cx.notify();
     }
 
+    /// 「缩放至窗口」= OBS「适配画布」：把选中源（无选中时取最上层可见帧源）
+    /// 按固有宽高比 contain 放大到铺满 1920×1080 虚拟画布，再切回整幅画布预览。
+    /// 16:9 源正好铺满蓝框，非 16:9 源贴一边并留黑边——都不裁切、不变形。
+    fn fit_active_source_to_canvas(&mut self, cx: &mut Context<Self>) {
+        let sid = self.active_scene_id.clone();
+        let target = {
+            let scene = self.scenes.iter().find(|s| s.id == sid);
+            let chosen = match &self.active_source_id {
+                Some(aid) => scene.and_then(|sc| sc.sources.iter().find(|s| s.id.as_str() == aid.as_str())),
+                None => scene.and_then(|sc| sc.sources.iter().rev()
+                    .find(|s| s.visible && matches!(s.source_type, SourceType::Camera | SourceType::Screen | SourceType::Video))
+                    .or_else(|| sc.sources.iter().rev().find(|s| s.visible))),
+            };
+            chosen.map(|s| (s.id.clone(), source_aspect(self, s)))
+        };
+        if let Some((id, aspect)) = target {
+            let (x, y, w, h) = fit_source_to_canvas_rect(aspect);
+            self.update_source_rect(&id, x, y, w, h);
+        }
+        self.set_preview_scale_mode(PreviewScaleMode::FitWindow, cx);
+    }
+
     /// 切换预览缩放档位并持久化；切到画布档时重置视口到 100% 居中。
     fn set_preview_scale_mode(&mut self, mode: PreviewScaleMode, cx: &mut Context<Self>) {
         if self.preview_scale_mode != mode {
@@ -2623,31 +2645,29 @@ fn point_in_preview_submenu(mx: f32, my: f32, menu_x: f32, menu_y: f32) -> bool 
         && my <= menu_y + PREVIEW_SUBMENU_TOP + PREVIEW_SUBMENU_HEIGHT
 }
 
-/// "缩放至窗口"档：把选中源（虚拟坐标 1920×1080 上的 fx/fy/fw/fh）cover 放大铺满蓝框视口，
-/// 返回变换容器几何 (left, top, width, height)，与 contain_geom 同格式，供三层结构共用。
+/// "缩放至窗口"档：整幅输出画布 contain 等比缩放进蓝框视口，与 OBS 画布预览一致。
 ///
-/// 数学与 ab43459 的 focus_transform 一致：源在整幅 fit 下的显示尺寸 (sw,sh)，
-/// 取 k=max(vw/sw, vh/sh) 让源短边贴框、长边裁切（cover），再反推整幅画布的容器尺寸与偏移，
-/// 使源恰好铺满视口。返回 None 表示源非法 / 无有效视口，调用方回退 contain 整幅。
-fn focus_geom(vw: f32, vh: f32, src: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
-    let (fx, fy, fw, fh) = src;
-    if fw < 1.0 || fh < 1.0 || vw < 1.0 || vh < 1.0 { return None; }
-    // 源在「整幅画布 fit」下的显示尺寸（虚拟画布恒 1920×1080）。
-    let sw = fw / 1920.0 * vw;
-    let sh = fh / 1080.0 * vh;
-    if sw < 1.0 || sh < 1.0 { return None; }
-    // cover：短边对齐、长边裁切。
-    let k = (vw / sw).max(vh / sh);
-    let disp_w = vw * k;
-    let disp_h = vh * k;
-    let off_x = -(fx / 1920.0) * disp_w + (vw - sw * k) / 2.0;
-    let off_y = -(fy / 1080.0) * disp_h + (vh - sh * k) / 2.0;
-    Some((off_x, off_y, disp_w, disp_h))
+/// 所见即整幅 1920×1080 合成画布，不裁切任何源、不拉伸变形；源按其在画布中的真实矩形显示，
+/// 因此选中红框 / hover 蓝框都在画布内，不会溢出蓝框，也不存在「源铺满后无空白可点」的死角。
+/// 返回变换容器几何 (left, top, width, height)，与 contain_geom 同格式，供三层结构共用。
+fn fit_window_geom(vw: f32, vh: f32, ow: f32, oh: f32) -> (f32, f32, f32, f32) {
+    contain_geom(vw, vh, ow, oh, 1.0, None, None)
+}
+
+/// 「缩放至窗口」的源适配：按固有宽高比 contain 放进 1920×1080 虚拟画布，居中返回 (x, y, w, h)。
+/// 与 OBS「适配画布 / Fit to Screen」一致：16:9 源铺满整幅画布，非 16:9 源贴一边、另一轴留黑边，
+/// 不裁切、不变形。非法比例回退 16:9。
+fn fit_source_to_canvas_rect(aspect: f32) -> (f32, f32, f32, f32) {
+    const CW: f32 = 1920.0;
+    const CH: f32 = 1080.0;
+    let a = if aspect.is_finite() && aspect > 0.01 { aspect } else { CW / CH };
+    let (w, h) = if a >= CW / CH { (CW, CW / a) } else { (CH * a, CH) };
+    ((CW - w) / 2.0, (CH - h) / 2.0, w, h)
 }
 
 /// 预览变换几何：返回 (left, top, width, height)，相对蓝框左上角、屏幕逻辑像素。
 /// 画面层 / 交互虚影层 / 实色层三层共用，保证严格对齐。
-/// - 预览框档：合成图 contain 铺满蓝框（zoom=1，居中，无 pan）——所见即整幅合成图，与推流一致。
+/// - 预览框档：整幅合成图 contain 铺满蓝框（zoom=1，居中，无 pan）——所见即整幅输出，与推流一致。
 /// - 画布档：contain 基准 × zoom，位置由 canvas_pan_x/y 给出（默认居中，可滚轮缩放/中键平移）。
 fn preview_geom(app: &PcpushApp, mode: PreviewScaleMode) -> (f32, f32, f32, f32) {
     let vw = app.preview_box_size.width.as_f32();
@@ -2655,31 +2675,7 @@ fn preview_geom(app: &PcpushApp, mode: PreviewScaleMode) -> (f32, f32, f32, f32)
     let ow = app.stream_out_w.max(1) as f32;
     let oh = app.stream_out_h.max(1) as f32;
     match mode {
-        PreviewScaleMode::FitWindow => {
-            // "缩放至窗口"：把选中源 cover 放大铺满蓝框；无选中/无可见源时回退整幅 contain。
-            let sid = app.active_scene_id.clone();
-            let srcs: Vec<&PcpushSource> = app.scenes.iter()
-                .filter(|s| s.id == sid)
-                .flat_map(|s| s.sources.iter())
-                .filter(|s| s.visible)
-                .collect();
-            let rect = app.active_source_id.as_ref()
-                .and_then(|aid| srcs.iter().find(|s| s.id.as_str() == aid.as_str()))
-                .map(|s| (s.x, s.y, s.width as f32, s.height as f32))
-                .or_else(|| {
-                    // 无选中源：用全部可见源并集，保持"缩放至窗口"仍有特写效果。
-                    if srcs.is_empty() { return None; }
-                    let (mut x0, mut y0) = (f32::MAX, f32::MAX);
-                    let (mut x1, mut y1) = (f32::MIN, f32::MIN);
-                    for s in &srcs {
-                        x0 = x0.min(s.x); y0 = y0.min(s.y);
-                        x1 = x1.max(s.x + s.width as f32); y1 = y1.max(s.y + s.height as f32);
-                    }
-                    Some((x0, y0, x1 - x0, y1 - y0))
-                });
-            rect.and_then(|r| focus_geom(vw, vh, r))
-                .unwrap_or_else(|| contain_geom(vw, vh, ow, oh, 1.0, None, None))
-        }
+        PreviewScaleMode::FitWindow => fit_window_geom(vw, vh, ow, oh),
         PreviewScaleMode::Canvas => contain_geom(vw, vh, ow, oh, app.canvas_zoom,
             Some(app.canvas_pan_x), Some(app.canvas_pan_y)),
     }
@@ -3347,7 +3343,7 @@ fn preview_scale_menu_overlay(
                                     .child(sel_dot(fit))
                                     .child(div().text_xs().child("缩放至窗口"))
                                     .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, _w, cx| {
-                                        app.set_preview_scale_mode(PreviewScaleMode::FitWindow, cx);
+                                        app.fit_active_source_to_canvas(cx);
                                     })))
                                 .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
                                     .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
@@ -3956,7 +3952,7 @@ fn chat_tab_btn(label: &str, active: bool, cx: &mut Context<PcpushApp>, tab: u8)
 // ════════════ 单元测试：P4 OBS 对齐几何 ════════════
 #[cfg(test)]
 mod p4_geometry_tests {
-    use super::{blank_click_deselects, contain_fit_scale, contain_geom, focus_geom, menu_outside_left_click_deselects, outside_left_click_deselects, point_in_preview_submenu, preview_passthrough, MouseButton, SourceType};
+    use super::{blank_click_deselects, contain_fit_scale, contain_geom, fit_source_to_canvas_rect, fit_window_geom, menu_outside_left_click_deselects, outside_left_click_deselects, point_in_preview_submenu, preview_passthrough, MouseButton, SourceType};
 
     #[test]
     fn fit_scale_contains_without_letterbox() {
@@ -4011,50 +4007,72 @@ mod p4_geometry_tests {
         assert!((x + 100.0).abs() < 1e-6 && (y + 50.0).abs() < 1e-6);
     }
 
-    // ── "缩放至窗口"：选中源 cover 铺满蓝框 ──
+    // ── "缩放至窗口"：contain 显示整幅画布，OBS 对齐、不裁切 ──
     fn close(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
 
-    /// 把源矩形经 focus_geom 变换后，映射回视口坐标，应恰好覆盖视口（cover：至少一边贴满，另一边裁切）。
-    fn map_src_to_viewport(vw: f32, vh: f32, src: (f32, f32, f32, f32), geom: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    /// 把源矩形经预览变换几何映射回视口坐标（虚拟画布 1920×1080 → 容器 (gw, gh)）。
+    fn map_src_to_viewport(_vw: f32, _vh: f32, src: (f32, f32, f32, f32), geom: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
         let (ox, oy, gw, _) = geom;
         let (fx, fy, fw, fh) = src;
-        // 虚拟画布 1920×1080 映射到容器 (gw, gh)；容器左上角在视口 (ox, oy)。
         let sx = gw / 1920.0;
         let sy = sx; // 等比
         (ox + fx * sx, oy + fy * sy, fw * sx, fh * sy)
     }
 
     #[test]
-    fn focus_geom_covers_full_source_in_viewport() {
-        let (vw, vh) = (1000.0, 562.5); // 16:9 视口
-        // 源置于画布右上小块 480×270（16:9），位置 (960, 270)。
-        let src = (960.0, 270.0, 480.0, 270.0);
-        let g = focus_geom(vw, vh, src).expect("应有聚焦几何");
+    fn fit_window_geom_is_whole_canvas_contain() {
+        let (vw, vh, ow, oh) = (1000.0, 562.5, 1280.0, 720.0); // 16:9 视口 + 16:9 输出
+        let g = fit_window_geom(vw, vh, ow, oh);
+        assert!(close(g.0, 0.0) && close(g.1, 0.0), "整幅画布应贴视口左上: {:?}", g);
+        assert!(close(g.2, vw) && close(g.3, vh), "16:9 画布应铺满蓝框: {:?}", g);
+        // 选中源在画布中央 640×360 → 不放大、保持在画布中的真实比例与位置。
+        let src = (640.0, 360.0, 640.0, 360.0);
         let (mx, my, mw, mh) = map_src_to_viewport(vw, vh, src, g);
-        // 16:9 源放进 16:9 视口：cover 后源应恰好铺满整个视口。
-        assert!(close(mx, 0.0) && close(my, 0.0), "源左上应贴视口左上: ({}, {})", mx, my);
-        assert!(close(mw, vw) && close(mh, vh), "源应铺满视口: {}x{}", mw, mh);
+        assert!(close(mw, vw / 3.0) && close(mh, vh / 3.0), "源不应被放大: {}x{}", mw, mh);
+        assert!(close(mx, vw / 3.0) && close(my, vh / 3.0), "源应居中: ({}, {})", mx, my);
     }
 
     #[test]
-    fn focus_geom_cover_crops_long_edge() {
-        let (vw, vh) = (800.0, 450.0); // 16:9 视口
-        // 竖屏源 360×640（9:16）放画布中央 → cover 时宽贴满、高超出被上下裁切。
-        let src = (780.0, 220.0, 360.0, 640.0);
-        let g = focus_geom(vw, vh, src).expect("应有聚焦几何");
-        let (mx, my, mw, mh) = map_src_to_viewport(vw, vh, src, g);
-        assert!(close(mw, vw), "源宽应贴满视口: {}", mw);
-        assert!(mh > vh, "源高应超出视口被裁切: {}", mh);
-        // 宽贴满 → 左右无溢出；高超出 → 垂直居中裁切。
-        assert!(close(mx, 0.0), "源左应贴视口左: {}", mx);
-        assert!(close(my + mh / 2.0, vh / 2.0), "源应垂直居中: cy={}", my + mh / 2.0);
+    fn fit_window_geom_never_crops_any_source() {
+        let (vw, vh, ow, oh) = (800.0, 450.0, 1280.0, 720.0);
+        let g = fit_window_geom(vw, vh, ow, oh);
+        // 竖屏 9:16 源（旧版 cover 会放大裁切）与右下角 16:9 源：都必须完整落在视口内。
+        for src in [(780.0, 220.0, 360.0, 640.0), (960.0, 540.0, 640.0, 360.0)] {
+            let (mx, my, mw, mh) = map_src_to_viewport(vw, vh, src, g);
+            assert!(mx >= -1e-3 && my >= -1e-3, "源不得超出视口左上: ({}, {})", mx, my);
+            assert!(mx + mw <= vw + 1e-3 && my + mh <= vh + 1e-3,
+                "源不得被裁切或溢出蓝框: ({}+{}, {}+{}) vs ({}x{})", mx, mw, my, mh, vw, vh);
+        }
     }
 
     #[test]
-    fn focus_geom_rejects_invalid_source() {
-        let (vw, vh) = (800.0, 450.0);
-        assert!(focus_geom(vw, vh, (0.0, 0.0, 0.0, 0.0)).is_none(), "零尺寸源应回退 contain");
-        assert!(focus_geom(0.0, 0.0, (0.0, 0.0, 640.0, 360.0)).is_none(), "零视口应回退 contain");
+    fn fit_window_geom_letterboxes_centered_for_non_16_9_output() {
+        // 竖屏输出 720×1280 放进 16:9 视口 → 左右留黑边、居中，不拉伸不裁切。
+        let (vw, vh, ow, oh) = (1280.0, 720.0, 720.0, 1280.0);
+        let (x, y, w, h) = fit_window_geom(vw, vh, ow, oh);
+        assert!(close(h, vh) && close(w, 720.0 * (720.0 / 1280.0)), "w={} h={}", w, h);
+        assert!(close(x, (vw - w) / 2.0) && close(y, 0.0), "x={} y={}", x, y);
+    }
+
+    #[test]
+    fn fit_source_to_canvas_fills_canvas_for_16_9() {
+        // 16:9 源 → 铺满 1920×1080 画布（再经整幅 contain 预览即铺满蓝框），无裁切无变形。
+        let (x, y, w, h) = fit_source_to_canvas_rect(16.0 / 9.0);
+        assert!(close(x, 0.0) && close(y, 0.0) && close(w, 1920.0) && close(h, 1080.0),
+            "16:9 源应铺满画布: ({},{},{},{})", x, y, w, h);
+    }
+
+    #[test]
+    fn fit_source_to_canvas_letterboxes_for_non_16_9() {
+        // 竖屏 9:16 源 → 高贴满、宽居中留黑边，比例保持。
+        let (x, y, w, h) = fit_source_to_canvas_rect(9.0 / 16.0);
+        assert!(close(h, 1080.0) && close(w, 1080.0 * 9.0 / 16.0), "w={} h={}", w, h);
+        assert!(close(x, (1920.0 - w) / 2.0) && close(y, 0.0), "x={} y={}", x, y);
+        assert!(close(w / h, 9.0 / 16.0), "不得变形: w/h={}", w / h);
+        // 宽银幕 21:9 源 → 宽贴满、高居中留黑边。
+        let (x, y, w, h) = fit_source_to_canvas_rect(21.0 / 9.0);
+        assert!(close(w, 1920.0) && close(h, 1920.0 * 9.0 / 21.0), "w={} h={}", w, h);
+        assert!(close(x, 0.0) && close(y, (1080.0 - h) / 2.0), "x={} y={}", x, y);
     }
 
     // ── 模拟手工点击测试：右键菜单点"缩放至窗口" → 模式切换 → 几何变化 ──
@@ -4072,20 +4090,35 @@ mod p4_geometry_tests {
     }
 
     #[test]
-    fn simulated_click_scale_to_window_changes_geometry() {
-        // 模拟：用户在 16:9 视口下，源为画布中央 640×360。
-        let (vw, vh) = (1000.0, 562.5);
-        let src = (640.0, 360.0, 640.0, 360.0); // 画布中央
-        // 点击前（默认整幅 contain）：源只占视口的 1/3 宽，居中。
-        let contain = contain_geom(vw, vh, 1920.0, 1080.0, 1.0, None, None);
-        let before = map_src_to_viewport(vw, vh, src, contain);
-        assert!(close(before.2, vw / 3.0), "点击前源宽应为视口 1/3: {}", before.2);
-        // 点击"缩放至窗口"后：源 cover 铺满视口。
-        let after_geom = focus_geom(vw, vh, src).expect("应有聚焦几何");
-        let after = map_src_to_viewport(vw, vh, src, after_geom);
-        assert!(close(after.2, vw) && close(after.3, vh), "点击后源应铺满视口: {}x{}", after.2, after.3);
-        // 关键回归断言：点击前后几何必须不同（否则用户看到"不起作用"）。
-        assert!((after.2 - before.2).abs() > vw / 4.0, "点击前后源尺寸应显著变化");
+    fn simulated_click_scale_to_window_fits_source_to_canvas() {
+        // 模拟人工操作：选中 16:9 源 A（默认 640×360 居画布中央）→ 右键「预览缩放 ›」→ 点「缩放至窗口」→ 点预览框外左键。
+        let (vw, vh, ow, oh) = (1000.0, 562.5, 1280.0, 720.0);
+        let src_before = (640.0, 360.0, 640.0, 360.0);
+        let geom = fit_window_geom(vw, vh, ow, oh);
+        let before_rect = map_src_to_viewport(vw, vh, src_before, geom);
+        assert!(close(before_rect.2, vw / 3.0), "点击前源宽应为视口 1/3: {}", before_rect.2);
+
+        let mut active: Option<&'static str> = Some("A");
+        // 点菜单项（左键、菜单打开）→ 选中态保持；源按固有比例适配画布，预览仍为整幅画布 contain。
+        dispatch_click(ClickZone::MenuItem, MouseButton::Left, true, &mut active);
+        assert_eq!(active, Some("A"), "点菜单项不应取消选中");
+        let src_after = fit_source_to_canvas_rect(16.0 / 9.0); // update_source_rect 写回的值
+        let after_rect = map_src_to_viewport(vw, vh, src_after, geom);
+        assert!(close(src_after.0, 0.0) && close(src_after.1, 0.0)
+            && close(src_after.2, 1920.0) && close(src_after.3, 1080.0),
+            "16:9 源应适配并铺满画布: {:?}", src_after);
+        assert!(close(geom.2, vw) && close(geom.3, vh), "整幅画布应铺满蓝框: {:?}", geom);
+        assert!(close(after_rect.0, 0.0) && close(after_rect.1, 0.0)
+            && close(after_rect.2, vw) && close(after_rect.3, vh),
+            "适配后视频应铺满蓝框且不裁切: {:?}", after_rect);
+        assert!(after_rect.0 >= 0.0 && after_rect.1 >= 0.0
+            && after_rect.0 + after_rect.2 <= vw + 1e-3
+            && after_rect.1 + after_rect.3 <= vh + 1e-3,
+            "源矩形必须完全在蓝框内，不溢出、无框外蓝线");
+
+        // 点预览框外普通左键 → 选中态仍可退。
+        dispatch_click(ClickZone::Outside, MouseButton::Left, false, &mut active);
+        assert_eq!(active, None, "点预览框外左键应取消选中");
     }
 
     // ── 点击预览空白取消选中（OBS DoSelect 对齐）──
@@ -4318,10 +4351,10 @@ mod p4_geometry_tests {
         // 9. 点缩放手柄 → 仍选中
         dispatch_click(ClickZone::Handle, L, false, &mut active);
         assert_eq!(active, Some("A"), "点手柄应保持选中");
-        // 10. FitWindow cover 铺满场景下点源主体仍选中，点预览框外（聊天框）→ 取消选中
+        // 10. FitWindow contain 整幅画布下点源主体仍选中，点预览框外（聊天框）→ 取消选中
         dispatch_click(ClickZone::Source, L, false, &mut active);
         dispatch_click(ClickZone::Outside, L, false, &mut active);
-        assert_eq!(active, None, "铺满后点预览框外仍能退红框");
+        assert_eq!(active, None, "缩放至窗口后点预览框外仍能退红框");
         // 11. 无选中态下点预览框外 → 幂等
         dispatch_click(ClickZone::Outside, L, false, &mut active);
         assert_eq!(active, None);
