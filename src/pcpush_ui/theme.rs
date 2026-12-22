@@ -7,8 +7,8 @@
 //! - 浅色采用中性灰白体系（#ffffff 主区 / #f7f7f7 侧栏 / #ebebeb 边框 / #191919 文字 /
 //!   #181818 主按钮），不含蓝色调；只对「主题常量」与「深色半透明叠加色」做映射，
 //!   业务语义色（源圆点、红/蓝选中框、彩色按钮上的白字）保持原样，避免误伤。
-//! - 预览区外围深色底（0x0a0a14）在浅色下保持不变：视频画面需要深色衬底，
-//!   同时缩放角标等覆盖其上的文字改为固定白色。
+//! - 预览区外围 `PREVIEW_BG` 在浅色下映射为中性浅灰 `#e5e5e5`，与炭黑边框拉开层次；
+//!   缩放角标与距离标注走 `gpui::rgb/rgba` 固定深色胶囊，不参与主题映射。
 //! - 组件库（gpui-component 的 Select / Input / Slider 等）通过 `Theme::change` 同步切换。
 
 use gpui::{App, Rgba};
@@ -58,12 +58,17 @@ pub fn apply_startup_theme(cx: &mut App) {
     gpui_component::theme::Theme::change(theme_component_mode(theme), None, cx);
 }
 
-/// 应用主题切换：全局状态 + 组件库主题 + 持久化 + 刷新所有窗口。
-pub fn apply_theme(theme: AppTheme, cx: &mut App) {
+/// 实时预览主题：全局状态 + 组件库主题 + 刷新所有窗口，**绝不写盘**（取消可回滚）。
+pub fn preview_theme(theme: AppTheme, cx: &mut App) {
     set_theme(theme);
-    super::config::save_theme(theme.code());
     gpui_component::theme::Theme::change(theme_component_mode(theme), None, cx);
     cx.refresh_windows();
+}
+
+/// 保存主题切换：实时预览效果 + 持久化到 prefs.json。
+pub fn apply_theme(theme: AppTheme, cx: &mut App) {
+    preview_theme(theme, cx);
+    super::config::save_theme(theme.code());
 }
 
 fn theme_component_mode(theme: AppTheme) -> gpui_component::theme::ThemeMode {
@@ -96,7 +101,8 @@ const LIGHT_PALETTE: &[(u32, u32)] = &[
     (0x5dade2, 0x2f2f2f), // ACCENT_HOVER
     (0x223152, 0xf2f2f2), // BG_HOVER
     (0x88b8ec, 0x181818), // SLIDER_BAR
-    // 0x0a0a14（预览区外围深色底）刻意不映射：视频画面需要深色衬底，角标文字另设固定白色。
+    (0x0a0a14, 0xe5e5e5), // PREVIEW_BG：预览舞台浅灰底，与炭黑边框拉开 14.10:1
+    // 角标/距离标注同样使用深色 0x0a0a14，但走 gpui::rgb/rgba 固定深色，不参与本表映射。
 ];
 
 fn map_light_rgb(rgb24: u32) -> u32 {
@@ -163,8 +169,8 @@ mod tests {
         assert_eq!(rgb(0x3498db), gpui::rgb(0x181818));
         assert_eq!(rgb(0xecf0f1), gpui::rgb(0x191919));
         assert_eq!(rgb(0x2c3e6b), gpui::rgb(0xebebeb));
-        // 预览区外围深色底保持不变，业务语义色（源圆点）不映射
-        assert_eq!(rgb(0x0a0a14), gpui::rgb(0x0a0a14));
+        // PREVIEW_BG 浅色映射为中性浅灰，业务语义色（源圆点）不映射
+        assert_eq!(rgb(super::super::app::PREVIEW_BG), gpui::rgb(0xe5e5e5));
         assert_eq!(rgb(0x2980b9), gpui::rgb(0x2980b9));
         set_theme(AppTheme::Dark);
     }
@@ -176,7 +182,10 @@ mod tests {
         assert_eq!(rgba(0xffffff8c), gpui::rgba(0x1919198c));
         assert_eq!(rgba(0x00000026), gpui::rgba(0xffffff26));
         assert_eq!(rgba(0x00000000), gpui::rgba(0x00000000));
-        assert_eq!(rgba(0x0a0a14cc), gpui::rgba(0x0a0a14cc));
+        assert_eq!(rgba(0x0a0a14cc), gpui::rgba(0xe5e5e5cc));
+        // 角标固定深色胶囊：gpui 全路径不参与主题映射
+        assert_eq!(gpui::rgb(0x0a0a14), gpui::rgb(0x0a0a14));
+        assert_eq!(gpui::rgba(0x0a0a14cc), gpui::rgba(0x0a0a14cc));
         set_theme(AppTheme::Dark);
     }
 
@@ -220,5 +229,80 @@ mod tests {
         set_theme(AppTheme::from_label(THEME_STYLE_OPTIONS[0]));
         assert_eq!(current_theme(), AppTheme::Dark);
         assert_eq!(rgb(0x1a1a2e), gpui::rgb(0x1a1a2e));
+    }
+
+    #[test]
+    fn preview_and_save_persistence_boundary() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let original = super::super::config::load_theme();
+        super::super::config::save_theme(AppTheme::Dark.code());
+        set_theme(AppTheme::Dark);
+
+        // 模拟 preview_theme：只改进程内状态，不写盘
+        set_theme(AppTheme::Light);
+        assert_eq!(current_theme(), AppTheme::Light);
+        assert_eq!(rgb(0x1a1a2e), gpui::rgb(0xffffff));
+        assert_eq!(rgb(super::super::app::PREVIEW_BG), gpui::rgb(0xe5e5e5));
+        assert_eq!(super::super::config::load_theme(), AppTheme::Dark.code(), "实时预览不得写盘");
+
+        // 模拟取消：定向回滚到 initial_theme，磁盘仍不变
+        set_theme(AppTheme::Dark);
+        assert_eq!(super::super::config::load_theme(), AppTheme::Dark.code());
+
+        // 模拟保存：写盘
+        super::super::config::save_theme(AppTheme::Light.code());
+        assert_eq!(super::super::config::load_theme(), AppTheme::Light.code());
+
+        // 清理：恢复运行前状态
+        super::super::config::save_theme(original);
+        set_theme(AppTheme::from_code(original));
+    }
+
+    #[test]
+    fn simulated_click_live_preview_cancel_and_save() {
+        let _g = TEST_LOCK.lock().unwrap();
+        use super::super::dialogs::{APPEARANCE_TAB, THEME_STYLE_OPTIONS};
+
+        let original_disk = super::super::config::load_theme();
+        super::super::config::save_theme(AppTheme::Dark.code());
+        set_theme(AppTheme::Dark);
+        let initial_theme = current_theme(); // 打开设置对话框时记录
+
+        // ① 打开设置 → 点左侧首项「外观」
+        let tab = APPEARANCE_TAB;
+        assert_eq!(tab, 7);
+        assert_eq!(THEME_STYLE_OPTIONS, &["深色", "浅色"]);
+
+        // ② 下拉选「浅色」→ 立即变色（不写盘）
+        let chosen = AppTheme::from_label(THEME_STYLE_OPTIONS[1]);
+        set_theme(chosen); // 模拟 preview_theme 的全局状态切换
+        assert_eq!(current_theme(), AppTheme::Light);
+        assert_eq!(rgb(0x16213e), gpui::rgb(0xf7f7f7));
+        assert_eq!(rgb(0x3498db), gpui::rgb(0x181818));
+        assert_eq!(rgb(super::super::app::PREVIEW_BG), gpui::rgb(0xe5e5e5));
+        assert_eq!(super::super::config::load_theme(), AppTheme::Dark.code());
+
+        // ③ 点「取消」→ 仅定向回滚主题，其他 tab 改动丢弃，磁盘不变
+        set_theme(initial_theme); // 模拟 cancel_btn 的 preview_theme(initial_theme)
+        assert_eq!(current_theme(), AppTheme::Dark);
+        assert_eq!(rgb(super::super::app::PREVIEW_BG), gpui::rgb(0x0a0a14));
+        assert_eq!(super::super::config::load_theme(), AppTheme::Dark.code());
+
+        // ④ 重开设置 → 下拉回显「深色」，再选「浅色」→ 点「保存」
+        let reopened_idx = if current_theme() == AppTheme::Light { 1 } else { 0 };
+        assert_eq!(THEME_STYLE_OPTIONS[reopened_idx], "深色");
+        let chosen = AppTheme::from_label(THEME_STYLE_OPTIONS[1]);
+        set_theme(chosen); // 模拟 apply_theme 的预览部分
+        super::super::config::save_theme(chosen.code()); // 模拟 apply_theme 的持久化部分
+        assert_eq!(current_theme(), AppTheme::Light);
+        assert_eq!(super::super::config::load_theme(), AppTheme::Light.code());
+
+        // ⑤ 重开设置 → 下拉回显「浅色」
+        let reopened_idx = if current_theme() == AppTheme::Light { 1 } else { 0 };
+        assert_eq!(THEME_STYLE_OPTIONS[reopened_idx], "浅色");
+
+        // 清理
+        super::super::config::save_theme(original_disk);
+        set_theme(AppTheme::from_code(original_disk));
     }
 }

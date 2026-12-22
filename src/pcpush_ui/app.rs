@@ -690,6 +690,9 @@ pub const ACCENT:        u32 = 0x3498db;
 pub const ACCENT_HOVER:  u32 = 0x5dade2;
 pub const BG_HOVER:      u32 = 0x223152;
 
+/// 预览舞台底色：深色下为近黑，浅色下映射为中性浅灰 `#e5e5e5` 以衬托炭黑画布边框。
+pub const PREVIEW_BG:    u32 = 0x0a0a14;
+
 /// 聊天记录保留上限：超出后丢弃最早的，避免长直播弹幕/系统消息持续 push 导致 `messages` 只增不减、内存线性上涨。
 const MAX_CHAT_MESSAGES: usize = 500;
 
@@ -2720,7 +2723,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
         div().into_any_element()
     }];
     layer1.extend(stack_picture);
-    div().flex_1().bg(rgb(0x0a0a14)).overflow_hidden().flex().flex_col()
+    div().flex_1().bg(rgb(PREVIEW_BG)).overflow_hidden().flex().flex_col()
         .child(div().flex_1().flex().p(px(10.0)).min_h_0()
             .child(div().flex_1().flex().items_center().justify_center().min_h_0()
                 .child(div().aspect_ratio(16.0 / 9.0).w_full().max_h_full()
@@ -2742,7 +2745,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .when(mode == PreviewScaleMode::Canvas, |d| d.child(
                         div().absolute().bottom(px(22.0)).right(px(6.0))
                             .px(px(6.0)).py(px(2.0)).rounded_sm()
-                            .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(0xffffff))
+                            .bg(gpui::rgba(0x0a0a14cc)).text_xs().text_color(gpui::rgb(0xffffff))
                             .child(format!("{}% · 中键平移", (zoom * 100.0).round() as i32))
                     ))
                     // ── 通用交互：预览框外取消选中 / 右键菜单 / 滚轮缩放 / 中键平移 / 双击还原 ──
@@ -2988,7 +2991,7 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
                 div().absolute().left(relative(mx)).top(relative(my))
                     .ml(px(-22.0)).mt(px(-8.0)).w(px(44.0)).h(px(16.0))
                     .flex().items_center().justify_center()
-                    .bg(rgb(0x0a0a14)).text_xs().text_color(red)
+                    .bg(gpui::rgb(0x0a0a14)).text_xs().text_color(red)
                     .child(txt).into_any_element()
             };
             v.push(dist_label(cx_pct, top / 2.0, format!("{}px", s.y as i32)));

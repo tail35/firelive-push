@@ -1116,6 +1116,10 @@ pub struct SettingsWindow {
     pub language: Entity<SelectState<Vec<&'static str>>>,
     /// 外观页「样式」下拉框：深色 / 浅色
     pub theme_sel: Entity<SelectState<Vec<&'static str>>>,
+    /// 打开设置对话框时的主题，选中样式仅实时预览，点「取消」时定向回滚到此值
+    pub initial_theme: super::theme::AppTheme,
+    /// 订阅样式下拉框的选中事件，选中即实时预览（不写盘）
+    theme_sub: Option<Subscription>,
     // 输出分辨率 / 帧率 / 混音采样率 / 声道：与左侧「视频」「音频」菜单共用同一实体（单一数据源）
     pub video_res_sel: Entity<SelectState<Vec<&'static str>>>,
     pub video_fps_sel: Entity<SelectState<Vec<&'static str>>>,
@@ -1261,6 +1265,13 @@ impl SettingsWindow {
                 is_custom: e.is_custom,
             }
         }).collect();
+        // 外观样式：选中即实时预览（不写盘），保存才持久化，取消回滚到 initial_theme
+        let theme_sub = cx.subscribe_in(&theme_sel, window, |_this, _sel, ev, _window, cx| {
+            if let SelectEvent::Confirm(Some(label)) = ev {
+                let theme = super::theme::AppTheme::from_label(label);
+                super::theme::preview_theme(theme, cx);
+            }
+        });
         let mut this = Self {
             tab: 0,
             stream_subtab: 0,
@@ -1285,6 +1296,8 @@ impl SettingsWindow {
             hotkeys: hk_defaults(),
             language,
             theme_sel,
+            initial_theme: cur_theme,
+            theme_sub: Some(theme_sub),
             video_res_sel, video_fps_sel, audio_sr_sel, audio_ch_sel,
             hw_preset, hw_tune,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
@@ -1418,7 +1431,7 @@ impl SettingsWindow {
         let reconnect_interval = self.reconnect_interval_sel.read(cx)
             .selected_value().copied().unwrap_or("5").parse::<u32>().unwrap_or(5);
         let _lang = self.language.read(cx).selected_value().copied();
-        // 外观样式：深色 / 浅色，保存时立即切换全局主题并持久化到 prefs.json
+        // 外观样式：选中时已实时预览，保存时持久化到 prefs.json
         let chosen_theme = self.theme_sel.read(cx).selected_value().copied().unwrap_or("深色");
         let theme = super::theme::AppTheme::from_label(chosen_theme);
         super::theme::apply_theme(theme, cx);
@@ -1601,7 +1614,7 @@ impl Render for SettingsWindow {
                             .child(div().flex_1())
                             .child(
                                 div().flex().items_center().justify_end().gap(px(8.0)).pt(px(12.0)).border_t_1().border_color(rgb(BORDER))
-                                    .child(cancel_btn(cx))
+                                    .child(cancel_btn(self.initial_theme, cx))
                                     .child(save_btn(cx))
                             )
                     )
@@ -1658,10 +1671,14 @@ fn toggle_btn(label: &str, active: bool, cx: &mut Context<SettingsWindow>, f: im
         .into_any_element()
 }
 
-fn cancel_btn(cx: &mut Context<SettingsWindow>) -> AnyElement {
+fn cancel_btn(initial_theme: super::theme::AppTheme, cx: &mut Context<SettingsWindow>) -> AnyElement {
     div().px(px(16.0)).py(px(6.0)).rounded_sm().border_1().border_color(rgb(BORDER))
         .text_color(rgb(TEXT_SECONDARY)).text_xs().cursor_pointer().child("\u{53d6}\u{6d88}")
-        .on_mouse_down(MouseButton::Left, cx.listener(|_v, _e, w, _cx| { w.remove_window(); }))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _e, w, cx| {
+            // 取消仅定向回滚已实时预览的主题，其余 tab 维持「取消即丢弃」
+            super::theme::preview_theme(initial_theme, cx);
+            w.remove_window();
+        }))
         .into_any_element()
 }
 
