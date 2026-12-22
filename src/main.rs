@@ -84,6 +84,7 @@ fn main() {
         .with_assets(FirepushAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            crate::pcpush_ui::theme::apply_startup_theme(cx);
 
             let app_config = AppConfig::load();
             let _ = app_config;

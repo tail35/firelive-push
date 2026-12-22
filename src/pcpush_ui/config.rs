@@ -81,6 +81,8 @@ pub struct Session {
     #[serde(default = "def_stream_fps")] pub stream_fps: u32,
     /// 预览缩放档位：0=缩放至预览框（默认），1=缩放至画布真实尺寸（1:1 像素 + 平移缩放）。
     #[serde(default)] pub preview_scale_mode: u8,
+    /// 外观主题：0=深色（默认），1=浅色。
+    #[serde(default)] pub theme: u8,
     #[serde(default = "def_audio_mix_rate")] pub audio_mix_rate: u32,
     #[serde(default = "def_audio_mix_channels")] pub audio_mix_channels: u16,
     // ── 推流编码参数（视频编码参数 / 音频编码设置；下次开播生效）──
@@ -141,6 +143,7 @@ impl Default for Session {
             out_h: def_out_h(),
             stream_fps: def_stream_fps(),
             preview_scale_mode: 0,
+            theme: 0,
             audio_mix_rate: def_audio_mix_rate(),
             audio_mix_channels: def_audio_mix_channels(),
             video_encoder: def_video_encoder(),
@@ -209,6 +212,8 @@ pub struct Prefs {
     #[serde(default = "def_stream_fps")] pub stream_fps: u32,
     /// 预览缩放档位：0=缩放至预览框（默认），1=缩放至画布真实尺寸（1:1 像素 + 平移缩放）。
     #[serde(default)] pub preview_scale_mode: u8,
+    /// 外观主题：0=深色（默认），1=浅色。
+    #[serde(default)] pub theme: u8,
     #[serde(default = "def_audio_mix_rate")] pub audio_mix_rate: u32,
     #[serde(default = "def_audio_mix_channels")] pub audio_mix_channels: u16,
     #[serde(default = "def_video_encoder")] pub video_encoder: String,
@@ -253,6 +258,7 @@ impl Default for Prefs {
             win_x: 0.0, win_y: 0.0, win_w: 0.0, win_h: 0.0,
             out_w: def_out_w(), out_h: def_out_h(), stream_fps: def_stream_fps(),
             preview_scale_mode: 0,
+            theme: 0,
             audio_mix_rate: def_audio_mix_rate(), audio_mix_channels: def_audio_mix_channels(),
             video_encoder: def_video_encoder(), rate_control: def_rate_control(),
             keyframe_interval: def_keyframe_interval(), cpu_preset: def_cpu_preset(),
@@ -295,6 +301,7 @@ fn session_from(ls: LoginSession, pf: Prefs) -> Session {
         out_h: pf.out_h,
         stream_fps: pf.stream_fps,
         preview_scale_mode: pf.preview_scale_mode,
+        theme: pf.theme,
         audio_mix_rate: pf.audio_mix_rate,
         audio_mix_channels: pf.audio_mix_channels,
         video_encoder: pf.video_encoder,
@@ -345,6 +352,7 @@ fn prefs_from(s: &Session) -> Prefs {
         out_h: s.out_h,
         stream_fps: s.stream_fps,
         preview_scale_mode: s.preview_scale_mode,
+        theme: s.theme,
         audio_mix_rate: s.audio_mix_rate,
         audio_mix_channels: s.audio_mix_channels,
         video_encoder: s.video_encoder.clone(),
@@ -660,6 +668,18 @@ pub fn save_output_audio(w: u32, h: u32, fps: u32, rate: u32, channels: u16) {
 pub fn save_preview_scale_mode(mode: u8) {
     let mut pf = load_prefs();
     pf.preview_scale_mode = mode;
+    save_prefs(&pf);
+}
+
+/// 读取持久化外观主题（0=深色，1=浅色）。
+pub fn load_theme() -> u8 {
+    load_prefs().theme
+}
+
+/// 持久化外观主题（0=深色，1=浅色），只更新 prefs.json 的该字段。
+pub fn save_theme(theme: u8) {
+    let mut pf = load_prefs();
+    pf.theme = theme;
     save_prefs(&pf);
 }
 

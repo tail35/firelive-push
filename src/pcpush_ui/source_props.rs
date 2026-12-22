@@ -1,5 +1,6 @@
 //! 源属性对话框（摄像头 / 图片），OBS 风格分组排版，对接 nokhwa 真实后端。
 use gpui::*;
+use crate::pcpush_ui::theme::{rgb, rgba};
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputState};
 use gpui_component::checkbox::Checkbox;

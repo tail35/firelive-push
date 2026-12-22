@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::*;
+use crate::pcpush_ui::theme::rgb;
 
 use super::app::{BG_DANGER, BG_PRIMARY, BG_SUCCESS, BG_WARNING};
 use crate::streaming::audio_level::AudioLevel;

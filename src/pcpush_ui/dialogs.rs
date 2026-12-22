@@ -1,4 +1,6 @@
 use gpui::*;
+// 主题感知的 rgb/rgba，显式导入覆盖 gpui::* 的同名函数
+use crate::pcpush_ui::theme::{rgb, rgba};
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputState};
 use gpui_component::select::*;
@@ -50,6 +52,7 @@ pub(crate) fn save_session_keep_layout(mut s: super::config::Session) {
         s.out_h = old.out_h;
         s.stream_fps = old.stream_fps;
         s.preview_scale_mode = old.preview_scale_mode;
+        s.theme = old.theme;
         s.audio_mix_rate = old.audio_mix_rate;
         s.audio_mix_channels = old.audio_mix_channels;
         s.video_encoder = old.video_encoder;
@@ -1062,6 +1065,11 @@ fn loading_dot(i: usize) -> impl IntoElement {
 
 // ════════════ SETTINGS WINDOW ════════════
 
+/// 左侧导航最上方「外观」项的 tab 索引（其余 tab 索引保持不变，兼容历史配置）。
+pub const APPEARANCE_TAB: usize = 7;
+/// 「外观 → 样式」下拉框选项。
+pub const THEME_STYLE_OPTIONS: &[&str] = &["深色", "浅色"];
+
 pub struct SettingsWindow {
     pub tab: usize,
     /// 推流设置对话框内的 3 个顶部子标签：0=推流设置 1=视频编码参数 2=音频编码设置
@@ -1106,6 +1114,8 @@ pub struct SettingsWindow {
     pub rec_audio_bitrate_input: Option<Entity<InputState>>,
     pub hotkeys: Vec<HotkeyItem>,
     pub language: Entity<SelectState<Vec<&'static str>>>,
+    /// 外观页「样式」下拉框：深色 / 浅色
+    pub theme_sel: Entity<SelectState<Vec<&'static str>>>,
     // 输出分辨率 / 帧率 / 混音采样率 / 声道：与左侧「视频」「音频」菜单共用同一实体（单一数据源）
     pub video_res_sel: Entity<SelectState<Vec<&'static str>>>,
     pub video_fps_sel: Entity<SelectState<Vec<&'static str>>>,
@@ -1196,6 +1206,9 @@ impl SettingsWindow {
         let rec_hw_preset = cx.new(|cx| SelectState::new(HW_PRESETS.to_vec(), Some(IndexPath::new(idx_of(HW_PRESETS, &rhp))), window, cx));
         let rec_hw_tune = cx.new(|cx| SelectState::new(HW_TUNES.to_vec(), Some(IndexPath::new(idx_of(HW_TUNES, &rht))), window, cx));
         let language = cx.new(|cx| SelectState::new(vec!["中文", "English"], Some(IndexPath::default()), window, cx));
+        let cur_theme = super::theme::current_theme();
+        let theme_idx = if cur_theme == super::theme::AppTheme::Light { 1 } else { 0 };
+        let theme_sel = cx.new(|cx| SelectState::new(THEME_STYLE_OPTIONS.to_vec(), Some(IndexPath::new(theme_idx)), window, cx));
 
         // 视频/音频输出当前值：从主应用读取，未就绪时用缺省。
         let (cur_w, cur_h, cur_fps, cur_sr, cur_ch, cur_hwp, cur_hwt) = match main_app.as_ref().and_then(|m| m.upgrade()) {
@@ -1271,6 +1284,7 @@ impl SettingsWindow {
             rec_hw_preset, rec_hw_tune,
             hotkeys: hk_defaults(),
             language,
+            theme_sel,
             video_res_sel, video_fps_sel, audio_sr_sel, audio_ch_sel,
             hw_preset, hw_tune,
             crash_recovery: true, auto_start: false, auto_vcam: false, hw_accel: true,
@@ -1404,6 +1418,10 @@ impl SettingsWindow {
         let reconnect_interval = self.reconnect_interval_sel.read(cx)
             .selected_value().copied().unwrap_or("5").parse::<u32>().unwrap_or(5);
         let _lang = self.language.read(cx).selected_value().copied();
+        // 外观样式：深色 / 浅色，保存时立即切换全局主题并持久化到 prefs.json
+        let chosen_theme = self.theme_sel.read(cx).selected_value().copied().unwrap_or("深色");
+        let theme = super::theme::AppTheme::from_label(chosen_theme);
+        super::theme::apply_theme(theme, cx);
 
         // 读取推流地址：系统地址（服务端下发/可编辑）写回 login.json，
         // 自定义地址（用户添加）独立持久化到 custom_push_urls.json，与登录态完全解耦。
@@ -1504,6 +1522,7 @@ impl Render for SettingsWindow {
                     .child(
                         div().w(px(120.0)).flex_shrink_0().flex().flex_col().gap(px(1.0)).p(px(6.0))
                             .bg(rgb(BG_SECONDARY)).border_r_1().border_color(rgb(BORDER))
+                            .child(nav_btn("外观", APPEARANCE_TAB, tab, cx))
                             .child(nav_btn("\u{76f4}\u{64ad}\u{8bbe}\u{7f6e}", 0, tab, cx))
                             .child(nav_btn("\u{5f55}\u{5236}\u{8bbe}\u{7f6e}", 1, tab, cx))
                             .child(nav_btn("音频", 4, tab, cx))
@@ -1578,6 +1597,7 @@ impl Render for SettingsWindow {
                             .child(if tab == 4 { audio_tab(&self.audio_sr_sel, &self.audio_ch_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 5 { video_tab(&self.video_res_sel, &self.video_fps_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(if tab == 6 { advanced_tab(self.reconnect_enabled, self.reconnect_retries_input.as_ref().unwrap(), &self.reconnect_interval_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
+                            .child(if tab == APPEARANCE_TAB { appearance_tab(&self.theme_sel, cx) } else { div().h(px(0.0)).overflow_hidden().into_any_element() })
                             .child(div().flex_1())
                             .child(
                                 div().flex().items_center().justify_end().gap(px(8.0)).pt(px(12.0)).border_t_1().border_color(rgb(BORDER))
@@ -2198,6 +2218,22 @@ fn hotkey_tab(hotkeys: Vec<HotkeyItem>) -> AnyElement {
                                 .text_xs().text_color(rgb(0xcccccc)).child(hk.keys.clone())
                         )
                 }))
+        )
+        .into_any_element()
+}
+
+// ── Tab 7: Appearance（外观）──
+
+fn appearance_tab(
+    theme: &Entity<SelectState<Vec<&'static str>>>,
+    _cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    div().flex().flex_col().gap(px(10.0))
+        .child(sec_title("外观"))
+        .child(
+            div().flex().flex_col().gap(px(4.0))
+                .child(opt_label("样式"))
+                .child(Select::new(theme).menu_width(px(100.0)))
         )
         .into_any_element()
 }

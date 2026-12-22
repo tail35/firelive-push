@@ -1,4 +1,6 @@
 use gpui::*;
+// 主题感知的 rgb/rgba，显式导入覆盖 gpui::* 的同名函数
+use crate::pcpush_ui::theme::{rgb, rgba};
 use gpui::Focusable;
 use gpui::CursorStyle;
 use gpui::Anchor;
