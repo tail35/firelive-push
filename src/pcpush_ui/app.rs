@@ -2742,7 +2742,7 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     .when(mode == PreviewScaleMode::Canvas, |d| d.child(
                         div().absolute().bottom(px(22.0)).right(px(6.0))
                             .px(px(6.0)).py(px(2.0)).rounded_sm()
-                            .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(TEXT_SECONDARY))
+                            .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(0xffffff))
                             .child(format!("{}% · 中键平移", (zoom * 100.0).round() as i32))
                     ))
                     // ── 通用交互：预览框外取消选中 / 右键菜单 / 滚轮缩放 / 中键平移 / 双击还原 ──
