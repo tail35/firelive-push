@@ -10,25 +10,106 @@ use std::sync::{
 
 // ═══════ Camera Info ═══════
 
+/// 摄像头后端：MF（nokhwa 原生，物理摄像头）+ DirectShow（虚拟摄像头补漏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CameraBackend {
+    Mf,
+    #[cfg(target_os = "windows")]
+    Ds,
+}
+
+impl CameraBackend {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            CameraBackend::Mf => "mf:",
+            #[cfg(target_os = "windows")]
+            CameraBackend::Ds => "ds:",
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CameraInfo {
+    /// 稳定设备 key：`mf:<index>` 或 `ds:<moniker path>`
     pub index: String,
     pub name: String,
     pub resolutions: Vec<(u32, u32)>,
+    pub backend: CameraBackend,
+}
+
+/// 解析设备 key → (backend, MF 索引或 DS 路径)。旧配置里的纯数字按 `mf:` 兼容。
+pub fn parse_camera_key(key: &str) -> (CameraBackend, &str) {
+    if let Some(rest) = key.strip_prefix("mf:") {
+        (CameraBackend::Mf, rest)
+    } else if let Some(rest) = key.strip_prefix("ds:") {
+        #[cfg(target_os = "windows")]
+        { (CameraBackend::Ds, rest) }
+        #[cfg(not(target_os = "windows"))]
+        { (CameraBackend::Mf, rest) }
+    } else {
+        (CameraBackend::Mf, key)
+    }
+}
+
+/// 把旧配置里的纯数字索引归一化为新的 `mf:<index>` 形式。
+pub fn normalize_camera_key(key: &str) -> String {
+    if key.starts_with("mf:") || key.starts_with("ds:") {
+        key.to_string()
+    } else {
+        format!("mf:{}", key)
+    }
 }
 
 pub fn list_cameras() -> Result<Vec<CameraInfo>, StreamingError> {
-    let devices = nokhwa::query(nokhwa::utils::ApiBackend::Auto)
-        .map_err(|e| StreamingError::Capture(format!("Query cameras: {}", e)))?;
-    Ok(devices
-        .into_iter()
-        .enumerate()
-        .map(|(idx, info)| CameraInfo {
-            index: idx.to_string(),
-            name: info.human_name().to_string(),
-            resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
-        })
-        .collect())
+    let mut list = Vec::new();
+    let mut mf_count = 0usize;
+    let mut ds_count = 0usize;
+
+    // 1) Media Foundation（nokhwa 原有路径）
+    match nokhwa::query(nokhwa::utils::ApiBackend::Auto) {
+        Ok(devices) => {
+            mf_count = devices.len();
+            for (idx, info) in devices.into_iter().enumerate() {
+                list.push(CameraInfo {
+                    index: format!("mf:{}", idx),
+                    name: info.human_name().to_string(),
+                    resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
+                    backend: CameraBackend::Mf,
+                });
+            }
+        }
+        Err(e) => log::warn!("[camera] Media Foundation 枚举失败: {}", e),
+    }
+
+    // 2) DirectShow 补漏（MF 看不到的虚拟摄像头，如 OBS Virtual Camera）
+    #[cfg(target_os = "windows")]
+    match super::dshow::list_dshow_cameras() {
+        Ok(devices) => {
+            ds_count = devices.len();
+            for dev in devices {
+                let name = if list.iter().any(|c| c.name == dev.name) {
+                    format!("{} (DirectShow)", dev.name)
+                } else {
+                    dev.name
+                };
+                list.push(CameraInfo {
+                    index: format!("ds:{}", dev.path),
+                    name,
+                    resolutions: vec![(1920, 1080), (1280, 720), (640, 480)],
+                    backend: CameraBackend::Ds,
+                });
+            }
+        }
+        Err(e) => log::warn!("[camera] DirectShow 枚举失败: {}", e),
+    }
+
+    log::info!(
+        "[camera] 视频设备枚举完成: MF={} DirectShow={} 合计={}",
+        mf_count,
+        ds_count,
+        list.len()
+    );
+    Ok(list)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -144,7 +225,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
 
 // ═══════ Camera Capture (nokhwa + flume) ═══════
 
-pub struct CameraCapture {
+struct MfCameraCapture {
     frame_recv: flume::Receiver<VideoFrame>,
     camera: nokhwa::CallbackCamera,
     width: u32,
@@ -152,8 +233,8 @@ pub struct CameraCapture {
     running: Arc<AtomicBool>,
 }
 
-impl CameraCapture {
-    pub fn new(index: u32, width: u32, height: u32, _fps: u32) -> Result<Self, StreamingError> {
+impl MfCameraCapture {
+    fn new(index: u32, width: u32, height: u32, _fps: u32) -> Result<Self, StreamingError> {
         let (tx, rx) = flume::bounded::<VideoFrame>(30);
         let running = Arc::new(AtomicBool::new(true));
         let r = running.clone();
@@ -333,6 +414,97 @@ impl CameraCapture {
     }
 }
 
+/// 统一摄像头采集器：MF 走 nokhwa，DS 走 DirectShow（OBS 虚拟摄像头等）。
+pub enum CameraCapture {
+    Mf(MfCameraCapture),
+    #[cfg(target_os = "windows")]
+    Ds(super::dshow::DshowCapture),
+}
+
+impl CameraCapture {
+    /// `device_key` 形如 `mf:0` / `ds:<moniker path>`；旧纯数字按 `mf:` 兼容。
+    pub fn new(device_key: &str, width: u32, height: u32, fps: u32) -> Result<Self, StreamingError> {
+        let (backend, id) = parse_camera_key(device_key);
+        match backend {
+            CameraBackend::Mf => {
+                let idx = id.parse::<u32>().unwrap_or(0);
+                Ok(Self::Mf(MfCameraCapture::new(idx, width, height, fps)?))
+            }
+            #[cfg(target_os = "windows")]
+            CameraBackend::Ds => {
+                let cap = super::dshow::DshowCapture::open(id, width, height, fps)
+                    .map_err(|e| StreamingError::Capture(format!("DS camera open: {}", e)))?;
+                Ok(Self::Ds(cap))
+            }
+        }
+    }
+
+    pub fn get_all_properties(&self) -> Result<Vec<CameraPropertyInfo>, StreamingError> {
+        match self {
+            Self::Mf(c) => c.get_all_properties(),
+            #[cfg(target_os = "windows")]
+            Self::Ds(_) => Ok(Vec::new()), // DS 设备暂不提供硬件属性控制
+        }
+    }
+
+    pub fn supported_controls(&self) -> Result<Vec<String>, StreamingError> {
+        match self {
+            Self::Mf(c) => c.supported_controls(),
+            #[cfg(target_os = "windows")]
+            Self::Ds(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub fn set_property(&mut self, name: &str, value: f64) -> Result<(), StreamingError> {
+        match self {
+            Self::Mf(c) => c.set_property(name, value),
+            #[cfg(target_os = "windows")]
+            Self::Ds(_) => Err(StreamingError::Capture("DS camera has no property control".into())),
+        }
+    }
+
+    pub fn current_format(&self) -> (u32, u32, u32) {
+        match self {
+            Self::Mf(c) => c.current_format(),
+            #[cfg(target_os = "windows")]
+            Self::Ds(c) => {
+                let (w, h) = c.resolution();
+                (w, h, 30)
+            }
+        }
+    }
+
+    pub fn list_formats(index: u32) -> Result<Vec<CameraFormatInfo>, StreamingError> {
+        MfCameraCapture::list_formats(index)
+    }
+}
+
+impl VideoSourceTrait for CameraCapture {
+    fn grab(&mut self) -> Result<Option<VideoFrame>, StreamingError> {
+        match self {
+            Self::Mf(c) => c.grab(),
+            #[cfg(target_os = "windows")]
+            Self::Ds(c) => c.grab().map_err(StreamingError::Capture),
+        }
+    }
+
+    fn resolution(&self) -> (u32, u32) {
+        match self {
+            Self::Mf(c) => c.resolution(),
+            #[cfg(target_os = "windows")]
+            Self::Ds(c) => c.resolution(),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Self::Mf(c) => c.stop(),
+            #[cfg(target_os = "windows")]
+            Self::Ds(c) => c.stop(),
+        }
+    }
+}
+
 fn parse_control_name(name: &str) -> Option<nokhwa::utils::KnownCameraControl> {
     use nokhwa::utils::KnownCameraControl::*;
     match name {
@@ -373,7 +545,7 @@ pub struct CameraFormatInfo {
     pub fps: String,
 }
 
-impl VideoSourceTrait for CameraCapture {
+impl VideoSourceTrait for MfCameraCapture {
     fn grab(&mut self) -> Result<Option<VideoFrame>, StreamingError> {
         let open = self.camera.is_stream_open().unwrap_or(false);
         if !open {
@@ -885,5 +1057,63 @@ mod tests {
         let tight = strip_row_padding(&raw, width, height, row_pitch);
         let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width as u32, height as u32, tight);
         assert!(buf.is_some(), "紧密 BGRA 长度应能被 ImageBuffer::from_raw 接受");
+    }
+
+    #[test]
+    fn camera_key_parse_and_normalize() {
+        assert_eq!(parse_camera_key("mf:0"), (CameraBackend::Mf, "0"));
+        assert_eq!(parse_camera_key("0"), (CameraBackend::Mf, "0"), "旧纯数字按 MF 兼容");
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            parse_camera_key("ds:@device:sw:{CLSID}\\{FILTER}"),
+            (CameraBackend::Ds, "@device:sw:{CLSID}\\{FILTER}")
+        );
+        assert_eq!(normalize_camera_key("0"), "mf:0");
+        assert_eq!(normalize_camera_key("mf:2"), "mf:2");
+        assert_eq!(normalize_camera_key("ds:moniker"), "ds:moniker");
+        assert_eq!(CameraBackend::Mf.prefix(), "mf:");
+        #[cfg(target_os = "windows")]
+        assert_eq!(CameraBackend::Ds.prefix(), "ds:");
+    }
+
+    /// 模拟人工点击：右键源 → 设置 → 外观页不是这里；这里是「源属性 → 设备」下拉的
+    /// 数据链路：枚举 → 选中 DS 设备 → 保存配置 → 预览轮询解析 key → 分派采集。
+    #[test]
+    fn simulated_click_select_virtual_camera() {
+        let cameras = list_cameras().expect("list_cameras should not fail");
+        let ds = cameras
+            .iter()
+            .find(|c| c.backend == CameraBackend::Ds && c.name.contains("OBS Virtual Camera"));
+        let Some(ds) = ds else {
+            println!("[test] 本机未枚举到 OBS Virtual Camera，跳过 DS 链路断言");
+            return;
+        };
+        assert!(ds.index.starts_with("ds:"), "DS 设备 key 必须带 ds: 前缀");
+
+        // 用户在下拉里选中该项 → 保存进 CameraProps.device_index
+        let saved_key = ds.index.clone();
+        // 主窗口 poll_cameras 归一化并解析
+        let normalized = normalize_camera_key(&saved_key);
+        assert_eq!(normalized, saved_key);
+        let (backend, id) = parse_camera_key(&normalized);
+        assert_eq!(backend, CameraBackend::Ds);
+        assert!(!id.is_empty());
+
+        // 分派到 DirectShow 采集并取帧（真实设备，非 mock）
+        let mut cap = CameraCapture::new(&normalized, 640, 480, 30)
+            .expect("open OBS Virtual Camera via ds: key");
+        use crate::streaming::traits::VideoSourceTrait;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let frame = loop {
+            let f = cap.grab().expect("grab");
+            if let Some(f) = f { break f; }
+            assert!(std::time::Instant::now() < deadline, "5s 内未从 DirectShow 取到帧");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(frame.data.len() as u32, frame.width * frame.height * 4);
+        println!(
+            "[test] 模拟点击链路通过：{} → {}x{} BGRA {} bytes",
+            saved_key, frame.width, frame.height, frame.data.len()
+        );
     }
 }

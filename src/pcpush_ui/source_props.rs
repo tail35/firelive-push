@@ -11,7 +11,7 @@ use crate::pcpush_ui::app::PcpushApp;
 use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY, BG_DANGER};
 use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, Transform as SrcTransform, VideoProps};
 use crate::pcpush_ui::dialogs::dialog_bounds;
-use crate::streaming::capture::{list_cameras, list_microphones, list_monitors, MonitorInfo, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
+use crate::streaming::capture::{list_cameras, list_microphones, list_monitors, normalize_camera_key, MonitorInfo, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
 use serde_json::Value;
 
 /// 打开源属性对话框（独立 GPUI 窗口），仿 open_settings_window + cx.defer 规避借用冲突。
@@ -93,9 +93,11 @@ impl SourcePropsWindow {
             .unwrap_or(None)
             .unwrap_or((SourceType::Camera, String::new(), Value::Null, 0.0, 0.0, 640, 480));
 
-        let camera_props: CameraProps = if stype == SourceType::Camera {
+        let mut camera_props: CameraProps = if stype == SourceType::Camera {
             serde_json::from_value(config.clone()).unwrap_or_default()
         } else { CameraProps::default() };
+        // 兼容旧配置里的纯数字设备索引
+        camera_props.device_index = normalize_camera_key(&camera_props.device_index);
         let image_props: ImageProps = if stype == SourceType::Image {
             serde_json::from_value(config.clone()).unwrap_or_default()
         } else { ImageProps::default() };
@@ -106,7 +108,16 @@ impl SourcePropsWindow {
             serde_json::from_value(config.clone()).unwrap_or_default()
         } else { ScreenProps::default() };
 
-        let cameras = list_cameras().unwrap_or_default();
+        let cameras = match list_cameras() {
+            Ok(list) => list,
+            Err(e) => {
+                log::warn!("[source_props] 摄像头枚举失败: {}", e);
+                Vec::new()
+            }
+        };
+        if cameras.is_empty() {
+            log::warn!("[source_props] 未枚举到任何摄像头（MF + DirectShow 均为空）");
+        }
         let mics = list_microphones().unwrap_or_default();
         let dev_idx = cameras.iter().position(|c| c.index == camera_props.device_index).unwrap_or(0);
         let cam_resolutions: Vec<String> = cameras.get(dev_idx)
@@ -116,7 +127,7 @@ impl SourcePropsWindow {
         // 探测真实硬件控制（打开摄像头读取 min/max/step，读取后立刻释放设备）
         let (controls_meta, control_ents): (Vec<CameraPropertyInfo>, Vec<Entity<InputState>>) = if stype == SourceType::Camera {
             if let Ok(mut cap) = CameraCapture::new(
-                camera_props.device_index.parse::<u32>().unwrap_or(0),
+                &camera_props.device_index,
                 camera_props.width, camera_props.height, camera_props.fps,
             ) {
                 match cap.get_all_properties() {
@@ -247,7 +258,7 @@ impl SourcePropsWindow {
 
         let dev_name = self.device_sel.read(cx).selected_value().cloned().unwrap_or_default();
         let device_index = self.cameras.iter().find(|c| c.name == dev_name)
-            .map(|c| c.index.clone()).unwrap_or_else(|| "0".into());
+            .map(|c| c.index.clone()).unwrap_or_else(|| "mf:0".into());
         let res = self.res_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "640×480".into());
         let (width, height) = parse_res(&res);
         let fps = self.fps_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "30 fps".into())

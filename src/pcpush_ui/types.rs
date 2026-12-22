@@ -164,7 +164,8 @@ impl Default for Transform {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraProps {
-    /// 设备索引（对应 CameraInfo.index）
+    /// 设备 key（对应 CameraInfo.index）：`mf:<index>` / `ds:<moniker path>`；
+    /// 旧配置里的纯数字会在读取时归一化为 `mf:<index>`。
     pub device_index: String,
     pub name: String,
     pub width: u32,
@@ -187,7 +188,7 @@ pub struct CameraProps {
 impl Default for CameraProps {
     fn default() -> Self {
         Self {
-            device_index: "0".into(), name: String::new(), width: 640, height: 480,
+            device_index: "mf:0".into(), name: String::new(), width: 640, height: 480,
             fps: 30, pixel_format: "NV12".into(), transform: Transform::default(),
             controls: vec![], flip_h: false, flip_v: false, deinterlace: false,
             color_range: "partial".into(), capture_mic: false, volume: 100.0,

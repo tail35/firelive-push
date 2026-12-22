@@ -21,7 +21,7 @@ use crate::streaming::audio_level::{AudioMonitor, AudioKind, AudioLevel, kind_of
 use crate::pcpush_ui::audio_meter::AudioMeterView;
 use crate::pcpush_ui::preview_view::PreviewCanvasView;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
-use crate::streaming::capture::{CameraCapture, ScreenCapture};
+use crate::streaming::capture::{normalize_camera_key, CameraCapture, ScreenCapture};
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
@@ -168,6 +168,11 @@ impl Render for DragOverlay {
 /// 且失败时每帧重试 → 主线程被相机初始化反复阻塞 → 界面完全卡死。
 /// 改为后台线程后，主线程绝不触碰相机设备，绝不阻塞。
 struct CamPreview {
+    /// 当前打开的采集参数（设备 key `mf:<i>` / `ds:<path>` + 分辨率 + 帧率）；变更时重建线程
+    device: String,
+    width: u32,
+    height: u32,
+    fps: u32,
     /// 后台线程写入的最新**原始帧**（BGRA 字节，未做缩放/alpha 处理）；主线程 lock+clone 读取（cheap）。
     /// 注意：缩放 + alpha 兜底 + GPU 上传全部推迟到合成阶段（composite_preview）一次性完成，
     /// 采集线程本身零像素处理，避免每帧逐像素循环吃掉 CPU。
@@ -189,7 +194,10 @@ impl Drop for CamPreview {
 impl CamPreview {
     /// 在后台线程打开相机 + 循环采集；主线程立即返回（不阻塞）。
     /// 相机打开失败只记日志并让线程退出，绝不阻塞或重试主线程。
-    fn spawn(dev: u32, w: u32, h: u32, fps: u32) -> CamPreview {
+    fn spawn(dev: &str, w: u32, h: u32, fps: u32) -> CamPreview {
+        let dev_key = dev.to_string();
+        let spawner_key = dev_key.clone();
+        let preview_key = dev_key.clone();
         let latest: Arc<Mutex<Option<Arc<VideoFrame>>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let latest_c = latest.clone();
@@ -197,20 +205,20 @@ impl CamPreview {
         let updated = Arc::new(AtomicBool::new(false));
         let updated_c = updated.clone();
         let thread = std::thread::Builder::new()
-            .name(format!("cam-cap-{}", dev))
+            .name(format!("cam-cap-{}", spawner_key))
             .spawn(move || {
                 // 后台线程打开相机（阻塞不影响主线程）
-                let mut cap = match CameraCapture::new(dev, w, h, fps) {
+                let mut cap = match CameraCapture::new(&dev_key, w, h, fps) {
                     Ok(c) => c,
                     Err(e) => {
                         log::error!(
                             "[CamPreview] CameraCapture::new failed (dev={} {}x{}@{}): {}",
-                            dev, w, h, fps, e
+                            dev_key, w, h, fps, e
                         );
                         return;
                     }
                 };
-                log::info!("[CamPreview] capture started (dev={} {}x{}@{})", dev, w, h, fps);
+                log::info!("[CamPreview] capture started (dev={} {}x{}@{})", dev_key, w, h, fps);
                 // CPU 优化关键：采集线程**只把原始帧存入共享区并置 updated 标志**，
                 // 不做任何缩放/alpha/GPU 上传（这些推迟到合成阶段一次性完成）。
                 // 因此每帧成本仅一次 Arc 封装 + 一次原子置位，几乎零 CPU。
@@ -227,10 +235,10 @@ impl CamPreview {
                     // 无论有无新帧都短暂休眠，避免空转；无帧时更长休眠。
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
-                log::info!("[CamPreview] capture thread exiting (dev={})", dev);
+                log::info!("[CamPreview] capture thread exiting (dev={})", dev_key);
             })
             .ok();
-        CamPreview { latest, updated, stop, _thread: thread }
+        CamPreview { device: preview_key, width: w, height: h, fps, latest, updated, stop, _thread: thread }
     }
 
     /// 暴露共享最新帧句柄（供合成器读取原始帧）。
@@ -1618,12 +1626,12 @@ impl PcpushApp {
 
     fn poll_cameras(&mut self, cx: &mut Context<Self>) {
         // 1. 收集当前活动场景的摄像头源信息
-        let cam_infos: Vec<(String, u32, u32, u32, u32)> = self.scenes.iter()
+        let cam_infos: Vec<(String, String, u32, u32, u32)> = self.scenes.iter()
             .find(|sc| sc.id == self.active_scene_id)
             .map(|sc| sc.sources.iter().filter_map(|s| {
                 if s.source_type == SourceType::Camera {
                     let p: CameraProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                    Some((s.id.clone(), p.device_index.parse::<u32>().unwrap_or(0), p.width, p.height, p.fps))
+                    Some((s.id.clone(), normalize_camera_key(&p.device_index), p.width, p.height, p.fps))
                 } else { None }
             }).collect())
             .unwrap_or_default();
@@ -1659,8 +1667,14 @@ impl PcpushApp {
         //    注意：不再为每路创建独立预览实体——所有视频源由唯一的 PreviewCanvasView
         //    合成器按 ~8fps 合成为一张图并上传，N 路 → 1 次上传。
         for (id, dev, w, h, fps) in &cam_infos {
-            if self.cam_previews.contains_key(id) { continue; }
-            self.cam_previews.insert(id.clone(), CamPreview::spawn(*dev, *w, *h, *fps));
+            // 设备 key / 分辨率 / 帧率变化都重建采集线程（避免改设备后仍采旧设备）
+            if let Some(p) = self.cam_previews.get(id) {
+                if p.device == *dev && p.width == *w && p.height == *h && p.fps == *fps {
+                    continue;
+                }
+            }
+            self.cam_previews.remove(id); // CamPreview::drop 置 stop 标志，旧线程自行退出
+            self.cam_previews.insert(id.clone(), CamPreview::spawn(dev, *w, *h, *fps));
         }
         // 2b. 为新屏幕采集源 spawn 后台采集（windows-capture 在后台线程运行，不阻塞 UI）。
         for (id, screen_index) in &screen_infos {
