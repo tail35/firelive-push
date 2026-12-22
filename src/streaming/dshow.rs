@@ -17,7 +17,7 @@ use windows::Win32::{
     Graphics::Gdi::BITMAPINFOHEADER,
     Media::DirectShow::{
         IBasicVideo, IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IEnumPins, IGraphBuilder,
-        IMediaControl, IPin, PIN_DIRECTION, PIN_INFO,
+        IMediaControl, IMediaFilter, IPin, PIN_DIRECTION, PIN_INFO,
     },
     System::{
         Com::{
@@ -421,6 +421,10 @@ impl DshowCapture {
             .map_err(|e| format!("Connect(grabber -> null): {}", e))?;
 
         // 5. 启动图，从 SampleGrabber 已连接的 media type 读取真实分辨率与 subtype
+        // 去掉参考时钟：NullRenderer 的 WaitForRenderTime 在无时钟/时间戳漂移时会卡住首帧后不再推进。
+        if let Ok(filter) = graph.cast::<IMediaFilter>() {
+            let _ = filter.SetSyncSource(None);
+        }
         control.Run().map_err(|e| format!("MediaControl::Run: {}", e))?;
         let (mut w, mut h) = (req_w, req_h);
         let mut subtype = GUID::zeroed();
@@ -563,14 +567,29 @@ mod capture_probe {
             Err(e) => { println!("[dshow] open failed: {}", e); return; }
         };
         println!("[dshow] opened {} resolution={:?}", dev.name, cap.resolution());
-        for _ in 0..10 {
+        let mut hashes = std::collections::HashSet::new();
+        for i in 0..10 {
             std::thread::sleep(Duration::from_millis(60));
             match cap.grab() {
-                Ok(Some(f)) => println!("[dshow] frame {}x{} bytes={}", f.width, f.height, f.data.len()),
+                Ok(Some(f)) => {
+                    let mut h = 2166136261u64;
+                    for b in f.data.iter().step_by(97) {
+                        h = (h ^ (*b as u64)).wrapping_mul(16777619);
+                    }
+                    println!("[dshow] frame#{} {}x{} bytes={} hash={:016x}", i, f.width, f.height, f.data.len(), h);
+                    hashes.insert(h);
+                }
                 Ok(None) => {}
                 Err(e) => { println!("[dshow] grab error: {}", e); break; }
             }
         }
         cap.stop();
+        // 回归保护：曾经因 FilterGraph 默认参考时钟导致 NullRenderer 卡在首帧，
+        // 10 帧内容完全相同。动态源正常时 hash 应有多个不同值。
+        assert!(
+            hashes.len() >= 3,
+            "DirectShow 帧疑似冻结在首帧：10 次采样仅 {} 种不同帧内容",
+            hashes.len()
+        );
     }
 }
