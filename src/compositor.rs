@@ -132,7 +132,7 @@ pub struct CompositorManager {
     gpu: Option<d3d11::D3d11Compositor>,
     cpu: CpuCompositor,
     kind: BackendKind,
-    /// 降级次数（device lost / 初始化失败），供 UI 角标与日志。
+    /// 降级次数（device lost / 初始化失败），供日志。
     pub fallback_count: u32,
     /// 是否因初始化失败而降级（区别于运行时 device lost）。
     pub init_fallback: bool,
@@ -152,8 +152,11 @@ impl CompositorManager {
                     return Self { gpu: Some(g), cpu: CpuCompositor, kind: BackendKind::D3d11, fallback_count: 0, init_fallback: false };
                 }
                 Err(e) => {
-                    log::warn!("[compositor] D3D11 init failed ({:?}), fallback to CPU", e);
-                    return Self { gpu: None, cpu: CpuCompositor, kind: BackendKind::Cpu, fallback_count: 1, init_fallback: true };
+                    let mgr = Self { gpu: None, cpu: CpuCompositor, kind: BackendKind::Cpu, fallback_count: 1, init_fallback: true };
+                    // 原 UI 角标「CPU合成(GPU不可用)」改为日志输出，含 D3D11 初始化失败原因
+                    log::warn!("[compositor] {}: D3D11 init failed ({:?}), fallback to CPU",
+                        mgr.status_label(), e);
+                    return mgr;
                 }
             }
         }
@@ -172,11 +175,12 @@ impl CompositorManager {
         if self.kind == BackendKind::D3d11 {
             if let Some(gpu) = self.gpu.as_mut() {
                 if gpu.compose_into(w, h, sources, out) { return true; }
-                // device lost / staging map 失败 → 自动降级 CPU
-                log::warn!("[compositor] D3D11 compose failed (device lost?), fallback to CPU permanently");
+                // device lost / staging map 失败 → 自动降级 CPU（状态改为日志输出）
                 self.gpu = None;
                 self.kind = BackendKind::Cpu;
                 self.fallback_count += 1;
+                log::warn!("[compositor] {}: D3D11 compose failed (device lost?), fallback to CPU permanently (fallback_count={})",
+                    self.status_label(), self.fallback_count);
             } else {
                 self.kind = BackendKind::Cpu;
             }
@@ -185,7 +189,7 @@ impl CompositorManager {
         self.cpu.compose_into(w, h, sources, out)
     }
 
-    /// 状态角标文案（UI 显示）。
+    /// 后端状态文案（日志显示，不在预览框 UI 显示）。
     pub fn status_label(&self) -> String {
         match self.kind {
             BackendKind::D3d11 => "GPU合成".into(),
@@ -330,5 +334,18 @@ mod manager_tests {
         let mgr = CompositorManager::new(w, h);
         let label = mgr.status_label();
         assert!(label.contains("合成"), "label={}", label);
+    }
+
+    #[test]
+    fn cpu_fallback_status_label_reports_gpu_unavailable_in_log() {
+        let mgr = CompositorManager {
+            #[cfg(target_os = "windows")]
+            gpu: None,
+            cpu: CpuCompositor,
+            kind: BackendKind::Cpu,
+            fallback_count: 1,
+            init_fallback: true,
+        };
+        assert_eq!(mgr.status_label(), "CPU合成(GPU不可用)");
     }
 }

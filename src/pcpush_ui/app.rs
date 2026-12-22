@@ -2705,7 +2705,6 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
     let active_id = app.active_source_id.clone();
     let mode = app.preview_scale_mode;
     let zoom = app.canvas_zoom;
-    let backend_label = app.compositor_manager.status_label();
     // 三层共用同一变换几何（相对蓝框左上角、屏幕像素），保证画面/标记严格对齐。
     let (gx, gy, gw, gh) = preview_geom(app, mode);
     // 三层源栈：画面内容（Image/Color/占位）/ 交互虚影标记 / 框内实色标记。
@@ -2737,19 +2736,13 @@ fn preview_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoE
                     // 层3 实色层：裁在蓝框内、无交互，框内实色盖住层2 虚影；框外层3 被裁 → 只剩虚影。
                     .child(div().absolute().inset_0().overflow_hidden()
                         .child(wrap_preview_transform(stack_solid, gx, gy, gw, gh)))
-                    // 缩放倍率角标（仅画布档）+ P3 合成后端状态（两档都显示于右下角）
+                    // 缩放倍率角标（仅画布档）；合成后端降级状态已改为写日志，不在预览框内显示
                     .when(mode == PreviewScaleMode::Canvas, |d| d.child(
                         div().absolute().bottom(px(22.0)).right(px(6.0))
                             .px(px(6.0)).py(px(2.0)).rounded_sm()
                             .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(TEXT_SECONDARY))
                             .child(format!("{}% · 中键平移", (zoom * 100.0).round() as i32))
                     ))
-                    .child(
-                        div().absolute().bottom(px(6.0)).right(px(6.0))
-                            .px(px(6.0)).py(px(2.0)).rounded_sm()
-                            .bg(rgba(0x0a0a14cc)).text_xs().text_color(rgb(TEXT_MUTED))
-                            .child(backend_label.clone())
-                    )
                     // ── 通用交互：预览框外取消选中 / 右键菜单 / 滚轮缩放 / 中键平移 / 双击还原 ──
                     // 预览框外普通左键点击（标题栏、聊天框、侧栏、按钮等）→ 取消选中。
                     // on_mouse_down_out 为 capture 阶段、只检查落点是否在预览框外，
