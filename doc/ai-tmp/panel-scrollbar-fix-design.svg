@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="440" viewBox="0 0 900 440">
+  <defs>
+    <style>
+      .t { font-family: "Microsoft YaHei", "Segoe UI", sans-serif; }
+      .h { font-size: 16px; font-weight: 600; fill: #191919; }
+      .sub { font-size: 12px; fill: #6b6b6b; }
+      .lbl { font-size: 12px; fill: #e5e5e5; }
+      .tag { font-size: 11px; font-weight: 600; }
+    </style>
+  </defs>
+  <rect width="900" height="440" rx="12" fill="#f7f7f7"/>
+  <text x="28" y="34" class="t h">firepush 面板滚动条修复：改造前 / 改造后</text>
+
+  <!-- BEFORE -->
+  <rect x="28" y="56" width="400" height="356" rx="10" fill="#ffffff" stroke="#ebebeb"/>
+  <rect x="44" y="72" width="72" height="22" rx="5" fill="#d93c2e"/>
+  <text x="54" y="87" class="t tag" fill="#ffffff">改造前</text>
+
+  <!-- source panel before -->
+  <rect x="44" y="108" width="150" height="280" rx="6" fill="#1a1a2e" stroke="#2c3e6b"/>
+  <rect x="44" y="108" width="150" height="26" rx="6" fill="#16213e"/>
+  <text x="56" y="126" class="t lbl">源</text>
+  <g fill="#1e2a4a">
+    <rect x="48" y="140" width="142" height="24" rx="3"/>
+    <rect x="48" y="168" width="142" height="24" rx="3"/>
+    <rect x="48" y="196" width="142" height="24" rx="3"/>
+    <rect x="48" y="224" width="142" height="24" rx="3"/>
+    <rect x="48" y="252" width="142" height="24" rx="3"/>
+    <rect x="48" y="280" width="142" height="24" rx="3"/>
+    <rect x="48" y="308" width="142" height="24" rx="3"/>
+  </g>
+  <g fill="#bdc3c7" font-family="Microsoft YaHei, sans-serif" font-size="11">
+    <text x="56" y="156">摄像头 #1</text><text x="56" y="184">本地图片</text>
+    <text x="56" y="212">文本水印</text><text x="56" y="240">窗口采集</text>
+    <text x="56" y="268">摄像头 #2</text><text x="56" y="296">场景源…</text>
+    <text x="56" y="324">…后面全被裁掉</text>
+  </g>
+  <line x1="44" y1="344" x2="194" y2="344" stroke="#e74c3c" stroke-width="2" stroke-dasharray="4 3"/>
+  <rect x="44" y="346" width="150" height="42" rx="4" fill="#16203a"/>
+  <text x="56" y="372" class="t lbl">＋  ↑  ↓  ✕  底部栏</text>
+  <text x="44" y="402" class="t sub">overflow_hidden：无滚动容器，滚轮无效</text>
+
+  <!-- mixer before -->
+  <rect x="212" y="108" width="192" height="280" rx="6" fill="#1a1a2e" stroke="#2c3e6b"/>
+  <rect x="212" y="108" width="192" height="26" rx="6" fill="#16213e"/>
+  <text x="224" y="126" class="t lbl">混音器</text>
+  <g fill="#16213e" stroke="#2c3e6b" stroke-width="1">
+    <rect x="218" y="140" width="180" height="46" rx="4"/>
+    <rect x="218" y="192" width="180" height="46" rx="4"/>
+    <rect x="218" y="244" width="180" height="46" rx="4"/>
+    <rect x="218" y="296" width="180" height="46" rx="4"/>
+  </g>
+  <g fill="#ecf0f1" font-family="Microsoft YaHei, sans-serif" font-size="11">
+    <text x="226" y="157">麦克风</text><text x="226" y="209">系统声音</text>
+    <text x="226" y="261">摄像头 #1</text><text x="226" y="313">更多通道 ↓</text>
+  </g>
+  <rect x="386" y="140" width="6" height="38" rx="3" fill="#e74c3c" opacity="0.9"/>
+  <text x="212" y="402" class="t sub">Scrolling 模式：静止后自动淡出</text>
+  <text x="212" y="418" class="t sub">用户不知道还能往下滚</text>
+
+  <!-- AFTER -->
+  <rect x="456" y="56" width="416" height="356" rx="10" fill="#ffffff" stroke="#ebebeb"/>
+  <rect x="472" y="72" width="72" height="22" rx="5" fill="#1e9e55"/>
+  <text x="482" y="87" class="t tag" fill="#ffffff">改造后</text>
+
+  <!-- source panel after -->
+  <rect x="472" y="108" width="176" height="280" rx="6" fill="#1a1a2e" stroke="#2c3e6b"/>
+  <rect x="472" y="108" width="176" height="26" rx="6" fill="#16213e"/>
+  <text x="484" y="126" class="t lbl">源</text>
+  <g fill="#1e2a4a">
+    <rect x="476" y="140" width="168" height="24" rx="3"/>
+    <rect x="476" y="168" width="168" height="24" rx="3"/>
+    <rect x="476" y="196" width="168" height="24" rx="3"/>
+    <rect x="476" y="224" width="168" height="24" rx="3"/>
+    <rect x="476" y="252" width="168" height="24" rx="3"/>
+    <rect x="476" y="280" width="168" height="24" rx="3"/>
+    <rect x="476" y="308" width="168" height="24" rx="3"/>
+  </g>
+  <g fill="#bdc3c7" font-family="Microsoft YaHei, sans-serif" font-size="11">
+    <text x="484" y="156">摄像头 #1</text><text x="484" y="184">本地图片</text>
+    <text x="484" y="212">文本水印</text><text x="484" y="240">窗口采集</text>
+    <text x="484" y="268">摄像头 #2</text><text x="484" y="296">场景源…</text>
+    <text x="484" y="324">滚动可达 ↓</text>
+  </g>
+  <!-- visible 6px thumb on source -->
+  <rect x="638" y="140" width="6" height="96" rx="3" fill="#bdc3c7" opacity="0.55"/>
+  <rect x="472" y="346" width="176" height="42" rx="4" fill="#16203a"/>
+  <text x="484" y="372" class="t lbl">＋  ↑  ↓  ✕  底部栏固定</text>
+  <text x="472" y="402" class="t sub">overflow_y_scrollbar() + min-h:0</text>
+
+  <!-- mixer after -->
+  <rect x="664" y="108" width="184" height="280" rx="6" fill="#1a1a2e" stroke="#2c3e6b"/>
+  <rect x="664" y="108" width="184" height="26" rx="6" fill="#16213e"/>
+  <text x="676" y="126" class="t lbl">混音器</text>
+  <g fill="#16213e" stroke="#2c3e6b" stroke-width="1">
+    <rect x="670" y="140" width="172" height="46" rx="4"/>
+    <rect x="670" y="192" width="172" height="46" rx="4"/>
+    <rect x="670" y="244" width="172" height="46" rx="4"/>
+    <rect x="670" y="296" width="172" height="46" rx="4"/>
+  </g>
+  <g fill="#ecf0f1" font-family="Microsoft YaHei, sans-serif" font-size="11">
+    <text x="678" y="157">麦克风</text><text x="678" y="209">系统声音</text>
+    <text x="678" y="261">摄像头 #1</text><text x="678" y="313">更多通道 ↓</text>
+  </g>
+  <rect x="838" y="140" width="6" height="120" rx="3" fill="#bdc3c7" opacity="0.55"/>
+  <text x="664" y="402" class="t sub">Always：溢出时常驻 6px / hover 8px</text>
+  <text x="664" y="418" class="t sub">深浅色随主题令牌自动适配</text>
+
+  <text x="28" y="432" class="t sub">规则：仅当内容高度 &gt; 视口高度时显示滚动条；未溢出不出现，不挤压列表项，底部操作栏始终固定。</text>
+</svg>

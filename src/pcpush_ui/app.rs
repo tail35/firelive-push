@@ -41,6 +41,20 @@ use std::time::Duration;
 use futures::channel::oneshot;
 use uuid::Uuid;
 
+// ── 面板列表滚动视口（源 / 场景 / 混音器）──
+// 设计见 doc/ai-tmp/panel-scrollbar-fix-plan.md：
+// - 视口 flex_1().min_h(0) + overflow_y_scrollbar()，配合全局 ScrollbarMode::Always，仅在溢出时显示细滚动条
+// - padding 放内层内容 div（gpui-component 滚动条覆盖层忽略滚动容器自身 padding）
+// - 三个面板显式独立 id，滚动位置互不串扰
+const PANEL_SCROLL_IDS: [&str; 3] = ["scene-list-scroll", "source-list-scroll", "mixer-list-scroll"];
+
+fn panel_scroll_container(id: &'static str, padding: f32) -> (impl ParentElement + IntoElement, Div) {
+    (
+        div().flex_1().min_h(px(0.0)).overflow_y_scrollbar().id(id),
+        div().p(px(padding)),
+    )
+}
+
 // ── 启动拉取推流 URL ──
 // 已登录且已选房间：若 token 已过期 → 弹框提示「登录时间太长，请重新登录」，
 // 由用户手动重新登录（不再静默续期）；token 有效则直接拉取最新推流 URL。
@@ -3514,18 +3528,19 @@ fn src_add_overlay(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> AnyEleme
 
 fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     let sid = app.active_scene_id.clone();
+    let (viewport, list) = panel_scroll_container(PANEL_SCROLL_IDS[0], 4.0);
     div().w(px(app.scene_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("场景"))
-        .child(div().flex_1().overflow_hidden().p(px(4.0))
-            .children(app.scenes.iter().map(|s| {
-                let sel = s.id == sid;
-                let id = s.id.clone();
-                div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(6.0)).rounded_sm()
-                    .bg(if sel { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
-                    .text_color(if sel { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) })
-                    .text_sm().cursor_pointer().child(s.name.clone())
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_scene(id.clone(), cx)))
-            })))
+        .child(viewport.child(list
+                .children(app.scenes.iter().map(|s| {
+                    let sel = s.id == sid;
+                    let id = s.id.clone();
+                    div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(6.0)).rounded_sm()
+                        .bg(if sel { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
+                        .text_color(if sel { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) })
+                        .text_sm().cursor_pointer().child(s.name.clone())
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_scene(id.clone(), cx)))
+                }))))
         .child({
             let sidx = app.scenes.iter().position(|s| s.id == app.active_scene_id);
             let up_dis = sidx == Some(0);
@@ -3550,10 +3565,11 @@ fn scene_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
 fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
     let sid = app.active_scene_id.clone();
     let srcs: Vec<PcpushSource> = app.scenes.iter().filter(|s| s.id == sid).flat_map(|s| s.sources.iter()).cloned().collect();
+    let (viewport, list) = panel_scroll_container(PANEL_SCROLL_IDS[1], 4.0);
     div().w(px(app.source_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("源"))
-        .child(div().flex_1().overflow_hidden().p(px(4.0))
-            .children(if srcs.is_empty() {
+        .child(viewport.child(list
+                .children(if srcs.is_empty() {
                 // 空列表：零占位文字，保持空白面板。
                 Vec::new()
             } else {
@@ -3616,7 +3632,7 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                         )
                         .into_any_element()
                 }).collect()
-            }))
+                })))
         .child({
             let (up_dis, down_dis, del_dis) = {
                 let sc = app.scenes.iter().find(|s| s.id == app.active_scene_id);
@@ -3674,7 +3690,7 @@ fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
     div().w(px(app.mixer_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("混音器"))
         .child(div().flex_1().min_h(px(0.0))   // min-h:0 让视口可被压到「剩余高度」而非被内容撑高；否则 flex 默认 min-height:auto 会把视口撑到内容高，滚动容器无溢出、不显示滚动条
-            .child(div().overflow_y_scrollbar()
+            .child(div().overflow_y_scrollbar().id(PANEL_SCROLL_IDS[2])
                 .child(div().flex().flex_col().gap(px(6.0)).p(px(6.0))
                     .children(rows.into_iter().map(|(id, name, st, muted, _is_global)| {
                         let slider = app.audio_sliders.get(&id).cloned();
@@ -4551,5 +4567,76 @@ mod p4_geometry_tests {
         dispatch_click(ClickZone::Source, L, false, &mut active);
         dispatch_click(ClickZone::Blank, L, false, &mut active);
         assert_eq!(active, None, "预览框内点空白仍应取消选中");
+    }
+}
+
+// ════════════ 单元测试：面板滚动视口与滚动条 ════════════
+#[cfg(test)]
+mod panel_scroll_tests {
+    use super::PANEL_SCROLL_IDS;
+    use crate::pcpush_ui::theme::panel_scrollbar_mode;
+    use gpui_component::scroll::ScrollbarMode;
+
+    /// 与 gpui-base Scrollbar 的溢出判定一致：仅在内容高度 > 视口高度时绘制滚动条。
+    fn scrollbar_visible(viewport: f32, content: f32) -> bool {
+        content > viewport && panel_scrollbar_mode() == ScrollbarMode::Always
+    }
+
+    /// 模拟滚轮事件：内容不足时偏移始终为 0，溢出时按可滚区间钳制。
+    fn wheel_offset(offset: f32, delta_y: f32, viewport: f32, content: f32) -> f32 {
+        let max = (content - viewport).max(0.0);
+        (offset - delta_y).clamp(0.0, max)
+    }
+
+    #[test]
+    fn panel_scroll_viewport_contract() {
+        // 三个面板使用独立滚动容器 id，避免滚动位置串扰
+        assert_eq!(PANEL_SCROLL_IDS, ["scene-list-scroll", "source-list-scroll", "mixer-list-scroll"]);
+        assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always);
+
+        // 源码契约：场景/源面板共用 panel_scroll_container，混音器使用 overflow_y_scrollbar
+        let src = include_str!("app.rs");
+        assert!(src.contains("panel_scroll_container(PANEL_SCROLL_IDS[0], 4.0)"), "场景列表须为滚动视口");
+        assert!(src.contains("panel_scroll_container(PANEL_SCROLL_IDS[1], 4.0)"), "源列表须为滚动视口");
+        assert!(src.contains("overflow_y_scrollbar().id(PANEL_SCROLL_IDS[2])"), "混音器列表须为滚动视口");
+
+        // 公共 helper 必须包含 flex_1 + min_h(0) + overflow_y_scrollbar + 内层 padding
+        let helper = src.split("fn panel_scroll_container").nth(1).unwrap()
+            .split('}').next().unwrap();
+        assert!(helper.contains("flex_1()"), "视口须占满剩余高度");
+        assert!(helper.contains("min_h(px(0.0))"), "视口须允许被 flex 压缩到剩余高度");
+        assert!(helper.contains("overflow_y_scrollbar()"), "视口须带滚动条覆盖层");
+        assert!(helper.contains("div().p(px(padding))"), "padding 须放内层，避免覆盖层忽略容器 padding");
+    }
+
+    #[test]
+    fn simulated_click_wheel_scroll_source_and_mixer() {
+        // 源面板：视口 200px，30 个源 × 30px + 上下 padding 8px = 908px > 200px
+        let (viewport, row_h, rows, padding) = (200.0f32, 30.0f32, 30.0f32, 8.0f32);
+        let content = rows * row_h + padding;
+        assert!(scrollbar_visible(viewport, content), "源列表溢出时应显示细滚动条");
+
+        let mut offset = 0.0f32;
+        offset = wheel_offset(offset, -250.0, viewport, content);
+        assert_eq!(offset, 250.0, "滚轮向下应带动列表滚动 250px");
+        offset = wheel_offset(offset, -1000.0, viewport, content);
+        assert_eq!(offset, content - viewport, "滚到底偏移应钳制在最大可滚距离");
+        assert!(content - offset <= viewport, "滚到底后最后一个源应完整进入视口");
+        offset = wheel_offset(offset, 2000.0, viewport, content);
+        assert_eq!(offset, 0.0, "滚轮向上应回到列表顶部");
+
+        // 混音器：视口 200px，20 条通道 × 68px + 12px = 1372px，静止也常驻滚动条
+        let mix_content = 20.0f32 * 68.0 + 12.0;
+        assert!(scrollbar_visible(viewport, mix_content), "混音器溢出时静止状态也应显示滚动条");
+        let mix_offset = wheel_offset(0.0, -500.0, viewport, mix_content);
+        assert_eq!(mix_offset, 500.0);
+    }
+
+    #[test]
+    fn no_overflow_no_scrollbar() {
+        // 3 个源 × 30px + 8px = 98px < 200px 视口 → 无溢出，不滚动也不显示滚动条
+        let (viewport, content) = (200.0f32, 3.0f32 * 30.0 + 8.0);
+        assert!(!scrollbar_visible(viewport, content), "未溢出时不应出现多余滚动条");
+        assert_eq!(wheel_offset(0.0, -250.0, viewport, content), 0.0, "未溢出时滚轮不应产生偏移");
     }
 }

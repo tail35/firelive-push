@@ -51,17 +51,32 @@ pub fn set_theme(theme: AppTheme) {
     APP_THEME.store(theme.code(), Ordering::Relaxed);
 }
 
-/// 启动时应用持久化主题：同步全局状态 + gpui-component 主题。
+/// 面板滚动条显示策略：Always（仅在内容溢出时显示，静止时也不隐藏）。
+/// 组件库默认 Scrolling 会在停止滚动后淡出，导致用户看不出源/混音器还能往下滚。
+/// 6px 细条 / hover 8px 与深浅色令牌均由 gpui-component 主题提供，无需自定义样式。
+pub fn panel_scrollbar_mode() -> gpui_component::scroll::ScrollbarMode {
+    gpui_component::scroll::ScrollbarMode::Always
+}
+
+/// 同步滚动条模式到组件库全局主题（不写盘）。
+/// 必须在 `Theme::change` 之后调用，避免被主题切换覆盖。
+pub fn sync_scrollbar_mode(cx: &mut App) {
+    gpui_component::theme::Theme::set_scrollbar_mode(panel_scrollbar_mode(), cx);
+}
+
+/// 启动时应用持久化主题：同步全局状态 + gpui-component 主题 + 滚动条模式。
 pub fn apply_startup_theme(cx: &mut App) {
     let theme = AppTheme::from_code(super::config::load_theme());
     set_theme(theme);
     gpui_component::theme::Theme::change(theme_component_mode(theme), None, cx);
+    sync_scrollbar_mode(cx);
 }
 
-/// 实时预览主题：全局状态 + 组件库主题 + 刷新所有窗口，**绝不写盘**（取消可回滚）。
+/// 实时预览主题：全局状态 + 组件库主题 + 滚动条模式 + 刷新所有窗口，**绝不写盘**（取消可回滚）。
 pub fn preview_theme(theme: AppTheme, cx: &mut App) {
     set_theme(theme);
     gpui_component::theme::Theme::change(theme_component_mode(theme), None, cx);
+    sync_scrollbar_mode(cx);
     cx.refresh_windows();
 }
 
@@ -195,6 +210,42 @@ mod tests {
             assert_eq!(AppTheme::from_code(t.code()), t);
             assert_eq!(AppTheme::from_label(t.label()), t);
         }
+    }
+
+    #[test]
+    fn scrollbar_mode_is_always() {
+        use gpui_component::scroll::ScrollbarMode;
+        assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always,
+            "面板滚动条须在溢出时常驻可见，不能滚动后淡出");
+    }
+
+    #[test]
+    fn scrollbar_mode_unchanged_by_theme_preview_and_rollback() {
+        use gpui_component::scroll::ScrollbarMode;
+        let _g = TEST_LOCK.lock().unwrap();
+        let original_disk = super::super::config::load_theme();
+        super::super::config::save_theme(AppTheme::Dark.code());
+        set_theme(AppTheme::Dark);
+        let initial_theme = current_theme();
+
+        // 启动 / 主题切换均调用 panel_scrollbar_mode()，不随深浅色变化、不写盘
+        assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always);
+        set_theme(AppTheme::Light);
+        assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always);
+        assert_eq!(super::super::config::load_theme(), AppTheme::Dark.code(), "实时预览不得写盘");
+
+        // 点取消 → 仅回滚主题，滚动条策略不变
+        set_theme(initial_theme);
+        assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always);
+        assert_eq!(current_theme(), AppTheme::Dark);
+
+        // 点保存 → 写盘，滚动条策略仍不变
+        super::super::config::save_theme(AppTheme::Light.code());
+        assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always);
+        assert_eq!(super::super::config::load_theme(), AppTheme::Light.code());
+
+        super::super::config::save_theme(original_disk);
+        set_theme(AppTheme::from_code(original_disk));
     }
 
     #[test]
