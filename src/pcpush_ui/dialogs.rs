@@ -535,7 +535,7 @@ impl Render for LoginWindow {
                             .child(
                                 div().on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _w, cx| {
                                     if !v.history.is_empty() {
-                                        v.account_menu = Some(CtxMenuState { source_id: String::new(), x: e.position.x.as_f32(), y: e.position.y.as_f32() });
+                                        v.account_menu = Some(CtxMenuState { source_id: String::new(), x: e.position.x.as_f32(), y: e.position.y.as_f32(), retired: false });
                                         cx.notify();
                                     }
                                 }))

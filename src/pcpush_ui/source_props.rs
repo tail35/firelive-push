@@ -2,16 +2,16 @@
 use gpui::*;
 use crate::pcpush_ui::theme::{rgb, rgba};
 use gpui::prelude::FluentBuilder as _;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::select::*;
 use gpui_component::IndexPath;
 use crate::pcpush_ui::app::PcpushApp;
 use crate::pcpush_ui::app::{ACCENT, TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, BG_PRIMARY, BG_SECONDARY, BG_DANGER};
-use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, Transform as SrcTransform, VideoProps};
+use crate::pcpush_ui::types::{CameraControlValue, CameraProps, ImageProps, ScreenProps, SourceType, TextProps, Transform as SrcTransform, VideoProps, WindowProps};
 use crate::pcpush_ui::dialogs::dialog_bounds;
-use crate::streaming::capture::{list_cameras, list_microphones, list_monitors, normalize_camera_key, MonitorInfo, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
+use crate::streaming::capture::{list_cameras, list_capture_windows, list_microphones, list_monitors, normalize_camera_key, MonitorInfo, WindowInfo, CameraCapture, CameraInfo, CameraPropertyInfo, AudioDeviceInfo};
 use serde_json::Value;
 
 /// 打开源属性对话框（独立 GPUI 窗口），仿 open_settings_window + cx.defer 规避借用冲突。
@@ -44,6 +44,9 @@ struct SourcePropsWindow {
     main_app: WeakEntity<PcpushApp>,
     source_id: String,
     source_type: SourceType,
+    /// 源当前画布宽高：非摄像头源保存属性时保持原尺寸，不被摄像头分辨率覆盖
+    orig_w: u32,
+    orig_h: u32,
     name_ent: Entity<InputState>,
     x_ent: Entity<InputState>,
     y_ent: Entity<InputState>,
@@ -85,6 +88,16 @@ struct SourcePropsWindow {
     region_h_ent: Entity<InputState>,
     capture_cursor: bool,
     screen_fps_sel: Entity<SelectState<Vec<String>>>,
+    // 文本源
+    text_ent: Entity<TextareaState>,
+    font_size_ent: Entity<InputState>,
+    text_color_ent: Entity<InputState>,
+    text_bg_ent: Entity<InputState>,
+    text_bold: bool,
+    text_align_sel: Entity<SelectState<Vec<String>>>,
+    // 窗口采集源
+    windows: Vec<WindowInfo>,
+    win_sel: Entity<SelectState<Vec<String>>>,
 }
 
 impl SourcePropsWindow {
@@ -107,6 +120,12 @@ impl SourcePropsWindow {
         let screen_props: ScreenProps = if stype == SourceType::Screen {
             serde_json::from_value(config.clone()).unwrap_or_default()
         } else { ScreenProps::default() };
+        let text_props: TextProps = if stype == SourceType::Text {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        } else { TextProps::default() };
+        let window_props: WindowProps = if stype == SourceType::Window {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        } else { WindowProps::default() };
 
         let cameras = match list_cameras() {
             Ok(list) => list,
@@ -173,9 +192,11 @@ impl SourcePropsWindow {
         let cr_sel = cx.new(|cx| SelectState::new(
             vec!["partial".into(), "full".into()], Some(IndexPath::default()), window, cx,
         ));
+        let fit_idx = ["fit", "fill", "stretch", "original"]
+            .iter().position(|f| *f == image_props.fit).unwrap_or(0);
         let fit_sel = cx.new(|cx| SelectState::new(
             vec!["fit".into(), "fill".into(), "stretch".into(), "original".into()],
-            Some(IndexPath::default()), window, cx,
+            Some(IndexPath::new(fit_idx)), window, cx,
         ));
         let blend_sel = cx.new(|cx| SelectState::new(
             vec!["normal".into(), "overlay".into(), "screen".into()],
@@ -208,11 +229,39 @@ impl SourcePropsWindow {
             window, cx,
         ));
 
+        let text_ent = cx.new(|cx| TextareaState::new(window, cx).placeholder("输入文本，支持换行"));
+        text_ent.update(cx, |st, c| { st.set_value(text_props.text.clone(), window, c); });
+        let font_size_ent = Self::new_input(window, cx, "40", &text_props.font_size.to_string());
+        let text_color_ent = Self::new_input(window, cx, "#FFFFFF", &text_props.color);
+        let text_bg_ent = Self::new_input(window, cx, "#00000000", &text_props.bg_color);
+        let align_idx = ["left", "center", "right"].iter().position(|a| *a == text_props.align).unwrap_or(1);
+        let text_align_sel = cx.new(|cx| SelectState::new(
+            vec!["left".into(), "center".into(), "right".into()],
+            Some(IndexPath::new(align_idx)), window, cx,
+        ));
+
+        // 枚举可见顶层窗口（过滤 firepush 自身），默认选中已保存的窗口标题
+        let windows = list_capture_windows().unwrap_or_else(|e| {
+            log::warn!("[source_props] 窗口枚举失败: {}", e);
+            Vec::new()
+        });
+        let win_idx = windows.iter().position(|w| w.title == window_props.title).unwrap_or(0);
+        let win_sel = cx.new(|cx| SelectState::new(
+            windows.iter().map(|w| format!("{} ({})", w.title, w.process_name)).collect::<Vec<_>>(),
+            Some(IndexPath::new(win_idx)), window, cx,
+        ));
+
+        let (flip_h, flip_v) = match stype {
+            SourceType::Image => (image_props.flip_h, image_props.flip_v),
+            SourceType::Screen => (screen_props.flip_h, screen_props.flip_v),
+            _ => (camera_props.flip_h, camera_props.flip_v),
+        };
+
         Self {
-            main_app, source_id, source_type: stype,
+            main_app, source_id, source_type: stype, orig_w: src_w, orig_h: src_h,
             name_ent, x_ent, y_ent, scale_ent, rotate_ent, opacity_ent,
             cameras, mics, device_sel, res_sel, fps_sel, fmt_sel,
-            flip_h: camera_props.flip_h, flip_v: camera_props.flip_v,
+            flip_h, flip_v,
             deinterlace: camera_props.deinterlace, cr_sel,
             capture_mic: camera_props.capture_mic, volume_ent,
             controls_meta, control_ents,
@@ -220,6 +269,9 @@ impl SourcePropsWindow {
             fit_sel, radius_ent, border_w_ent, border_color_ent, blend_sel,
             capture_mode_sel, monitors, screen_sel, region_x_ent, region_y_ent, region_w_ent, region_h_ent,
             capture_cursor: screen_props.capture_cursor, screen_fps_sel,
+            text_ent, font_size_ent, text_color_ent, text_bg_ent,
+            text_bold: text_props.bold, text_align_sel,
+            windows, win_sel,
         }
     }
 
@@ -278,6 +330,15 @@ impl SourcePropsWindow {
         let screen_index = self.monitors.iter().find(|m| m.label == screen_label)
             .map(|m| m.index)
             .unwrap_or(0);
+        let text_content = self.text_ent.read(cx).value().to_string();
+        let font_size = Self::read_u32(&self.font_size_ent, cx, 48);
+        let text_color = self.text_color_ent.read(cx).value().to_string();
+        let text_bg = self.text_bg_ent.read(cx).value().to_string();
+        let text_align = self.text_align_sel.read(cx).selected_value().cloned().unwrap_or_else(|| "center".into());
+        let win_label = self.win_sel.read(cx).selected_value().cloned().unwrap_or_default();
+        let win_title = self.windows.iter().find(|w| format!("{} ({})", w.title, w.process_name) == win_label)
+            .map(|w| w.title.clone())
+            .unwrap_or_default();
 
         let controls: Vec<CameraControlValue> = self.controls_meta.iter().zip(self.control_ents.iter())
             .map(|(m, e)| CameraControlValue { name: m.name.clone(), value: Self::read_f64(e, cx, m.value) })
@@ -313,12 +374,32 @@ impl SourcePropsWindow {
                 let p = VideoProps { path: video_path, loop_play: self.video_loop };
                 serde_json::to_value(p).unwrap_or(Value::Null)
             }
+            SourceType::Text => {
+                let p = TextProps {
+                    text: text_content, font_family: "Microsoft YaHei".into(), font_size,
+                    color: text_color, bg_color: text_bg, bold: self.text_bold,
+                    align: text_align, transform,
+                };
+                serde_json::to_value(p).unwrap_or(Value::Null)
+            }
+            SourceType::Window => {
+                let p = WindowProps {
+                    title: win_title, capture_cursor: self.capture_cursor, fps: screen_fps,
+                };
+                serde_json::to_value(p).unwrap_or(Value::Null)
+            }
             _ => Value::Null,
         };
 
+        // 只有摄像头源改宽高走分辨率下拉；其它源保持画布原尺寸（避免保存属性被重置成 640×480）
+        let (out_w, out_h) = if self.source_type == SourceType::Camera {
+            (width, height)
+        } else {
+            (self.orig_w, self.orig_h)
+        };
         if let Some(app) = self.main_app.upgrade() {
             let sid = self.source_id.clone();
-            app.update(cx, |a, _cx| { a.update_source(&sid, name.clone(), config.clone(), x, y, width, height); });
+            app.update(cx, |a, _cx| { a.update_source(&sid, name.clone(), config.clone(), x, y, out_w, out_h); });
         }
         cx.notify();
     }
@@ -360,7 +441,9 @@ impl Render for SourcePropsWindow {
             SourceType::Image => "本地图片".to_string(),
             SourceType::Screen => "屏幕采集".to_string(),
             SourceType::Video => "本地视频".to_string(),
-            other => format!("{:?}", other),
+            SourceType::Text => "文本".to_string(),
+            SourceType::Window => "窗口采集".to_string(),
+            other => format!("{}（已下线）", format!("{:?}", other)),
         };
         let name_disp = self.name_ent.read(cx).value().to_string();
 
@@ -375,6 +458,8 @@ impl Render for SourcePropsWindow {
                     .when(self.source_type == SourceType::Image, |w| w.children(image_sections(self, cx)))
                     .when(self.source_type == SourceType::Screen, |w| w.children(screen_sections(self, cx)))
                     .when(self.source_type == SourceType::Video, |w| w.children(video_sections(self, cx)))
+                    .when(self.source_type == SourceType::Text, |w| w.children(text_sections(self, cx)))
+                    .when(self.source_type == SourceType::Window, |w| w.children(window_sections(self, cx)))
             )
             .child(
                 div().flex().items_center().justify_end().gap(px(8.0)).px(px(16.0)).py(px(10.0)).border_t_1().border_color(rgb(BORDER))
@@ -490,19 +575,73 @@ fn image_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) 
         .child(sec_title("适配方式"))
         .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("适配")).child(Select::new(&win.fit_sel)))
         .into_any_element());
-    // 外观
+    // 翻转（圆角 / 边框 / 混合模式暂未进入合成管线，不在属性面板提供虚假开关）
     v.push(div().flex().flex_col().gap(px(4.0))
-        .child(sec_title("外观"))
-        .child(div().flex().flex_row().gap(px(12.0))
-            .child(field("圆角 px", &win.radius_ent))
-            .child(field("边框宽 px", &win.border_w_ent)))
-        .child(field("边框颜色", &win.border_color_ent))
-        .child(div().flex_1().flex().flex_col().gap(px(4.0)).child(opt_label("混合模式")).child(Select::new(&win.blend_sel)))
+        .child(sec_title("翻转"))
         .child(div().flex().gap(px(16.0)).pt(px(4.0))
             .child(check_row("水平翻转", win.flip_h, cx, |v| v.flip_h = !v.flip_h))
             .child(check_row("垂直翻转", win.flip_v, cx, |v| v.flip_v = !v.flip_v)))
         .into_any_element());
     v
+}
+
+// ── 文本源分组（价格牌 / 优惠贴片 / 课程标题） ──
+fn text_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> Vec<AnyElement> {
+    vec![
+        div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("文本内容"))
+            .child(div().h(px(84.0)).overflow_hidden().child(Textarea::new(&win.text_ent)))
+            .into_any_element(),
+        div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("字体与配色"))
+            .child(field("字号 px", &win.font_size_ent))
+            .child(div().flex().flex_row().gap(px(12.0))
+                .child(field("文字颜色 #RRGGBB", &win.text_color_ent))
+                .child(field("背景颜色 #RRGGBBAA", &win.text_bg_ent)))
+            .child(div().flex().flex_row().gap(px(12.0)).items_center()
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(opt_label("对齐")).child(Select::new(&win.text_align_sel)))
+                .child(check_row("加粗", win.text_bold, cx, |v| v.text_bold = !v.text_bold)))
+            .into_any_element(),
+        div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("画面与变换"))
+            .child(div().flex().flex_row().gap(px(12.0))
+                .child(field("位置 X", &win.x_ent))
+                .child(field("位置 Y", &win.y_ent)))
+            .child(div().flex().flex_row().gap(px(12.0))
+                .child(field("缩放 %", &win.scale_ent))
+                .child(field("旋转 °", &win.rotate_ent)))
+            .child(field("不透明度 %", &win.opacity_ent))
+            .into_any_element(),
+    ]
+}
+
+// ── 窗口采集分组 ──
+fn window_sections(win: &SourcePropsWindow, cx: &mut Context<SourcePropsWindow>) -> Vec<AnyElement> {
+    vec![
+        div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("窗口"))
+            .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                .child(opt_label("采集窗口（已过滤本程序自身）"))
+                .child(Select::new(&win.win_sel)))
+            .into_any_element(),
+        div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("捕获与帧率"))
+            .child(check_row("包含鼠标光标", win.capture_cursor, cx, |v| v.capture_cursor = !v.capture_cursor))
+            .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                .child(opt_label("帧率")).child(Select::new(&win.screen_fps_sel)))
+            .into_any_element(),
+        div().flex().flex_col().gap(px(4.0))
+            .child(sec_title("画面与变换"))
+            .child(div().flex().flex_row().gap(px(12.0))
+                .child(field("位置 X", &win.x_ent))
+                .child(field("位置 Y", &win.y_ent)))
+            .child(div().flex().flex_row().gap(px(12.0))
+                .child(field("缩放 %", &win.scale_ent))
+                .child(field("旋转 °", &win.rotate_ent)))
+            .child(field("不透明度 %", &win.opacity_ent))
+            .into_any_element(),
+    ]
 }
 
 // ── 屏幕采集分组 ──

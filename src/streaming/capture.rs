@@ -585,6 +585,7 @@ pub mod screen_impl {
         frame::Frame,
         graphics_capture_api::InternalCaptureControl,
         monitor::Monitor,
+        window::Window,
         settings::{
             ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
             MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
@@ -814,7 +815,62 @@ pub mod screen_impl {
             self.stop.store(true, Ordering::Relaxed);
         }
     }
+
+    /// 枚举可见顶层窗口，过滤无标题窗口与 firepush 自身（避免递归反馈画面）。
+    pub fn list_capture_windows() -> Result<Vec<super::WindowInfo>, String> {
+        let windows = Window::enumerate().map_err(|e| format!("枚举窗口失败: {}", e))?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for w in windows {
+            let title = w.title().unwrap_or_default();
+            if title.trim().is_empty() { continue; }
+            let process_name = w.process_name().unwrap_or_default();
+            if process_name.to_lowercase().contains("firepush") { continue; }
+            if !seen.insert(title.clone()) { continue; }
+            out.push(super::WindowInfo { title, process_name });
+        }
+        Ok(out)
+    }
+
+    impl ScreenCapture {
+        /// 按窗口标题采集单个顶层窗口（复用屏幕采集的 WGC Handler 与节流机制）。
+        pub fn for_window(
+            title: &str,
+            fps: u32,
+            min_interval_ms: Option<Arc<AtomicU64>>,
+        ) -> Result<Self, StreamingError> {
+            let window = Window::from_name(title).map_err(|e| {
+                StreamingError::Capture(format!("查找窗口 '{}' 失败: {}", title, e))
+            })?;
+            let real_w = window.width().unwrap_or(1280).max(1) as u32;
+            let real_h = window.height().unwrap_or(720).max(1) as u32;
+            let (tx, rx) = flume::bounded::<VideoFrame>(8);
+            let stop = Arc::new(AtomicBool::new(false));
+            let min_interval_ms = min_interval_ms.unwrap_or_else(|| {
+                Arc::new(AtomicU64::new(if fps == 0 { 0 } else { 1000 / fps.max(1) as u64 }))
+            });
+            let settings = Settings::new(
+                window,
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                ScreenFlags { tx, stop: stop.clone(), min_interval_ms: min_interval_ms.clone() },
+            );
+            let t = title.to_string();
+            let thread = std::thread::spawn(move || match Handler::start(settings) {
+                Ok(()) => log::info!("[WindowCapture] Stopped: {}", t),
+                Err(e) => log::error!("[WindowCapture] failed ({}): {:?}", t, e),
+            });
+            log::info!("[WindowCapture] started: '{}' {}x{}", title, real_w, real_h);
+            Ok(Self { frame_recv: rx, width: real_w, height: real_h, stop, min_interval_ms, _thread: Some(thread) })
+        }
+    }
 }
+
+pub use screen_impl::list_capture_windows;
 
 #[cfg(not(target_os = "windows"))]
 pub mod screen_impl {
@@ -830,6 +886,18 @@ pub mod screen_impl {
         fn resolution(&self) -> (u32, u32) { (0, 0) }
         fn stop(&mut self) {}
     }
+}
+
+/// 可采集的顶层窗口信息（用于窗口采集属性对话框）。
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    pub title: String,
+    pub process_name: String,
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_capture_windows() -> Result<Vec<WindowInfo>, String> {
+    Ok(Vec::new())
 }
 
 pub use screen_impl::ScreenCapture;
@@ -1080,6 +1148,9 @@ mod tests {
     /// 数据链路：枚举 → 选中 DS 设备 → 保存配置 → 预览轮询解析 key → 分派采集。
     #[test]
     fn simulated_click_select_virtual_camera() {
+        #[cfg(target_os = "windows")]
+        let _guard = super::super::dshow::DS_DEVICE_TEST_LOCK
+            .lock().unwrap_or_else(|e| e.into_inner());
         let cameras = list_cameras().expect("list_cameras should not fail");
         let ds = cameras
             .iter()

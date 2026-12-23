@@ -22,6 +22,8 @@ use crate::pcpush_ui::audio_meter::AudioMeterView;
 use crate::pcpush_ui::preview_view::PreviewCanvasView;
 use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImageRgba};
 use crate::streaming::capture::{normalize_camera_key, CameraCapture, ScreenCapture};
+use crate::streaming::image_source::{decode_image_to_bgra, placeholder_frame};
+use crate::streaming::text_source::render_text_to_bgra;
 use crate::streaming::traits::VideoSourceTrait;
 use crate::streaming::VideoFrame;
 use crate::streaming::LiveCanvas;
@@ -256,6 +258,8 @@ impl CamPreview {
 pub(crate) const MS_PER_SEC: u64 = 1000;
 
 struct ScreenPreview {
+    /// 采集目标签名（屏幕索引或窗口标题；变化时重建采集线程）
+    key: String,
     latest: Arc<Mutex<Option<Arc<VideoFrame>>>>,
     updated: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -272,6 +276,7 @@ impl Drop for ScreenPreview {
 
 impl ScreenPreview {
     fn spawn(source_id: &str, screen_index: usize) -> ScreenPreview {
+        let key = format!("monitor:{}", screen_index);
         let latest: Arc<Mutex<Option<Arc<VideoFrame>>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let latest_c = latest.clone();
@@ -314,7 +319,47 @@ impl ScreenPreview {
                 log::info!("[ScreenPreview] capture thread exiting (sid={})", sid);
             })
             .ok();
-        ScreenPreview { latest, updated, stop, cap_interval_ms, _thread: thread }
+        ScreenPreview { key, latest, updated, stop, cap_interval_ms, _thread: thread }
+    }
+
+    /// 按窗口标题采集单个顶层窗口（与 ScreenPreview 共享节流与合成协议）。
+    fn spawn_for_window(source_id: &str, title: &str, fps: u32) -> ScreenPreview {
+        let key = format!("window:{}", title);
+        let latest: Arc<Mutex<Option<Arc<VideoFrame>>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest_c = latest.clone();
+        let stop_c = stop.clone();
+        let updated = Arc::new(AtomicBool::new(false));
+        let updated_c = updated.clone();
+        let cap_interval_ms = Arc::new(AtomicU64::new(MS_PER_SEC / 8));
+        let cap_interval_c = cap_interval_ms.clone();
+        let sid = source_id.to_string();
+        let t = title.to_string();
+        let thread = std::thread::Builder::new()
+            .name(format!("win-cap-{}", sid))
+            .spawn(move || {
+                let mut cap = match ScreenCapture::for_window(&t, fps, Some(cap_interval_c)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log::error!("[WindowPreview] ScreenCapture::for_window failed (sid={} title={}): {}", sid, t, e);
+                        return;
+                    }
+                };
+                while !stop_c.load(AOrdering::Relaxed) {
+                    let mut latest_vf: Option<VideoFrame> = None;
+                    while let Ok(Some(vf)) = cap.grab() {
+                        latest_vf = Some(vf);
+                    }
+                    if let Some(vf) = latest_vf {
+                        *latest_c.lock().unwrap() = Some(Arc::new(vf));
+                        updated_c.store(true, AOrdering::Relaxed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                log::info!("[WindowPreview] capture thread exiting (sid={})", sid);
+            })
+            .ok();
+        ScreenPreview { key, latest, updated, stop, cap_interval_ms, _thread: thread }
     }
 
     /// 暴露共享最新帧句柄（供合成器读取原始帧）。
@@ -325,7 +370,41 @@ impl ScreenPreview {
     fn set_capture_interval_ms(&self, ms: u64) { self.cap_interval_ms.store(ms, AOrdering::Relaxed); }
 }
 
-/// 合成器：把当前活动场景下所有视频源（摄像头 / 屏幕）**合成到一张图**。
+/// 静态帧源预览（本地图片 / 文本）：内容变化时后台生成一次 BGRA 帧并缓存，
+/// 与 CamPreview / ScreenPreview 共享 `latest` / `updated` 协议，供 `composite_preview` 统一合成。
+/// 常态零 CPU：只在内容签名变化时起一次性后台线程重绘，其余 tick 仅比较字符串 key。
+struct StaticFramePreview {
+    key: String,
+    latest: Arc<Mutex<Option<Arc<VideoFrame>>>>,
+    updated: Arc<AtomicBool>,
+    _thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StaticFramePreview {
+    fn spawn(key: String, build: impl FnOnce() -> Result<VideoFrame, String> + Send + 'static) -> Self {
+        let latest: Arc<Mutex<Option<Arc<VideoFrame>>>> = Arc::new(Mutex::new(None));
+        let updated = Arc::new(AtomicBool::new(false));
+        let latest_c = latest.clone();
+        let updated_c = updated.clone();
+        let log_key = key.clone();
+        let thread = std::thread::Builder::new()
+            .name("static-frame".into())
+            .spawn(move || match build() {
+                Ok(vf) => {
+                    *latest_c.lock().unwrap() = Some(Arc::new(vf));
+                    updated_c.store(true, AOrdering::Relaxed);
+                }
+                Err(e) => log::warn!("[StaticFramePreview] {} 生成失败: {}", log_key, e),
+            })
+            .ok();
+        Self { key, latest, updated, _thread: thread }
+    }
+
+    fn latest_arc(&self) -> Arc<Mutex<Option<Arc<VideoFrame>>>> { self.latest.clone() }
+    fn updated_arc(&self) -> Arc<AtomicBool> { self.updated.clone() }
+}
+
+/// 合成器：把当前活动场景下所有视频源（摄像头 / 屏幕 / 窗口 / 视频 / 图片 / 文本）**合成到一张图**。
 ///
 /// - 输出尺寸固定为预览合成分辨率（16:9，典型显示尺寸）：每路源按其在 1920×1080 虚拟画布上的
 ///   (x, y, width, height) 摆放并最近邻采样——即「采集后什么样子就按真实显示比例画出来」，清晰不模糊，
@@ -354,6 +433,9 @@ impl PcpushApp {
         for sp in self.screen_previews.values() {
             sp.set_capture_interval_ms(ms);
         }
+        for wp in self.window_previews.values() {
+            wp.set_capture_interval_ms(ms);
+        }
     }
 
     /// 场景结构发生变化时调用：递增版本号，使预览合成器在「结构变化」时也重合成。
@@ -380,6 +462,18 @@ pub fn composite_preview(app: &mut PcpushApp, want_preview: bool) -> Option<Arc<
             SourceType::Screen => {
                 let Some(sp) = app.screen_previews.get(&s.id) else { continue };
                 (sp.latest_arc(), sp.updated_arc())
+            }
+            SourceType::Window => {
+                let Some(wp) = app.window_previews.get(&s.id) else { continue };
+                (wp.latest_arc(), wp.updated_arc())
+            }
+            SourceType::Image => {
+                let Some(ip) = app.image_previews.get(&s.id) else { continue };
+                (ip.latest_arc(), ip.updated_arc())
+            }
+            SourceType::Text => {
+                let Some(tp) = app.text_previews.get(&s.id) else { continue };
+                (tp.latest_arc(), tp.updated_arc())
             }
             #[cfg(feature = "live")]
             SourceType::Video => {
@@ -772,7 +866,7 @@ fn default_src(t: &SourceType, n: usize) -> (String, u32, u32) {
         SourceType::Audio   => ("音频", 320, 80),
         SourceType::Video   => ("本地视频", 640, 360),
         SourceType::Image   => ("本地图片", 800, 600),
-        SourceType::Text    => ("文本", 400, 120),
+        SourceType::Text    => ("文本", 600, 160),
         SourceType::Browser => ("浏览器源", 800, 600),
         SourceType::Window  => ("窗口采集", 1280, 720),
         SourceType::Screen  => ("屏幕采集", 1920, 1080),
@@ -855,6 +949,12 @@ pub struct PcpushApp {
     preview_box_origin_y: f32,
     /// 屏幕采集源预览：source_id → ScreenPreview（持有 ScreenCapture + 最新帧）
     screen_previews: HashMap<String, ScreenPreview>,
+    /// 窗口采集源预览：source_id → ScreenPreview（复用 WGC Handler 按 HWND 采集）
+    window_previews: HashMap<String, ScreenPreview>,
+    /// 本地图片静态帧缓存：source_id → StaticFramePreview
+    image_previews: HashMap<String, StaticFramePreview>,
+    /// 文本静态帧缓存：source_id → StaticFramePreview
+    text_previews: HashMap<String, StaticFramePreview>,
     /// 本地视频源预览：source_id → VideoFileHandle（ffmpeg 解码线程 + 最新帧 + 音频队列）
     #[cfg(feature = "live")]
     video_previews: HashMap<String, VideoFileHandle>,
@@ -1130,6 +1230,9 @@ impl PcpushApp {
             preview_box_origin_x: 0.0,
             preview_box_origin_y: 0.0,
             screen_previews: HashMap::new(),
+            window_previews: HashMap::new(),
+            image_previews: HashMap::new(),
+            text_previews: HashMap::new(),
             #[cfg(feature = "live")]
             video_previews: HashMap::new(),
             live_canvas: LiveCanvas::new(out_w, out_h),
@@ -1596,6 +1699,8 @@ impl PcpushApp {
             }
         }
         self.active_source_id = Some(id.to_string());
+        // 属性保存后立刻递增场景版本号并持久化：静态图片/文本重绘、预览与推流即时刷新。
+        self.bump_scene_rev();
     }
     /// 预览拖动/缩放写回源矩形（虚拟坐标）。
     pub fn update_source_rect(&mut self, id: &str, x: f32, y: f32, w: f32, h: f32) {
@@ -1619,7 +1724,7 @@ impl PcpushApp {
             .map(|sc| {
                 sc.sources
                     .iter()
-                    .any(|s| s.source_type == SourceType::Camera || s.source_type == SourceType::Screen || s.source_type == SourceType::Video)
+                    .any(|s| s.source_type.is_menu_supported())
             })
             .unwrap_or(false)
     }
@@ -1663,6 +1768,44 @@ impl PcpushApp {
         #[cfg(feature = "live")]
         let video_live_ids: std::collections::HashSet<String> = video_infos.iter().map(|(id, _, _)| id.clone()).collect();
 
+        // 本地图片源：内容签名（路径 + fit + 翻转 + 目标尺寸）；仅在签名变化时解码一次
+        let image_infos: Vec<(String, String, ImageProps, u32, u32)> = self.scenes.iter()
+            .find(|sc| sc.id == self.active_scene_id)
+            .map(|sc| sc.sources.iter().filter_map(|s| {
+                if s.source_type == SourceType::Image {
+                    let p: ImageProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    let key = format!("img|{}|{}|{}|{}|{}|{}", p.path, p.fit, p.flip_h, p.flip_v, s.width, s.height);
+                    Some((s.id.clone(), key, p, s.width, s.height))
+                } else { None }
+            }).collect())
+            .unwrap_or_default();
+        let image_live_ids: std::collections::HashSet<String> = image_infos.iter().map(|(id, ..)| id.clone()).collect();
+
+        // 文本源：内容签名（全部 TextProps + 目标尺寸）；仅在签名变化时 GDI 重绘一次
+        let text_infos: Vec<(String, String, TextProps, u32, u32)> = self.scenes.iter()
+            .find(|sc| sc.id == self.active_scene_id)
+            .map(|sc| sc.sources.iter().filter_map(|s| {
+                if s.source_type == SourceType::Text {
+                    let p: TextProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    let key = serde_json::to_string(&(&p, s.width, s.height)).unwrap_or_default();
+                    Some((s.id.clone(), key, p, s.width, s.height))
+                } else { None }
+            }).collect())
+            .unwrap_or_default();
+        let text_live_ids: std::collections::HashSet<String> = text_infos.iter().map(|(id, ..)| id.clone()).collect();
+
+        // 窗口采集源：按窗口标题采集
+        let window_infos: Vec<(String, String, u32)> = self.scenes.iter()
+            .find(|sc| sc.id == self.active_scene_id)
+            .map(|sc| sc.sources.iter().filter_map(|s| {
+                if s.source_type == SourceType::Window {
+                    let p: WindowProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    Some((s.id.clone(), p.title, p.fps))
+                } else { None }
+            }).collect())
+            .unwrap_or_default();
+        let window_live_ids: std::collections::HashSet<String> = window_infos.iter().map(|(id, _, _)| id.clone()).collect();
+
         // 2. 为新摄像头源 spawn 后台采集（主线程不阻塞，相机在后台线程打开）。
         //    注意：不再为每路创建独立预览实体——所有视频源由唯一的 PreviewCanvasView
         //    合成器按 ~8fps 合成为一张图并上传，N 路 → 1 次上传。
@@ -1678,8 +1821,60 @@ impl PcpushApp {
         }
         // 2b. 为新屏幕采集源 spawn 后台采集（windows-capture 在后台线程运行，不阻塞 UI）。
         for (id, screen_index) in &screen_infos {
-            if self.screen_previews.contains_key(id) { continue; }
+            if let Some(p) = self.screen_previews.get(id) {
+                if p.key == format!("monitor:{}", screen_index) { continue; }
+            }
+            self.screen_previews.remove(id);
             self.screen_previews.insert(id.clone(), ScreenPreview::spawn(&id, *screen_index));
+        }
+        // 2b-2. 窗口采集源（按标题，标题变化即重建）
+        for (id, title, fps) in &window_infos {
+            if title.is_empty() { continue; }
+            let key = format!("window:{}", title);
+            if let Some(p) = self.window_previews.get(id) {
+                if p.key == key { continue; }
+            }
+            self.window_previews.remove(id);
+            self.window_previews.insert(id.clone(), ScreenPreview::spawn_for_window(&id, title, *fps));
+        }
+        // 2b-3. 本地图片静态帧（签名变化才解码一次）
+        for (id, key, p, tw, th) in &image_infos {
+            if let Some(existing) = self.image_previews.get(id) {
+                if existing.key == *key { continue; }
+            }
+            let path = p.path.clone();
+            let fit = p.fit.clone();
+            let fh = p.flip_h;
+            let fv = p.flip_v;
+            let (tw, th) = (*tw, *th);
+            let k = key.clone();
+            self.image_previews.insert(id.clone(), StaticFramePreview::spawn(k, move || {
+                match decode_image_to_bgra(&path, tw, th, &fit, fh, fv) {
+                    Ok(vf) => Ok(vf),
+                    Err(e) => {
+                        log::warn!("[ImagePreview] {}: {}", path, e);
+                        Ok(placeholder_frame(tw, th))
+                    }
+                }
+            }));
+        }
+        // 2b-4. 文本静态帧（签名变化才 GDI 重绘一次）
+        for (id, key, p, tw, th) in &text_infos {
+            if let Some(existing) = self.text_previews.get(id) {
+                if existing.key == *key { continue; }
+            }
+            let props = p.clone();
+            let (tw, th) = (*tw, *th);
+            let k = key.clone();
+            self.text_previews.insert(id.clone(), StaticFramePreview::spawn(k, move || {
+                match render_text_to_bgra(&props, tw, th) {
+                    Ok(vf) => Ok(vf),
+                    Err(e) => {
+                        log::warn!("[TextPreview] 文本渲染失败: {}", e);
+                        Ok(placeholder_frame(tw, th))
+                    }
+                }
+            }));
         }
         // 2c. 为本地视频源 spawn ffmpeg 解码线程（后台，不阻塞 UI）
         #[cfg(feature = "live")]
@@ -1704,6 +1899,9 @@ impl PcpushApp {
         // 3. 移除已不存在的源采集（drop → stop 标志 → 后台线程自行退出）。
         self.cam_previews.retain(|id, _| live_ids.contains(id));
         self.screen_previews.retain(|id, _| screen_live_ids.contains(id));
+        self.window_previews.retain(|id, _| window_live_ids.contains(id));
+        self.image_previews.retain(|id, _| image_live_ids.contains(id));
+        self.text_previews.retain(|id, _| text_live_ids.contains(id));
         #[cfg(feature = "live")]
         self.video_previews.retain(|id, _| video_live_ids.contains(id));
 
@@ -2080,6 +2278,7 @@ impl PcpushApp {
             source_id: String::new(),
             x: e.position.x.as_f32(),
             y: e.position.y.as_f32(),
+            retired: false,
         });
         cx.notify();
     }
@@ -2174,14 +2373,14 @@ impl PcpushApp {
 
     /// 打开某音频通道的三点菜单浮层（重命名 / 滤镜 / 设置）。
     fn open_audio_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
-        self.audio_menu = Some(CtxMenuState { source_id: id.clone(), x, y });
+        self.audio_menu = Some(CtxMenuState { source_id: id.clone(), x, y, retired: false });
         self.active_source_id = Some(id);
         cx.notify();
     }
 
     /// 打开右上角头像/账户下拉菜单浮层。
     fn open_account_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        self.account_menu = Some(CtxMenuState { source_id: String::new(), x, y });
+        self.account_menu = Some(CtxMenuState { source_id: String::new(), x, y, retired: false });
         cx.notify();
     }
 
@@ -2250,6 +2449,8 @@ impl PcpushApp {
     }
 
     fn add_source_of_type(&mut self, t: SourceType, cx: &mut Context<Self>) {
+        // 已下线类型不再提供创建入口（仅兼容历史 scenes.json 的读取与删除）
+        if t.is_retired() { return; }
         for sc in &mut self.scenes {
             if sc.id == self.active_scene_id {
                 // 同类计数：新源在「已添加的同类源」里排第几（首位不带数字）
@@ -2262,6 +2463,8 @@ impl PcpushApp {
                 let config = match t {
                     SourceType::Camera => serde_json::to_value(CameraProps::default()).unwrap_or(serde_json::Value::Null),
                     SourceType::Image => serde_json::to_value(ImageProps::default()).unwrap_or(serde_json::Value::Null),
+                    SourceType::Text => serde_json::to_value(TextProps::default()).unwrap_or(serde_json::Value::Null),
+                    SourceType::Window => serde_json::to_value(WindowProps::default()).unwrap_or(serde_json::Value::Null),
                     SourceType::Video => serde_json::to_value(VideoProps::default()).unwrap_or(serde_json::Value::Null),
                     SourceType::Mic | SourceType::SystemAudio => serde_json::to_value(AudioProps::default()).unwrap_or(serde_json::Value::Null),
                     _ => serde_json::Value::Null,
@@ -3018,34 +3221,26 @@ fn build_source_stack(app: &PcpushApp, srcs: &[PcpushSource], active_id: &Option
 }
 
 /// 该类型的源是否由合成图统一绘制、此处应返回透明 div 透传（而非画占位盒盖住画面）。
-/// Camera / Screen / Video 都是「帧源」，画面由 preview_canvas 合成；缺一就会无画面。
+/// 6 个菜单源全部是「帧源」，画面由 preview_canvas 合成；缺一就会无画面。
 fn preview_passthrough(t: SourceType) -> bool {
-    matches!(t, SourceType::Camera | SourceType::Screen | SourceType::Video)
+    t.is_menu_supported()
 }
 
-fn source_preview_content(app: &PcpushApp, s: &PcpushSource) -> AnyElement {
+fn source_preview_content(_app: &PcpushApp, s: &PcpushSource) -> AnyElement {
     let placeholder = |txt: &str| -> AnyElement {
         div().w_full().h_full().flex().items_center().justify_center()
             .text_color(rgb(TEXT_MUTED)).text_xs().child(txt.to_string()).into_any_element()
     };
-    // 帧源（Camera/Screen/Video）由唯一合成图 preview_canvas 绘制，此处透明透传；
+    // 帧源由唯一合成图 preview_canvas 绘制，此处透明透传；
     // 选中框 / 缩放手柄仍由 build_source_stack 叠加在该透明盒子上，交互完全保留。
-    // 本地视频曾漏在这里落到 `_ => placeholder()`，画占位盒盖住合成图 → 无画面。
     if preview_passthrough(s.source_type) {
         return div().w_full().h_full().into_any_element();
     }
-    match s.source_type {
-        SourceType::Image => {
-            let path = serde_json::from_value::<ImageProps>(s.config.clone()).map(|p| p.path).unwrap_or_default();
-            if path.is_empty() {
-                placeholder("图片源（未选择文件）")
-            } else {
-                gpui::img(std::path::PathBuf::from(&path)).w_full().h_full().into_any_element()
-            }
-        }
-        SourceType::Color => div().w_full().h_full().bg(src_dot(&s.source_type)).into_any_element(),
-        _ => placeholder(&s.name),
+    // 历史 scenes.json 残留的已下线类型：保留数据可删除，不参与合成。
+    if s.source_type.is_retired() {
+        return placeholder("该源类型已下线");
     }
+    placeholder(&s.name)
 }
 
 // ════════════ DRAGGABLE DIVIDER ════════════
@@ -3167,24 +3362,15 @@ fn icon_button(id: &'static str, icon: Icon, filled: bool, danger: bool) -> Stat
 
 // ════════════ 源添加菜单 ════════════
 struct SrcMenuItem { id: &'static str, label: &'static str, typ: SourceType }
+/// 教育 / 电商 / 带货直播定位：仅保留 6 个真实可进推流画布的画面源。
+/// 音频统一由底部混音器全局通道管理，不再作为源菜单项。
 const SRC_MENU_VISUAL: &[SrcMenuItem] = &[
-    SrcMenuItem { id: "mi-camera",  label: "摄像头", typ: SourceType::Camera },
-    SrcMenuItem { id: "mi-screen",  label: "屏幕采集",     typ: SourceType::Screen },
-    SrcMenuItem { id: "mi-window",  label: "窗口采集",     typ: SourceType::Window },
-    SrcMenuItem { id: "mi-game",    label: "游戏采集",     typ: SourceType::Game },
-    SrcMenuItem { id: "mi-video",   label: "本地视频",     typ: SourceType::Video },
-    SrcMenuItem { id: "mi-image",   label: "本地图片",     typ: SourceType::Image },
-    SrcMenuItem { id: "mi-text",    label: "文本",         typ: SourceType::Text },
-    SrcMenuItem { id: "mi-browser", label: "浏览器源",     typ: SourceType::Browser },
-    SrcMenuItem { id: "mi-color",   label: "色源",         typ: SourceType::Color },
-];
-const SRC_MENU_AUDIO: &[SrcMenuItem] = &[
-    SrcMenuItem { id: "mi-mic",   label: "麦克风",     typ: SourceType::Mic },
-    SrcMenuItem { id: "mi-sysau", label: "系统声音",   typ: SourceType::SystemAudio },
-];
-const SRC_MENU_COMBO: &[SrcMenuItem] = &[
-    SrcMenuItem { id: "mi-scene", label: "嵌套场景",   typ: SourceType::Scene },
-    SrcMenuItem { id: "mi-ai",    label: "AI 数字人",  typ: SourceType::AiAvatar },
+    SrcMenuItem { id: "mi-camera", label: "摄像头",   typ: SourceType::Camera },
+    SrcMenuItem { id: "mi-screen", label: "屏幕采集", typ: SourceType::Screen },
+    SrcMenuItem { id: "mi-window", label: "窗口采集", typ: SourceType::Window },
+    SrcMenuItem { id: "mi-video",  label: "本地视频", typ: SourceType::Video },
+    SrcMenuItem { id: "mi-image",  label: "本地图片", typ: SourceType::Image },
+    SrcMenuItem { id: "mi-text",   label: "文本",     typ: SourceType::Text },
 ];
 
 /// 单个菜单项：图标 + 文字，hover 高亮，点击创建对应源并关闭菜单。
@@ -3214,6 +3400,7 @@ fn menu_section(title: &str, items: &[SrcMenuItem], cx: &mut Context<PcpushApp>)
 /// 源项右键菜单浮层（设置 / 重命名）。
 fn ctx_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElement {
     let pos = Point::new(px(cm.x), px(cm.y));
+    let retired = cm.retired;
     deferred(
         anchored()
             .position(pos)
@@ -3231,27 +3418,28 @@ fn ctx_menu_overlay(cm: &CtxMenuState, cx: &mut Context<PcpushApp>) -> AnyElemen
                     .popover_style(cx)
                     .p_1().rounded_sm()
                     .text_color(rgb(TEXT_SECONDARY))
-                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
-                        .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
-                        .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
-                        .child(div().text_xs().child("设置"))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, w, cx| {
-                            let (id, is_audio) = match app.ctx_menu.as_ref() {
-                                Some(c) => {
-                                    let t = app.read_source(&c.source_id).map(|r| r.0);
-                                    (Some(c.source_id.clone()), t.map_or(false, |t| kind_of_source_type(t).is_some()))
+                    .when(!retired, |d| d
+                        .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
+                            .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
+                            .child(Icon::new(IconName::Settings).text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
+                            .child(div().text_xs().child("设置"))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|app, _e, w, cx| {
+                                let (id, is_audio) = match app.ctx_menu.as_ref() {
+                                    Some(c) => {
+                                        let t = app.read_source(&c.source_id).map(|r| r.0);
+                                        (Some(c.source_id.clone()), t.map_or(false, |t| kind_of_source_type(t).is_some()))
+                                    }
+                                    None => (None, false),
+                                };
+                                app.ctx_menu = None;
+                                if let Some(id) = id {
+                                    let weak = cx.entity().downgrade();
+                                    if is_audio { open_audio_props_window(cx, weak, id); }
+                                    else { open_source_props_window(cx, weak, id); }
                                 }
-                                None => (None, false),
-                            };
-                            app.ctx_menu = None;
-                            if let Some(id) = id {
-                                let weak = cx.entity().downgrade();
-                                if is_audio { open_audio_props_window(cx, weak, id); }
-                                else { open_source_props_window(cx, weak, id); }
-                            }
-                            cx.notify();
-                        })))
-                    .child(div().h(px(1.0)).my(px(2.0)).mx(px(4.0)).bg(rgb(BORDER)))
+                                cx.notify();
+                            })))
+                        .child(div().h(px(1.0)).my(px(2.0)).mx(px(4.0)).bg(rgb(BORDER))))
                     .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_sm()
                         .cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                         .child(Icon::empty().path("icons/type.svg").text_color(rgb(TEXT_SECONDARY)).size(px(14.0)))
@@ -3320,10 +3508,6 @@ fn src_add_overlay(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> AnyEleme
                     .p_1().rounded_sm()
                     .text_color(rgb(TEXT_SECONDARY))
                     .child(menu_section("画面来源", SRC_MENU_VISUAL, cx))
-                    .child(div().h(px(1.0)).my(px(4.0)).mx(px(4.0)).bg(rgb(BORDER)))
-                    .child(menu_section("音频来源", SRC_MENU_AUDIO, cx))
-                    .child(div().h(px(1.0)).my(px(4.0)).mx(px(4.0)).bg(rgb(BORDER)))
-                    .child(menu_section("组合 / AI", SRC_MENU_COMBO, cx))
             )
     ).with_priority(1).into_any_element()
 }
@@ -3380,13 +3564,15 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                     let active = app.active_source_id.as_ref().map_or(false, |a| a == &s.id);
                     let renaming = app.renaming_source_id.as_deref() == Some(s.id.as_str());
                     let is_audio = kind_of_source_type(s.source_type).is_some();
+                    let retired = s.source_type.is_retired();
                         div().flex().items_center().gap(px(6.0)).px(px(8.0)).py(px(5.0)).rounded_sm()
                         .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
                         .text_color(if !vis { rgb(TEXT_MUTED) } else if active { rgb(TEXT_PRIMARY) } else { rgb(TEXT_SECONDARY) }).text_xs()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.set_active_source(id_a.clone(), cx)))
                         .on_mouse_down(MouseButton::Right, cx.listener(move |a, e: &MouseDownEvent, _w, cx| {
-                            a.ctx_menu = Some(CtxMenuState { source_id: id_r.clone(), x: e.position.x.as_f32(), y: e.position.y.as_f32() });
+                            let retired = a.read_source(&id_r).map_or(false, |(t, ..)| t.is_retired());
+                            a.ctx_menu = Some(CtxMenuState { source_id: id_r.clone(), x: e.position.x.as_f32(), y: e.position.y.as_f32(), retired });
                             a.active_source_id = Some(id_r.clone());
                             cx.notify();
                         }))
@@ -3410,16 +3596,19 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
                                     .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.cancel_rename(cx))))
                                 .into_any_element()
                         } else {
-                            div().flex_1().min_w(px(0.0)).child(nm).into_any_element()
+                            div().flex_1().min_w(px(0.0)).flex().items_center().gap(px(4.0))
+                                .child(nm)
+                                .when(retired, |d| d.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("已下线")))
+                                .into_any_element()
                         })
-                        .when(!renaming && !is_audio, |w| w
+                        .when(!renaming && !is_audio && !retired, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                 .child(Icon::new(if vis { IconName::Eye } else { IconName::EyeOff })
                                     .text_color(rgb(if vis { TEXT_SECONDARY } else { TEXT_MUTED })).size(px(14.0)))
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |a, _e, _w, cx| a.toggle_vis(&id_v, cx))))
                         )
-                        .when(!is_audio, |w| w
+                        .when(!is_audio && !retired, |w| w
                             .child(div().w(px(22.0)).h(px(22.0)).flex().items_center().justify_center()
                                 .rounded_sm().cursor_pointer().hover(|h| h.bg(rgb(BG_HOVER)))
                                 .child(Icon::empty().path(if lk { "icons/lock.svg" } else { "icons/unlock.svg" }).text_color(rgb(if lk { ACCENT } else { TEXT_MUTED })).size(px(14.0)))
@@ -4017,17 +4206,78 @@ mod p4_geometry_tests {
         assert!(close(x, 0.0) && close(y, (1080.0 - h) / 2.0), "x={} y={}", x, y);
     }
 
-    // ── 模拟手工测试：本地视频源必须走合成图透传（回归：曾漏掉导致无画面）──
+    // ── 模拟手工测试：6 个菜单源必须全部走合成图透传（回归：曾漏掉导致无画面）──
     #[test]
     fn local_video_source_passes_through_composite_canvas() {
-        // 帧源三类都必须透传，否则占位盒盖住合成图。
-        assert!(preview_passthrough(SourceType::Camera), "摄像头源应透传");
-        assert!(preview_passthrough(SourceType::Screen), "屏幕源应透传");
-        assert!(preview_passthrough(SourceType::Video), "本地视频源应透传（失败即'无画面'回归）");
-        // 非帧源不应透传（各画自己的内容）。
-        assert!(!preview_passthrough(SourceType::Image), "图片源不应透传");
-        assert!(!preview_passthrough(SourceType::Color), "色源不应透传");
-        assert!(!preview_passthrough(SourceType::Text), "文本源不应透传");
+        for t in [SourceType::Camera, SourceType::Screen, SourceType::Window,
+                  SourceType::Video, SourceType::Image, SourceType::Text] {
+            assert!(preview_passthrough(t), "{:?} 应透传", t);
+        }
+        // 已下线类型不走合成图，显示灰色「该源类型已下线」提示。
+        for t in [SourceType::Color, SourceType::Game, SourceType::Browser,
+                  SourceType::Scene, SourceType::AiAvatar, SourceType::Mic,
+                  SourceType::SystemAudio, SourceType::Audio] {
+            assert!(!preview_passthrough(t), "已下线 {:?} 不应透传", t);
+            assert!(t.is_retired(), "{:?} 应标记为已下线", t);
+        }
+    }
+
+    #[test]
+    fn src_menu_only_contains_supported_sources() {
+        let labels: Vec<&str> = super::SRC_MENU_VISUAL.iter().map(|i| i.label).collect();
+        assert_eq!(labels, vec!["摄像头", "屏幕采集", "窗口采集", "本地视频", "本地图片", "文本"]);
+        for item in super::SRC_MENU_VISUAL {
+            assert!(item.typ.is_menu_supported(), "{:?} 不应出现在菜单", item.typ);
+            assert!(preview_passthrough(item.typ), "{:?} 必须进合成图", item.typ);
+        }
+    }
+
+    #[test]
+    fn legacy_source_types_deserialize_without_panic() {
+        let json = r#"[
+            {"id":"1","name":"游戏采集","type":"game","visible":true,"locked":false,"x":0,"y":0,"width":1280,"height":720,"config":null},
+            {"id":"2","name":"浏览器源","type":"browser","visible":true,"locked":false,"x":0,"y":0,"width":800,"height":600,"config":null},
+            {"id":"3","name":"色源","type":"color","visible":true,"locked":false,"x":0,"y":0,"width":1920,"height":1080,"config":null},
+            {"id":"4","name":"嵌套场景","type":"scene","visible":true,"locked":false,"x":0,"y":0,"width":1280,"height":720,"config":null},
+            {"id":"5","name":"AI数字人","type":"ai_avatar","visible":true,"locked":false,"x":0,"y":0,"width":480,"height":640,"config":null},
+            {"id":"6","name":"麦克风","type":"mic","visible":true,"locked":false,"x":0,"y":0,"width":320,"height":80,"config":{}},
+            {"id":"7","name":"系统声音","type":"system_audio","visible":true,"locked":false,"x":0,"y":0,"width":320,"height":80,"config":{}}
+        ]"#;
+        let srcs: Vec<super::PcpushSource> = serde_json::from_str(json).expect("旧场景应能反序列化");
+        assert_eq!(srcs.len(), 7);
+        assert!(srcs.iter().all(|s| s.source_type.is_retired()), "旧类型应全部降级标记");
+    }
+
+    #[test]
+    fn static_frame_source_caches() {
+        use super::{StaticFramePreview, VideoFrame};
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrdering};
+        let key = "img|demo.png|fit|false|false|400|120".to_string();
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let b = builds.clone();
+        let p = StaticFramePreview::spawn(key.clone(), move || {
+            b.fetch_add(1, AOrdering::Relaxed);
+            Ok(VideoFrame { data: vec![0x33; 400 * 120 * 4], width: 400, height: 120, timestamp_ms: 0 })
+        });
+        let mut cache = std::collections::HashMap::new();
+        cache.insert("s1", p);
+        // 模拟 poll_cameras：相同签名不重建
+        assert_eq!(cache.get("s1").unwrap().key, key);
+        let updated = cache["s1"].updated_arc();
+        for _ in 0..50 {
+            if updated.load(AOrdering::Relaxed) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(updated.load(AOrdering::Relaxed), "静态帧后台生成应完成");
+        {
+            let arc = cache["s1"].latest_arc();
+            let g = arc.lock().unwrap();
+            assert_eq!((g.as_ref().unwrap().width, g.as_ref().unwrap().height), (400, 120));
+        }
+        assert_eq!(builds.load(AOrdering::Relaxed), 1, "相同签名只解码一次");
+        // 修改 fit 后签名变化 → 触发重建
+        let new_key = "img|demo.png|fill|false|false|400|120".to_string();
+        assert_ne!(cache["s1"].key, new_key, "fit 变化必须重建缓存");
     }
 
     #[test]

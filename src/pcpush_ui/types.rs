@@ -246,6 +246,55 @@ impl Default for VideoProps {
     }
 }
 
+/// 文本源属性（价格牌 / 优惠贴片 / 课程标题），GDI 渲染为 BGRA 帧进合成图。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextProps {
+    /// 支持换行
+    pub text: String,
+    pub font_family: String,
+    /// 像素字号
+    pub font_size: u32,
+    /// #RRGGBB 或 #RRGGBBAA
+    pub color: String,
+    /// #RRGGBB 或 #RRGGBBAA；全透明时渲染为深色卡片（合成器为不透明覆盖语义）
+    pub bg_color: String,
+    pub bold: bool,
+    /// left / center / right
+    pub align: String,
+    pub transform: Transform,
+}
+
+impl Default for TextProps {
+    fn default() -> Self {
+        Self {
+            text: "限时优惠 ¥99".into(),
+            font_family: "Microsoft YaHei".into(),
+            font_size: 40,
+            color: "#FFFFFF".into(),
+            bg_color: "#00000000".into(),
+            bold: true,
+            align: "center".into(),
+            transform: Transform::default(),
+        }
+    }
+}
+
+/// 窗口采集源属性（按窗口标题选中单个顶层窗口，避免暴露整个桌面）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowProps {
+    pub title: String,
+    pub capture_cursor: bool,
+    pub fps: u32,
+}
+
+impl Default for WindowProps {
+    fn default() -> Self {
+        Self { title: String::new(), capture_cursor: false, fps: 30 }
+    }
+}
+
 /// 屏幕采集源属性（捕获模式 / 区域 / 光标 / 帧率）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -348,6 +397,19 @@ pub enum SourceType {
     Scene,
     /// AI 数字人
     AiAvatar,
+}
+
+impl SourceType {
+    /// 「添加源」菜单提供的 6 个画面源（教育 / 电商 / 带货定位）。
+    pub fn is_menu_supported(self) -> bool {
+        matches!(self, Self::Camera | Self::Screen | Self::Window | Self::Video | Self::Image | Self::Text)
+    }
+
+    /// 历史 scenes.json 中残留的已下线类型：保留反序列化数据，不提供新建入口，
+    /// 源面板显示「已下线」灰色提示并允许删除。
+    pub fn is_retired(self) -> bool {
+        !self.is_menu_supported()
+    }
 }
 
 /// 直播间
@@ -528,6 +590,8 @@ pub struct CtxMenuState {
     pub source_id: String,
     pub x: f32,
     pub y: f32,
+    /// 已下线源：右键菜单不显示「设置」（避免 render 期间再读 PcpushApp 触发 GPUI 借用 panic）
+    pub retired: bool,
 }
 
 // ════════════ 等比缩放单元测试 + 人工模拟拖拽测试 ════════════

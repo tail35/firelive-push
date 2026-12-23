@@ -17,6 +17,8 @@ pub mod video_file;
 pub mod desktop_audio;
 #[cfg(target_os = "windows")]
 pub mod dshow;
+pub mod image_source;
+pub mod text_source;
 /// 混音总线：多路原始 PCM 求和成一条总线（各源增益 + 主音量）。
 pub mod mixer;
 #[cfg(feature = "live")]
