@@ -371,7 +371,7 @@ impl SourcePropsWindow {
                 serde_json::to_value(p).unwrap_or(Value::Null)
             }
             SourceType::Video => {
-                let p = VideoProps { path: video_path, loop_play: self.video_loop };
+                let p = VideoProps { path: video_path, loop_play: self.video_loop, ..Default::default() };
                 serde_json::to_value(p).unwrap_or(Value::Null)
             }
             SourceType::Text => {

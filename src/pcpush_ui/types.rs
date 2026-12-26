@@ -238,11 +238,15 @@ impl Default for ImageProps {
 pub struct VideoProps {
     pub path: String,
     pub loop_play: bool,
+    /// 媒体源音轨在混音器中的音量（0..100，仅带音轨视频生效）
+    pub volume: f32,
+    /// 媒体源音轨是否静音
+    pub muted: bool,
 }
 
 impl Default for VideoProps {
     fn default() -> Self {
-        Self { path: String::new(), loop_play: true }
+        Self { path: String::new(), loop_play: true, volume: 100.0, muted: false }
     }
 }
 

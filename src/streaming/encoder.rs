@@ -59,23 +59,12 @@ impl VideoEncoder {
         encoder.set_frame_rate(Some(Rational(fps as i32, 1)));
         encoder.set_time_base(Rational(1, 1000));
         encoder.set_bit_rate((bitrate_kbps * 1000) as _);
+        // 直播链路默认关闭 B 帧，避免 CTS/DTS 重排。这是 AVCodecContext 通用选项
+        // （ffmpeg -bf 0），不是 libx264 私有选项，因此由代码直接设置，无需在
+        // 「x264 选项」里写 bframes=0。
+        encoder.set_max_b_frames(0);
 
         let mut opts = Dictionary::new();
-        // 软件编码（x264 / x265）专属参数：CPU 预设 / tune / profile / x264 选项
-        let is_x264_x265 = enc_name.contains("x264") || enc_name.contains("x265");
-        if is_x264_x265 {
-            opts.set("preset", settings.cpu_preset.as_str());
-            opts.set("tune", settings.tune.as_str());
-            opts.set("profile", settings.profile.as_str());
-            // x264 选项：空格分隔 k=v，逐条写入编码器私有选项
-            for kv in settings.x264_options.split_whitespace() {
-                if let Some((k, v)) = kv.split_once('=') {
-                    if !k.is_empty() {
-                        opts.set(k, v);
-                    }
-                }
-            }
-        }
         // 关键帧间隔：g = interval * fps；0=自动退化为 fps*2
         let g = if settings.keyframe_interval == 0 {
             fps * 2
@@ -89,6 +78,49 @@ impl VideoEncoder {
             opts.set("maxrate", &br);
             opts.set("minrate", &br);
             opts.set("bufsize", &(bitrate_kbps * 2000).to_string());
+        }
+
+        // 软件编码（x264 / x265）专属参数：CPU 预设 / tune / profile / x264 选项
+        let is_x264_x265 = enc_name.contains("x264") || enc_name.contains("x265");
+        let is_x264 = enc_name.contains("x264");
+        if is_x264_x265 {
+            opts.set("preset", settings.cpu_preset.as_str());
+            opts.set("tune", settings.tune.as_str());
+            opts.set("profile", settings.profile.as_str());
+
+            // GLOBAL_HEADER 会让 ffmpeg 关闭 in-band 参数集，x264 随之自动启用
+            // open-gop，在 keyint 边界只输出非 IDR I 帧（NAL=1），导致 HLS/DASH
+            // 分片缺 SPS/PPS 黑屏。显式闭合 GOP + 每个 IDR 重复头，使「关键帧间隔」
+            // 表单项真正等价于每 N 秒一个可独立解码的 IDR。
+            let mut x264_params: Vec<String> = Vec::new();
+            if is_x264 {
+                x264_params.push("open-gop=0".to_string());
+                x264_params.push("repeat-headers=1".to_string());
+            }
+
+            // 「x264 选项」：空格分隔 k=v。ffmpeg 已知 AVOption 直接写入 opts，
+            // x264 原生参数名（bframes/keyint/scenecut/...）统一汇入 x264-params，
+            // 否则会被 AVCodec 静默忽略。用户显式值写在基础值之后，可覆盖基础值。
+            for kv in settings.x264_options.split_whitespace() {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k.is_empty() {
+                        continue;
+                    }
+                    match k {
+                        "x264-params" => x264_params.extend(
+                            v.split(':').filter(|s| !s.is_empty()).map(str::to_string),
+                        ),
+                        "preset" | "tune" | "profile" | "g" | "bf" | "maxrate" | "minrate"
+                        | "bufsize" | "crf" | "level" => {
+                            opts.set(k, v);
+                        }
+                        _ => x264_params.push(format!("{}={}", k, v)),
+                    }
+                }
+            }
+            if !x264_params.is_empty() {
+                opts.set("x264-params", &x264_params.join(":"));
+            }
         }
 
         let opened = encoder

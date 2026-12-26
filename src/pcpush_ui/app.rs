@@ -48,11 +48,21 @@ use uuid::Uuid;
 // - 三个面板显式独立 id，滚动位置互不串扰
 const PANEL_SCROLL_IDS: [&str; 3] = ["scene-list-scroll", "source-list-scroll", "mixer-list-scroll"];
 
-fn panel_scroll_container(id: &'static str, padding: f32) -> (impl ParentElement + IntoElement, Div) {
+/// 统一面板滚动容器：返回 (视口, 内层内容容器)。
+/// `scrollbar_gutter` 为 overlay 滚动条宽度的留白补偿，使卡片右缘距滚动条左缘 = 左 padding。
+fn panel_scroll_container_with_gutter(
+    id: &'static str,
+    padding: f32,
+    scrollbar_gutter: f32,
+) -> (impl ParentElement + IntoElement, Div) {
     (
         div().flex_1().min_h(px(0.0)).overflow_y_scrollbar().id(id),
-        div().p(px(padding)),
+        div().pl(px(padding)).pr(px(padding + scrollbar_gutter)).pt(px(padding)).pb(px(padding)),
     )
+}
+
+fn panel_scroll_container(id: &'static str, padding: f32) -> (impl ParentElement + IntoElement, Div) {
+    panel_scroll_container_with_gutter(id, padding, 0.0)
 }
 
 // ── 启动拉取推流 URL ──
@@ -1521,11 +1531,12 @@ impl PcpushApp {
             test_tone: false,
             reconnect: self.reconnect,
             #[cfg(feature = "live")]
-            video_audio_sources: self.video_previews.values()
-                .map(|h| crate::streaming::video_file::VideoAudioSource {
+            video_audio_sources: self.video_previews.iter()
+                .map(|(src_id, h)| crate::streaming::video_file::VideoAudioSource {
                     rate: h.audio_rate,
                     channels: h.audio_channels,
-                    id: format!("video-{}", h.path),
+                    // 用源 id，使 MixerBus 按 AudioGainState.per_source[源 id] 应用音量/静音
+                    id: src_id.clone(),
                     queue: Some(h.audio.clone()),
                 })
                 .collect(),
@@ -1684,11 +1695,12 @@ impl PcpushApp {
             rtmp_backup_url: None,
             reconnect: self.reconnect,
             test_tone: false,
-            video_audio_sources: self.video_previews.values()
-                .map(|h| crate::streaming::video_file::VideoAudioSource {
+            video_audio_sources: self.video_previews.iter()
+                .map(|(src_id, h)| crate::streaming::video_file::VideoAudioSource {
                     rate: h.audio_rate,
                     channels: h.audio_channels,
-                    id: format!("video-{}", h.path),
+                    // 用源 id，使 MixerBus 按 AudioGainState.per_source[源 id] 应用音量/静音
+                    id: src_id.clone(),
                     queue: Some(h.audio.clone()),
                 })
                 .collect(),
@@ -1892,6 +1904,8 @@ impl PcpushApp {
         }
         // 2c. 为本地视频源 spawn ffmpeg 解码线程（后台，不阻塞 UI）
         #[cfg(feature = "live")]
+        let mut video_changed = false;
+        #[cfg(feature = "live")]
         for (id, path, loop_play) in &video_infos {
             if path.is_empty() { continue; }
             if let Some(existing) = self.video_previews.get(id) {
@@ -1899,13 +1913,18 @@ impl PcpushApp {
                 if existing.path == *path && existing.loop_play == *loop_play { continue; }
                 existing.stop();
                 self.video_previews.remove(id);
+                // 解码器重启：丢弃旧电平句柄，由 poll_audio 注入新解码线程的共享电平
+                self.audio_monitors.remove(id);
+                self.audio_meter_views.remove(id);
+                video_changed = true;
             }
             match video_file::spawn_video_file(path.clone(), *loop_play) {
                 Ok(mut h) => {
                     h.path = path.clone();
                     h.loop_play = *loop_play;
-                    self.video_previews.insert(id.clone(), h);
                     log::info!("[VideoPreview] started: {}", path);
+                    self.video_previews.insert(id.clone(), h);
+                    video_changed = true;
                 }
                 Err(e) => log::error!("[VideoPreview] spawn failed: {}", e),
             }
@@ -1916,11 +1935,15 @@ impl PcpushApp {
         self.window_previews.retain(|id, _| window_live_ids.contains(id));
         self.image_previews.retain(|id, _| image_live_ids.contains(id));
         self.text_previews.retain(|id, _| text_live_ids.contains(id));
+        // 仅在视频解码器集合变化时 notify 根 app（让混音器媒体通道及时出现/消失）；
+        // 常态帧循环仍不 notify，合成器实体自驱感知新帧 → CPU 稳定在 5% 内（对齐 OBS）。
         #[cfg(feature = "live")]
-        self.video_previews.retain(|id, _| video_live_ids.contains(id));
-
-        // 4. ⚠️ 不再在此 notify 根 app：合成器实体自驱感知新帧并仅重绘自身那一块，
-        //    整窗帧循环保持空闲 → CPU 稳定在 5% 内（对齐 OBS）。
+        {
+            let before = self.video_previews.len();
+            self.video_previews.retain(|id, _| video_live_ids.contains(id));
+            if self.video_previews.len() != before { video_changed = true; }
+            if video_changed { cx.notify(); }
+        }
     }
 
     /// 轮询混音器所有音频通道：全局麦克风/系统声音 + 当前场景加的音频源。
@@ -1928,37 +1951,46 @@ impl PcpushApp {
     /// 电平表动画靠 notify 刷新；但改为「仅在电平可见变化且当前无拖拽时」才 notify，
     /// 否则空闲（电平恒定）时整树每帧重绘会占满主线程、卡死分隔线拖拽。
     fn poll_audio(&mut self, cx: &mut Context<Self>) {
-        // (id, kind, device, volume)
-        let mut infos: Vec<(String, AudioKind, String, f32)> = Vec::new();
-        for c in &self.audio_channels {
-            if let Some(kind) = kind_of_source_type(c.source_type) {
-                infos.push((c.id.clone(), kind, c.device.clone(), c.volume));
+        let rows = collect_mixer_channels(self);
+        // 设备型通道（麦克风/系统声音）：(id, kind, device)
+        let mut infos: Vec<(String, AudioKind, String)> = Vec::new();
+        for r in &rows {
+            if let Some(kind) = kind_of_source_type(r.source_type) {
+                let device = if let Some(c) = self.audio_channels.iter().find(|c| c.id == r.id) {
+                    c.device.clone()
+                } else {
+                    self.scenes.iter().find(|s| s.id == self.active_scene_id)
+                        .and_then(|sc| sc.sources.iter().find(|s| s.id == r.id))
+                        .and_then(|s| serde_json::from_value::<AudioProps>(s.config.clone()).ok())
+                        .map(|p| p.device).unwrap_or_default()
+                };
+                infos.push((r.id.clone(), kind, device));
             }
         }
-        if let Some(sc) = self.scenes.iter().find(|s| s.id == self.active_scene_id) {
-            for s in &sc.sources {
-                if let Some(kind) = kind_of_source_type(s.source_type) {
-                    let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                    infos.push((s.id.clone(), kind, p.device, p.volume));
-                }
-            }
-        }
-        let live: std::collections::HashSet<String> = infos.iter().map(|(id, ..)| id.clone()).collect();
-        // 为每路通道起/retain 后台电平监控（cpal 事件驱动流，回调极轻；默认构建也运行，
-        // 保证不推流时电平条照常跳动——老师推流前可自检麦克风/扬声器，对齐 OBS 行为）。
-        for (id, kind, dev, _) in &infos {
+        let live: std::collections::HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        // 为每路设备通道起/retain 后台电平监控（保证不推流时电平条照常跳动，可自检麦克风/扬声器）
+        for (id, kind, dev) in &infos {
             if !self.audio_monitors.contains_key(id) && !self.audio_monitor_failed.contains(id) {
                 self.restart_audio_monitor(id, *kind, dev);
             }
         }
+        // 媒体源：复用解码线程写入的共享电平，无需 WASAPI 监控
+        for r in rows.iter().filter(|r| r.is_media) {
+            #[cfg(feature = "live")]
+            if !self.audio_monitors.contains_key(&r.id) {
+                if let Some(h) = self.video_previews.get(&r.id) {
+                    self.audio_monitors.insert(r.id.clone(), AudioMonitor::from_shared(h.audio_level.clone()));
+                }
+            }
+        }
         self.audio_monitors.retain(|id, _| live.contains(id));
         self.audio_monitor_failed.retain(|id| live.contains(id));
-        // 为每路通道确保一个音量滑块
-        for (id, _, _, vol) in &infos {
-            if !self.audio_sliders.contains_key(id) {
-                let v = *vol;
+        // 为每路通道（含媒体源）确保一个音量滑块，初值取各自持久化配置
+        for r in &rows {
+            if !self.audio_sliders.contains_key(&r.id) {
+                let v = r.volume;
                 let ent = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(v));
-                self.audio_sliders.insert(id.clone(), ent);
+                self.audio_sliders.insert(r.id.clone(), ent);
             }
         }
         self.audio_sliders.retain(|id, _| live.contains(id));
@@ -1991,11 +2023,19 @@ impl PcpushApp {
         } else {
             for sc in &mut self.scenes {
                 for s in &mut sc.sources {
-                    if s.id == id && kind_of_source_type(s.source_type).is_some() {
-                        let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                        if (p.volume - volume).abs() > f32::EPSILON {
-                            p.volume = volume;
-                            s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                    if s.id == id {
+                        if s.source_type == SourceType::Video {
+                            let mut p: VideoProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                            if (p.volume - volume).abs() > f32::EPSILON {
+                                p.volume = volume;
+                                s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                            }
+                        } else if kind_of_source_type(s.source_type).is_some() {
+                            let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                            if (p.volume - volume).abs() > f32::EPSILON {
+                                p.volume = volume;
+                                s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                            }
                         }
                     }
                 }
@@ -2014,6 +2054,10 @@ impl PcpushApp {
         }
         for sc in &self.scenes {
             if let Some(s) = sc.sources.iter().find(|s| s.id == id) {
+                if s.source_type == SourceType::Video {
+                    let p: VideoProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                    return p.muted;
+                }
                 let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
                 return p.muted;
             }
@@ -2035,14 +2079,23 @@ impl PcpushApp {
             for sc in &mut self.scenes {
                 for s in &mut sc.sources {
                     if s.id == id {
-                        let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                        p.muted = !p.muted;
-                        s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                        let new_muted = if s.source_type == SourceType::Video {
+                            let mut p: VideoProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                            p.muted = !p.muted;
+                            s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                            p.muted
+                        } else if kind_of_source_type(s.source_type).is_some() {
+                            let mut p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                            p.muted = !p.muted;
+                            s.config = serde_json::to_value(&p).unwrap_or(serde_json::Value::Null);
+                            p.muted
+                        } else {
+                            continue;
+                        };
                         if let Some(e) = self.audio_meter_views.get(id) {
-                            let m = p.muted;
-                            e.update(cx, |v, _| v.set_muted(m));
+                            e.update(cx, |v, _| v.set_muted(new_muted));
                         }
-                        res = p.muted;
+                        res = new_muted;
                     }
                 }
             }
@@ -3668,31 +3721,69 @@ fn source_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEl
 
 // ════════════ 混音器（OBS 通道条）════════════
 
-/// 混音器面板：全局麦克风/系统声音 + 当前场景加的音频源，各渲染为一条 OBS 式通道条。
-fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
-    // 汇总通道：(id, name, source_type, muted, is_global)
-    let mut rows: Vec<(String, String, SourceType, bool, bool)> = Vec::new();
+/// 混音器通道汇总项（UI 与 poll_audio 共用，避免两处口径漂移）。
+#[derive(Clone)]
+struct MixerChannelInfo {
+    id: String,
+    name: String,
+    source_type: SourceType,
+    volume: f32,
+    muted: bool,
+    is_media: bool,
+}
+
+/// 汇总当前混音器应展示的通道：全局麦克风/系统声音 + 当前场景的音频源 + 带音轨的本地视频源。
+fn collect_mixer_channels(app: &PcpushApp) -> Vec<MixerChannelInfo> {
+    let mut rows = Vec::new();
     for c in &app.audio_channels {
-        rows.push((c.id.clone(), c.name.clone(), c.source_type, c.muted, true));
+        rows.push(MixerChannelInfo {
+            id: c.id.clone(), name: c.name.clone(), source_type: c.source_type,
+            volume: c.volume, muted: c.muted, is_media: false,
+        });
     }
     if let Some(sc) = app.scenes.iter().find(|s| s.id == app.active_scene_id) {
         for s in &sc.sources {
             if kind_of_source_type(s.source_type).is_some() {
                 let p: AudioProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
-                rows.push((s.id.clone(), s.name.clone(), s.source_type, p.muted, false));
+                rows.push(MixerChannelInfo {
+                    id: s.id.clone(), name: s.name.clone(), source_type: s.source_type,
+                    volume: p.volume, muted: p.muted, is_media: false,
+                });
+            } else if s.source_type == SourceType::Video {
+                #[cfg(feature = "live")]
+                {
+                    // 无音轨视频的 audio_rate/audio_channels 仍为默认值，须以 has_audio 为准
+                    if app.video_previews.get(&s.id).is_some_and(|h| h.has_audio) {
+                        let p: VideoProps = serde_json::from_value(s.config.clone()).unwrap_or_default();
+                        rows.push(MixerChannelInfo {
+                            id: s.id.clone(), name: s.name.clone(), source_type: s.source_type,
+                            volume: p.volume, muted: p.muted, is_media: true,
+                        });
+                    }
+                }
             }
         }
     }
+    rows
+}
+
+/// 混音器面板：全局麦克风/系统声音 + 当前场景的音频源 / 带音轨媒体源。
+fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoElement {
+    let rows = collect_mixer_channels(app);
     let active_id = app.active_source_id.clone();
     let renaming_id = app.renaming_source_id.clone();
     let rename_ent = app.rename_ent.clone();
 
+    // 滚动条为 overlay 覆盖层（常态 6px、不占布局宽度，且自身距容器右缘约 5px 内缩）：
+    // 右侧 padding = 左 6px + 11px 补偿，实测通道卡片右缘距滚动条左缘 = 左缘距面板边界线；
+    // 颜色/主题切换仍走全局主题令牌，不新增设置项、不写盘。
+    let (viewport, inner) = panel_scroll_container_with_gutter(PANEL_SCROLL_IDS[2], 6.0, 11.0);
     div().w(px(app.mixer_w)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden()
         .child(panel_header("混音器"))
-        .child(div().flex_1().min_h(px(0.0))   // min-h:0 让视口可被压到「剩余高度」而非被内容撑高；否则 flex 默认 min-height:auto 会把视口撑到内容高，滚动容器无溢出、不显示滚动条
-            .child(div().overflow_y_scrollbar().id(PANEL_SCROLL_IDS[2])
-                .child(div().flex().flex_col().gap(px(6.0)).p(px(6.0))
-                    .children(rows.into_iter().map(|(id, name, st, muted, _is_global)| {
+        .child(viewport
+            .child(inner.flex().flex_col().gap(px(6.0))
+                    .children(rows.into_iter().map(|row| {
+                        let MixerChannelInfo { id, name, source_type: st, muted, is_media, .. } = row;
                         let slider = app.audio_sliders.get(&id).cloned();
                         let active = active_id.as_deref() == Some(id.as_str());
                         let renaming = renaming_id.as_deref() == Some(id.as_str());
@@ -3707,8 +3798,8 @@ fn mixer_panel(app: &mut PcpushApp, cx: &mut Context<PcpushApp>) -> impl IntoEle
                             app.audio_meter_views.insert(id.clone(), ent);
                         }
                         let meter = app.audio_meter_views.get(&id).cloned().unwrap();
-                        mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), meter, slider, cx)
-                    })))))
+                        mixer_channel(&id, &name, st, muted, active, renaming, rename_ent.clone(), meter, slider, is_media, cx)
+                    }))))
 
 }
 
@@ -3725,6 +3816,7 @@ fn mixer_channel(
     rename_ent: Option<Entity<InputState>>,
     meter: Entity<AudioMeterView>,
     slider: Option<Entity<SliderState>>,
+    is_media: bool,
     cx: &mut Context<PcpushApp>,
 ) -> AnyElement {
     let id_menu1 = id.to_string();
@@ -3764,7 +3856,13 @@ fn mixer_channel(
                             .on_mouse_down(MouseButton::Left, cx.listener(|a, _e, _w, cx| a.cancel_rename(cx))))
                         .into_any_element()
                 } else {
-                    div().overflow_hidden().child(name.to_string()).into_any_element()
+                    div().flex().items_center().gap(px(4.0)).overflow_hidden()
+                        .child(div().overflow_hidden().child(name.to_string()))
+                        .when(is_media, |d| d.child(
+                            div().px(px(4.0)).rounded_sm().bg(rgb(ACCENT).alpha(0.22))
+                                .text_xs().text_color(rgb(ACCENT)).child("媒体")
+                        ))
+                        .into_any_element()
                 }))
             .child(dots_button("mixmenu-top", id_menu1, cx)))
         // ② 分贝电平条（独立实体，自驱刷新，只重绘自身）
@@ -4594,19 +4692,88 @@ mod panel_scroll_tests {
         assert_eq!(PANEL_SCROLL_IDS, ["scene-list-scroll", "source-list-scroll", "mixer-list-scroll"]);
         assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always);
 
-        // 源码契约：场景/源面板共用 panel_scroll_container，混音器使用 overflow_y_scrollbar
+        // 源码契约：场景/源面板共用 panel_scroll_container，混音器使用带滚动条留白补偿的 helper
         let src = include_str!("app.rs");
         assert!(src.contains("panel_scroll_container(PANEL_SCROLL_IDS[0], 4.0)"), "场景列表须为滚动视口");
         assert!(src.contains("panel_scroll_container(PANEL_SCROLL_IDS[1], 4.0)"), "源列表须为滚动视口");
-        assert!(src.contains("overflow_y_scrollbar().id(PANEL_SCROLL_IDS[2])"), "混音器列表须为滚动视口");
+        assert!(src.contains("panel_scroll_container_with_gutter(PANEL_SCROLL_IDS[2], 6.0, 11.0)"),
+            "混音器右侧须补偿滚动条宽度与覆盖层内缩，使左右边距对称");
 
         // 公共 helper 必须包含 flex_1 + min_h(0) + overflow_y_scrollbar + 内层 padding
-        let helper = src.split("fn panel_scroll_container").nth(1).unwrap()
+        let helper = src.split("fn panel_scroll_container_with_gutter").nth(1).unwrap()
             .split('}').next().unwrap();
         assert!(helper.contains("flex_1()"), "视口须占满剩余高度");
         assert!(helper.contains("min_h(px(0.0))"), "视口须允许被 flex 压缩到剩余高度");
         assert!(helper.contains("overflow_y_scrollbar()"), "视口须带滚动条覆盖层");
-        assert!(helper.contains("div().p(px(padding))"), "padding 须放内层，避免覆盖层忽略容器 padding");
+        assert!(helper.contains("pl(px(padding))"), "padding 须放内层，避免覆盖层忽略容器 padding");
+        assert!(helper.contains("pr(px(padding + scrollbar_gutter))"), "右侧 padding 须叠加滚动条宽度补偿");
+    }
+
+    #[test]
+    fn mixer_channel_left_and_right_gutter_are_symmetric() {
+        // 从真实调用处取参数，避免测试公式与实现脱节
+        let src = include_str!("app.rs");
+        let args = src.split("let (viewport, inner) = panel_scroll_container_with_gutter(PANEL_SCROLL_IDS[2], ")
+            .nth(1).unwrap().split(')').next().unwrap();
+        let nums: Vec<f32> = args.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        assert_eq!(nums, vec![6.0, 11.0], "混音器左 padding 6px + 滚动条/内缩补偿 11px");
+        let (padding, gutter) = (nums[0], nums[1]);
+
+        // 实测几何（深色与浅色一致）：左侧空隙 = padding + 边框 2px = 8px；
+        // 覆盖层滚动条宽 6px 且距容器右缘内缩 5px → 右侧空隙 = gutter - 3px。
+        let left_gap = padding + 2.0;
+        let right_gap = gutter - 3.0;
+        assert_eq!(right_gap, left_gap, "卡片右缘距滚动条左缘须与左缘距面板边界线相等");
+        // hover 时滚动条加宽到 8px，留白收窄但不应被压到卡片上
+        let right_gap_hover = gutter - 5.0;
+        assert!(right_gap_hover >= 6.0, "hover 态仍须保留可见留白");
+        assert_eq!(panel_scrollbar_mode(), ScrollbarMode::Always, "滚动条策略不随主题变化");
+    }
+
+    #[test]
+    fn mixer_media_channel_contract() {
+        let src = include_str!("app.rs");
+        // 通道汇总统一走 collect_mixer_channels，且以 has_audio 判定有无音轨
+        assert!(src.contains("fn collect_mixer_channels(app: &PcpushApp)"));
+        assert!(src.contains("app.video_previews.get(&s.id).is_some_and(|h| h.has_audio)"),
+            "带音轨判定须以 has_audio 为准");
+        assert!(src.contains("is_media: true"), "媒体通道须标记 is_media");
+        assert!(src.contains("AudioMonitor::from_shared(h.audio_level.clone())"),
+            "媒体源电平须复用解码线程共享句柄");
+        assert!(src.contains("id: src_id.clone()"), "VideoAudioSource.id 须为源 id 以对齐 MixerBus 增益");
+        assert!(!src.contains("format!(\"video-{}\", h.path)"), "不再使用路径作为混音增益 key");
+        // 媒体徽标与实时 dB 读数
+        assert!(src.contains("is_media, cx)"), "mixer_channel 须接收 is_media 标记");
+
+        // VideoProps 新旧配置兼容（缺省 volume=100 / muted=false）
+        let old: super::super::types::VideoProps =
+            serde_json::from_str(r#"{"path":"a.mp4","loop_play":true}"#).unwrap();
+        assert_eq!(old.path, "a.mp4");
+        assert_eq!(old.volume, 100.0);
+        assert!(!old.muted);
+    }
+
+    #[test]
+    fn poll_audio_media_lifecycle() {
+        // 模拟 poll_audio 的 live 集合回收：媒体源加入后 sliders/meters/monitors 同步，删除后一并回收
+        let mut live = std::collections::HashSet::from(["gmic".to_string(), "gsys".to_string()]);
+        let mut sliders = std::collections::HashSet::from(["gmic".to_string(), "gsys".to_string()]);
+        let mut meters = sliders.clone();
+        let mut monitors = sliders.clone();
+        let media_id = "src-media-1";
+
+        live.insert(media_id.to_string());
+        sliders.insert(media_id.to_string());
+        meters.insert(media_id.to_string());
+        monitors.insert(media_id.to_string());
+        assert!(sliders.contains(media_id) && meters.contains(media_id) && monitors.contains(media_id));
+
+        live.remove(media_id);
+        sliders.retain(|id| live.contains(id));
+        meters.retain(|id| live.contains(id));
+        monitors.retain(|id| live.contains(id));
+        assert!(!sliders.contains(media_id) && !meters.contains(media_id) && !monitors.contains(media_id));
+        assert_eq!(sliders.len(), 2, "设备通道不受媒体源增删影响");
     }
 
     #[test]

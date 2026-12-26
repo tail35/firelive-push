@@ -18,6 +18,7 @@ use ffmpeg::util::frame::video::Video as VideoFrameFF;
 use ffmpeg::codec::decoder::Audio as AudioDecoder;
 
 use super::{EncodedPacket, PacketKind, StreamingError, VideoFrame};
+use super::audio_level::AudioLevel;
 use super::traits::AudioGrabber;
 
 /// 共享的视频最新帧（与 CamPreview 一致的模式）
@@ -44,6 +45,10 @@ pub struct VideoFileHandle {
     pub audio: SharedAudio,
     pub audio_rate: u32,
     pub audio_channels: u16,
+    /// 源文件是否带音轨（无音轨时 audio_rate/audio_channels 仍为探测默认值，须以此字段为准）
+    pub has_audio: bool,
+    /// 解码线程实时写入的双声道电平（未推流时也随解码刷新，供混音器 dB 栏显示）
+    pub audio_level: Arc<Mutex<AudioLevel>>,
     /// 源文件平均帧率（诊断 / 预览节奏核对用）。
     pub source_fps: f64,
     /// 当前解码的路径与循环状态（供 UI 判断是否需重启解码）
@@ -128,12 +133,15 @@ pub fn spawn_video_file(path: String, loop_play: bool) -> Result<VideoFileHandle
     let video: SharedVideo = Arc::new(Mutex::new(None));
     let updated = Arc::new(AtomicBool::new(false));
     let audio: SharedAudio = Arc::new(Mutex::new(Vec::new()));
+    let audio_level: Arc<Mutex<AudioLevel>> = Arc::new(Mutex::new(AudioLevel::default()));
+    let has_audio = aidx.is_some();
     let stop = Arc::new(AtomicBool::new(false));
     let published_frames = Arc::new(AtomicU64::new(0));
 
     let video_c = video.clone();
     let updated_c = updated.clone();
     let audio_c = audio.clone();
+    let audio_level_c = audio_level.clone();
     let stop_c = stop.clone();
     let published_c = published_frames.clone();
     let path_c = path.clone();
@@ -143,7 +151,8 @@ pub fn spawn_video_file(path: String, loop_play: bool) -> Result<VideoFileHandle
         .spawn(move || {
             if let Err(e) = decode_loop(&path_c, loop_play, vidx, aidx, audio_rate, audio_channels,
                                         (fps.0, fps.1), (tb.0, tb.1),
-                                        &video_c, &updated_c, &audio_c, &published_c, &stop_c) {
+                                        &video_c, &updated_c, &audio_c, &audio_level_c,
+                                        &published_c, &stop_c) {
                 log::error!("[VideoFile] decode error: {}", e);
             }
             log::info!("[VideoFile] decode thread exiting: {}", path_c);
@@ -151,8 +160,8 @@ pub fn spawn_video_file(path: String, loop_play: bool) -> Result<VideoFileHandle
         .map_err(|e| StreamingError::Ffmpeg(format!("spawn decode thread: {}", e)))?;
 
     Ok(VideoFileHandle {
-        video, updated, audio, audio_rate, audio_channels, source_fps,
-        path, loop_play, published_frames, stop,
+        video, updated, audio, audio_rate, audio_channels, has_audio, audio_level,
+        source_fps, path, loop_play, published_frames, stop,
     })
 }
 
@@ -169,6 +178,7 @@ fn decode_loop(
     video: &SharedVideo,
     updated: &AtomicBool,
     audio: &SharedAudio,
+    audio_level: &Arc<Mutex<AudioLevel>>,
     published: &AtomicU64,
     stop: &AtomicBool,
 ) -> Result<(), StreamingError> {
@@ -215,6 +225,10 @@ fn decode_loop(
     let mut fallback_next = Instant::now();
     let mut audio_epoch = Instant::now();
     let mut audio_samples_played: u64 = 0;
+    // 媒体源电平统计（入队前计算，未推流时队列触顶丢弃旧帧也不影响 dB 条）
+    let mut lr = [(0.0f64, 0.0f32, 0usize); 2];
+    let mut meter_last_flush = Instant::now();
+    let meter_ch = audio_channels.max(1) as usize;
     /// PTS 缺失时的媒体位置估算（按源帧间隔累计），仅用于日志诊断。
     let mut fallback_frames: u64 = 0;
     let mut loops = 0u32;
@@ -323,6 +337,17 @@ fn decode_loop(
                                 bytemuck::cast_slice(frame.data(0)).to_vec()
                             };
                             if !samples.is_empty() {
+                                // 交错 f32 PCM 拆 L/R 累计电平（入队前计算，未推流时也实时跳动）
+                                for frame in samples.chunks(meter_ch) {
+                                    let l = frame[0];
+                                    let r = frame.get(1).copied().unwrap_or(l);
+                                    AudioLevel::accumulate_lr(&mut lr, l, r);
+                                }
+                                if meter_last_flush.elapsed() >= Duration::from_millis(30) {
+                                    AudioLevel::flush_lr(audio_level, lr);
+                                    lr = [(0.0, 0.0, 0); 2];
+                                    meter_last_flush = Instant::now();
+                                }
                                 // 音频同样按真实时间入队，避免全速解码导致音画错位。
                                 let target = audio_epoch + Duration::from_secs_f64(
                                     audio_samples_played as f64 / audio_rate.max(1) as f64,

@@ -26,15 +26,54 @@ pub enum AudioKind {
     SystemAudio,
 }
 
-/// 一帧瞬时电平（dBFS，通常 -60..0）
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AudioLevel {
+/// 单声道瞬时电平（dBFS，通常 -60..0）
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelLevel {
     /// RMS 电平（dBFS）
     pub rms_db: f32,
     /// 峰值电平（dBFS）
     pub peak_db: f32,
     /// 峰值保持（dBFS），缓慢回落
     pub peak_hold_db: f32,
+}
+
+impl Default for ChannelLevel {
+    fn default() -> Self {
+        Self { rms_db: -60.0, peak_db: -60.0, peak_hold_db: -60.0 }
+    }
+}
+
+impl ChannelLevel {
+    /// RMS 归一化值
+    pub fn rms_norm(&self) -> f32 { AudioLevel::norm(self.rms_db) }
+    /// 峰值归一化值
+    pub fn peak_norm(&self) -> f32 { AudioLevel::norm(self.peak_db) }
+    /// 峰值保持归一化值
+    pub fn peak_hold_norm(&self) -> f32 { AudioLevel::norm(self.peak_hold_db) }
+}
+
+/// 一帧瞬时电平（双声道 L/R + 聚合值，dBFS，通常 -60..0）
+#[derive(Debug, Clone, Copy)]
+pub struct AudioLevel {
+    /// 聚合 RMS 电平（max(L, R)）
+    pub rms_db: f32,
+    /// 聚合峰值电平（max(L, R)）
+    pub peak_db: f32,
+    /// 聚合峰值保持（max(L, R)）
+    pub peak_hold_db: f32,
+    /// 左声道
+    pub left: ChannelLevel,
+    /// 右声道（单声道源时与 left 同步）
+    pub right: ChannelLevel,
+}
+
+impl Default for AudioLevel {
+    fn default() -> Self {
+        Self {
+            rms_db: -60.0, peak_db: -60.0, peak_hold_db: -60.0,
+            left: ChannelLevel::default(), right: ChannelLevel::default(),
+        }
+    }
 }
 
 impl AudioLevel {
@@ -53,6 +92,40 @@ impl AudioLevel {
     /// 峰值保持归一化值
     pub fn peak_hold_norm(&self) -> f32 {
         Self::norm(self.peak_hold_db)
+    }
+
+    /// 交错采样帧累加到 L/R 统计量 `[(sum_sq, peak, count); 2]`（单声道帧 r = l）。
+    pub fn accumulate_lr(lr: &mut [(f64, f32, usize); 2], l: f32, r: f32) {
+        for (i, x) in [l, r].into_iter().enumerate() {
+            lr[i].0 += (x as f64) * (x as f64);
+            let a = x.abs();
+            if a > lr[i].1 { lr[i].1 = a; }
+            lr[i].2 += 1;
+        }
+    }
+
+    /// 由交错采样缓冲的 L/R 统计刷新共享电平（30ms 节流由调用方控制）。
+    /// `lr[i] = (sum_sq, peak, count)`，i=0 为左、i=1 为右。
+    /// 峰值保持每次回落 0.4 dB，聚合字段取 L/R 最大值。
+    pub fn flush_lr(shared: &Arc<Mutex<AudioLevel>>, lr: [(f64, f32, usize); 2]) {
+        if let Ok(mut l) = shared.lock() {
+            let prev_hold = [l.left.peak_hold_db, l.right.peak_hold_db];
+            for (i, (sum_sq, peak, count)) in lr.into_iter().enumerate() {
+                let rms = if count > 0 { (sum_sq / count as f64).sqrt() as f32 } else { 0.0 };
+                let rms_db = if rms > 1e-7 { 20.0 * rms.log10() } else { -60.0 };
+                let peak_db = if peak > 1e-7 { 20.0 * peak.log10() } else { -60.0 };
+                let hold = if peak_db >= prev_hold[i] {
+                    peak_db
+                } else {
+                    (prev_hold[i] - 0.4).max(peak_db).max(-60.0)
+                };
+                let c = ChannelLevel { rms_db, peak_db, peak_hold_db: hold };
+                if i == 0 { l.left = c; } else { l.right = c; }
+            }
+            l.rms_db = l.left.rms_db.max(l.right.rms_db);
+            l.peak_db = l.left.peak_db.max(l.right.peak_db);
+            l.peak_hold_db = l.left.peak_hold_db.max(l.right.peak_hold_db);
+        }
     }
 }
 
@@ -154,9 +227,8 @@ mod imp {
         shared: Arc<Mutex<AudioLevel>>,
         stop: Arc<AtomicBool>,
     ) {
-        let mut sum_sq = 0.0f64;
-        let mut peak = 0.0f32;
-        let mut count = 0usize;
+        let mut lr = [(0.0f64, 0.0f32, 0usize); 2];
+        let ch = channels.max(1);
         let mut last_flush = std::time::Instant::now();
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -170,28 +242,20 @@ mod imp {
                 capture.0.GetBuffer(&mut data, &mut frames, &mut fl, None, None).ok();
                 // 0x2 = AUDCLNT_BUFFERFLAGS_SILENT：该包为静音填充，可忽略
                 if (fl & 0x2) == 0 && !data.is_null() {
-                    let n = frames as usize * channels;
+                    let n = frames as usize * ch;
                     if is_float && bytes_per_sample == 4 {
                         let slice = std::slice::from_raw_parts(data as *const f32, n);
-                        for &v in slice {
-                            let x = v as f32;
-                            sum_sq += (x as f64) * (x as f64);
-                            let a = x.abs();
-                            if a > peak {
-                                peak = a;
-                            }
-                            count += 1;
+                        for frame in slice.chunks(ch) {
+                            let l = frame[0] as f32;
+                            let r = frame.get(1).copied().unwrap_or(l) as f32;
+                            AudioLevel::accumulate_lr(&mut lr, l, r);
                         }
                     } else if bytes_per_sample == 2 {
                         let slice = std::slice::from_raw_parts(data as *const i16, n);
-                        for &v in slice {
-                            let x = v as f32 / 32768.0;
-                            sum_sq += (x as f64) * (x as f64);
-                            let a = x.abs();
-                            if a > peak {
-                                peak = a;
-                            }
-                            count += 1;
+                        for frame in slice.chunks(ch) {
+                            let l = frame[0] as f32 / 32768.0;
+                            let r = frame.get(1).copied().unwrap_or(frame[0]) as f32 / 32768.0;
+                            AudioLevel::accumulate_lr(&mut lr, l, r);
                         }
                     }
                 }
@@ -202,39 +266,10 @@ mod imp {
             }
             // 每 ~30ms 刷新一次共享电平，避免过于频繁锁 Mutex
             if last_flush.elapsed() >= Duration::from_millis(30) {
-                flush(&shared, sum_sq, peak, count);
-                sum_sq = 0.0;
-                peak = 0.0;
-                count = 0;
+                AudioLevel::flush_lr(&shared, lr);
+                lr = [(0.0, 0.0, 0); 2];
                 last_flush = std::time::Instant::now();
             }
-        }
-    }
-
-    fn flush(shared: &Arc<Mutex<AudioLevel>>, sum_sq: f64, peak: f32, count: usize) {
-        let rms = if count > 0 {
-            ((sum_sq / count as f64).sqrt()) as f32
-        } else {
-            0.0
-        };
-        let rms_db = if rms > 1e-7 {
-            20.0 * rms.log10()
-        } else {
-            -60.0
-        };
-        let peak_db = if peak > 1e-7 {
-            20.0 * peak.log10()
-        } else {
-            -60.0
-        };
-        if let Ok(mut l) = shared.lock() {
-            l.rms_db = rms_db;
-            if peak_db >= l.peak_hold_db {
-                l.peak_hold_db = peak_db;
-            } else {
-                l.peak_hold_db = (l.peak_hold_db - 0.4).max(peak_db).max(-60.0);
-            }
-            l.peak_db = peak_db;
         }
     }
 }
@@ -258,6 +293,15 @@ impl AudioMonitor {
             stop,
             _thread: Some(thread),
         })
+    }
+
+    /// 包装一份外部共享电平（媒体源解码线程写入），统一交给混音器 UI，不启动额外线程。
+    pub fn from_shared(shared: Arc<Mutex<AudioLevel>>) -> Self {
+        Self {
+            shared,
+            stop: Arc::new(AtomicBool::new(false)),
+            _thread: None,
+        }
     }
 
     /// 读取当前电平快照
@@ -336,3 +380,53 @@ pub const DEFAULT_DEVICE_LABEL: &str = "系统默认设备";
 
 /// 给 UI 的刷新间隔（电平表轮询节奏）
 pub const METER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> Arc<Mutex<AudioLevel>> {
+        Arc::new(Mutex::new(AudioLevel::default()))
+    }
+
+    #[test]
+    fn stereo_level_splits_lr_and_aggregates_max() {
+        let s = shared();
+        // 左 -6 dB (0.5)，右 -12 dB (0.25)，各 1 帧
+        let mut lr = [(0.0f64, 0.0f32, 0usize); 2];
+        AudioLevel::accumulate_lr(&mut lr, 0.5, 0.25);
+        AudioLevel::flush_lr(&s, lr);
+        let l = s.lock().unwrap();
+        assert!((l.left.peak_db - (-6.0206)).abs() < 0.01);
+        assert!((l.right.peak_db - (-12.0412)).abs() < 0.01);
+        assert!((l.peak_db - l.left.peak_db).abs() < 1e-6, "聚合峰值应取 L/R 最大值");
+        assert!((l.left.rms_db - l.left.peak_db).abs() < 1e-6);
+        assert!((l.right.rms_db - l.right.peak_db).abs() < 1e-6);
+    }
+
+    #[test]
+    fn peak_hold_decays_and_silence_floor() {
+        let s = shared();
+        let mut lr = [(0.0f64, 0.0f32, 0usize); 2];
+        AudioLevel::accumulate_lr(&mut lr, 0.5, 0.5);
+        AudioLevel::flush_lr(&s, lr);
+        let peak = s.lock().unwrap().peak_hold_db;
+        assert!((peak - (-6.0206)).abs() < 0.01);
+
+        // 随后静音：peak 掉到 -60，peak_hold 每 30ms 仅回落 0.4 dB
+        AudioLevel::flush_lr(&s, [(0.0, 0.0, 0); 2]);
+        let l = s.lock().unwrap();
+        assert_eq!(l.peak_db, -60.0);
+        assert!((l.peak_hold_db - (peak - 0.4)).abs() < 0.01);
+        assert_eq!(l.left.peak_hold_db, l.right.peak_hold_db);
+    }
+
+    #[test]
+    fn audio_monitor_from_shared_uses_same_arc() {
+        let s = shared();
+        let m = AudioMonitor::from_shared(s.clone());
+        assert_eq!(m.level_arc().lock().unwrap().peak_db, -60.0);
+        AudioLevel::flush_lr(&s, [(0.01, 0.5, 1); 2]);
+        assert!((m.level().peak_db - (-6.0206)).abs() < 0.01);
+    }
+}

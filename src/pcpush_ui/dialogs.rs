@@ -1159,11 +1159,11 @@ impl SettingsWindow {
                  a.rec_audio_bitrate_kbps, a.rec_hw_preset.clone(), a.rec_hw_tune.clone())
             }
             None => ("libx264".to_string(), "CBR".to_string(), 2u32, "medium".to_string(),
-                     "main".to_string(), "film".to_string(), "bframes=0".to_string(),
+                     "main".to_string(), "film".to_string(), String::new(),
                      "aac".to_string(), 2500u32, 48u32,
                      "MP4".to_string(), crate::pcpush_ui::config::default_rec_dir(), "自定义编码".to_string(), "自定义编码".to_string(),
                      "libx264".to_string(), "CBR".to_string(), 2u32, "medium".to_string(),
-                     "main".to_string(), "film".to_string(), "bframes=0".to_string(),
+                     "main".to_string(), "film".to_string(), String::new(),
                      "aac".to_string(), 2500u32, 48u32, "p4（默认）".to_string(), "hq".to_string()),
         };
         // 兜底：旧版曾把录制编码模式存为「自动」（该选项已移除），统一回落到「自定义编码」。
@@ -1180,7 +1180,7 @@ impl SettingsWindow {
         let cpu_preset = cx.new(|cx| SelectState::new(CPU_PRESETS.to_vec(), Some(IndexPath::new(idx_of(CPU_PRESETS, &cp))), window, cx));
         let video_profile = cx.new(|cx| SelectState::new(VIDEO_PROFILES.to_vec(), Some(IndexPath::new(idx_of(VIDEO_PROFILES, &vp))), window, cx));
         let video_tune = cx.new(|cx| SelectState::new(VIDEO_TUNES.to_vec(), Some(IndexPath::new(idx_of(VIDEO_TUNES, &vt))), window, cx));
-        let x264_options_input = cx.new(|cx| InputState::new(window, cx).placeholder("bframes=0"));
+        let x264_options_input = cx.new(|cx| InputState::new(window, cx).placeholder("可选：bframes=0 等 x264 参数"));
         x264_options_input.update(cx, |st, inner_cx| st.set_value(xo.clone(), window, inner_cx));
         let audio_encoder = cx.new(|cx| SelectState::new(aencs.clone(), Some(IndexPath::new(idx_of(&aencs, &ae))), window, cx));
         let audio_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("48"));
@@ -1202,7 +1202,7 @@ impl SettingsWindow {
         let rec_cpu_preset = cx.new(|cx| SelectState::new(CPU_PRESETS.to_vec(), Some(IndexPath::new(idx_of(CPU_PRESETS, &rcp))), window, cx));
         let rec_video_profile = cx.new(|cx| SelectState::new(VIDEO_PROFILES.to_vec(), Some(IndexPath::new(idx_of(VIDEO_PROFILES, &rvp))), window, cx));
         let rec_video_tune = cx.new(|cx| SelectState::new(VIDEO_TUNES.to_vec(), Some(IndexPath::new(idx_of(VIDEO_TUNES, &rvt))), window, cx));
-        let rec_x264_options_input = cx.new(|cx| InputState::new(window, cx).placeholder("bframes=0"));
+        let rec_x264_options_input = cx.new(|cx| InputState::new(window, cx).placeholder("可选：bframes=0 等 x264 参数"));
         rec_x264_options_input.update(cx, |st, inner_cx| st.set_value(rxo.clone(), window, inner_cx));
         let rec_audio_encoder = cx.new(|cx| SelectState::new(aencs.clone(), Some(IndexPath::new(idx_of(&aencs, &rae))), window, cx));
         let rec_audio_bitrate_input = cx.new(|cx| InputState::new(window, cx).placeholder("48"));

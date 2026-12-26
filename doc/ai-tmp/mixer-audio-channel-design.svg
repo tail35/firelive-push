@@ -1,0 +1,122 @@
+<svg viewBox="0 0 680 500" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>firepush 混音器最佳展示设计：媒体源同名通道 + 带 dB 刻度的横向双声道电平</title>
+<desc>左侧为混音器面板设计稿：麦克风、系统声音、以及添加带音轨媒体源后自动出现的同名「产品演示.mp4」通道；每条通道显示实时 dB 数字、0 至 -60 dB 刻度、L/R 双声道绿黄红电平条与峰值保持线，底部为静音、音量滑块与菜单。右侧为设计理由。</desc>
+<defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+</defs>
+<text x="40" y="32" font-family="var(--font-sans)" font-size="15" font-weight="500" fill="var(--foreground)">firepush 混音器展示设计（推荐方案）</text>
+<text x="40" y="50" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">横向卡片骨架不变：补媒体源同名通道 + dB 刻度与实时读数</text>
+
+<rect x="40" y="62" width="300" height="402" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="0.5"/>
+<text x="56" y="88" font-family="var(--font-sans)" font-size="14" font-weight="500" fill="var(--foreground)">混音器</text>
+<text x="270" y="88" text-anchor="end" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">3 路</text>
+<line x1="40" y1="100" x2="340" y2="100" stroke="var(--border)" stroke-width="0.5"/>
+
+<rect x="48" y="112" width="276" height="104" rx="8" fill="var(--secondary)" stroke="var(--border)" stroke-width="0.5"/>
+<text x="58" y="134" font-family="var(--font-sans)" font-size="13" fill="var(--foreground)">麦克风</text>
+<text x="314" y="134" text-anchor="end" font-family="var(--font-mono)" font-size="12" fill="var(--foreground)">-14.2 dB</text>
+<text x="58" y="154" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">0</text>
+<text x="106" y="154" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-12</text>
+<text x="154" y="154" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-24</text>
+<text x="202" y="154" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-36</text>
+<text x="250" y="154" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-48</text>
+<text x="296" y="154" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-60</text>
+<rect x="58" y="160" width="256" height="7" rx="2" fill="var(--border)"/>
+<rect x="58" y="160" width="192" height="7" rx="2" fill="var(--viz-series-7)"/>
+<rect x="250" y="160" width="12" height="7" fill="var(--viz-series-6)"/>
+<rect x="262" y="160" width="4" height="7" fill="var(--viz-series-8)"/>
+<rect x="264" y="160" width="2" height="7" fill="var(--foreground)"/>
+<rect x="58" y="171" width="256" height="7" rx="2" fill="var(--border)"/>
+<rect x="58" y="171" width="184" height="7" rx="2" fill="var(--viz-series-7)"/>
+<rect x="242" y="171" width="10" height="7" fill="var(--viz-series-6)"/>
+<rect x="254" y="171" width="2" height="7" fill="var(--foreground)"/>
+<circle cx="68" cy="199" r="7" fill="var(--viz-series-1)"/>
+<rect x="88" y="196" width="196" height="5" rx="2" fill="var(--border)"/>
+<rect x="88" y="196" width="118" height="5" rx="2" fill="var(--viz-series-1)"/>
+<circle cx="206" cy="198" r="5" fill="var(--foreground)"/>
+<circle cx="306" cy="199" r="2" fill="var(--muted-foreground)"/>
+<circle cx="306" cy="193" r="2" fill="var(--muted-foreground)"/>
+<circle cx="306" cy="205" r="2" fill="var(--muted-foreground)"/>
+
+<rect x="48" y="228" width="276" height="104" rx="8" fill="var(--secondary)" stroke="var(--border)" stroke-width="0.5"/>
+<text x="58" y="250" font-family="var(--font-sans)" font-size="13" fill="var(--foreground)">系统声音</text>
+<text x="314" y="250" text-anchor="end" font-family="var(--font-mono)" font-size="12" fill="var(--foreground)">-32.6 dB</text>
+<text x="58" y="270" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">0</text>
+<text x="106" y="270" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-12</text>
+<text x="154" y="270" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-24</text>
+<text x="202" y="270" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-36</text>
+<text x="250" y="270" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-48</text>
+<text x="296" y="270" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-60</text>
+<rect x="58" y="276" width="256" height="7" rx="2" fill="var(--border)"/>
+<rect x="58" y="276" width="117" height="7" rx="2" fill="var(--viz-series-7)"/>
+<rect x="175" y="276" width="2" height="7" fill="var(--foreground)"/>
+<rect x="58" y="287" width="256" height="7" rx="2" fill="var(--border)"/>
+<rect x="58" y="287" width="112" height="7" rx="2" fill="var(--viz-series-7)"/>
+<rect x="170" y="287" width="2" height="7" fill="var(--foreground)"/>
+<circle cx="68" cy="315" r="7" fill="var(--viz-series-1)"/>
+<rect x="88" y="312" width="196" height="5" rx="2" fill="var(--border)"/>
+<rect x="88" y="312" width="118" height="5" rx="2" fill="var(--viz-series-1)"/>
+<circle cx="206" cy="314" r="5" fill="var(--foreground)"/>
+<circle cx="306" cy="315" r="2" fill="var(--muted-foreground)"/>
+<circle cx="306" cy="309" r="2" fill="var(--muted-foreground)"/>
+<circle cx="306" cy="321" r="2" fill="var(--muted-foreground)"/>
+
+<rect x="48" y="344" width="276" height="104" rx="8" fill="var(--secondary)" stroke="var(--viz-series-1)" stroke-width="1.5"/>
+<text x="58" y="366" font-family="var(--font-sans)" font-size="13" fill="var(--foreground)">产品演示.mp4</text>
+<rect x="164" y="353" width="34" height="17" rx="4" fill="var(--viz-series-1)"/>
+<text x="181" y="365" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--foreground)">媒体</text>
+<text x="314" y="366" text-anchor="end" font-family="var(--font-mono)" font-size="12" fill="var(--foreground)">-8.7 dB</text>
+<text x="58" y="386" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">0</text>
+<text x="106" y="386" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-12</text>
+<text x="154" y="386" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-24</text>
+<text x="202" y="386" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-36</text>
+<text x="250" y="386" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-48</text>
+<text x="296" y="386" font-family="var(--font-sans)" font-size="11" fill="var(--muted-foreground)">-60</text>
+<rect x="58" y="392" width="256" height="7" rx="2" fill="var(--border)"/>
+<rect x="58" y="392" width="214" height="7" rx="2" fill="var(--viz-series-7)"/>
+<rect x="272" y="392" width="15" height="7" fill="var(--viz-series-6)"/>
+<rect x="287" y="392" width="7" height="7" fill="var(--viz-series-8)"/>
+<rect x="296" y="392" width="2" height="7" fill="var(--foreground)"/>
+<rect x="58" y="403" width="256" height="7" rx="2" fill="var(--border)"/>
+<rect x="58" y="403" width="210" height="7" rx="2" fill="var(--viz-series-7)"/>
+<rect x="268" y="403" width="14" height="7" fill="var(--viz-series-6)"/>
+<rect x="282" y="403" width="6" height="7" fill="var(--viz-series-8)"/>
+<rect x="290" y="403" width="2" height="7" fill="var(--foreground)"/>
+<circle cx="68" cy="431" r="7" fill="var(--viz-series-1)"/>
+<rect x="88" y="428" width="196" height="5" rx="2" fill="var(--border)"/>
+<rect x="88" y="428" width="140" height="5" rx="2" fill="var(--viz-series-1)"/>
+<circle cx="228" cy="430" r="5" fill="var(--foreground)"/>
+<circle cx="306" cy="431" r="2" fill="var(--muted-foreground)"/>
+<circle cx="306" cy="425" r="2" fill="var(--muted-foreground)"/>
+<circle cx="306" cy="437" r="2" fill="var(--muted-foreground)"/>
+
+<rect x="332" y="108" width="6" height="148" rx="3" fill="var(--viz-series-1)"/>
+
+<text x="368" y="88" font-family="var(--font-sans)" font-size="14" font-weight="500" fill="var(--foreground)">为什么这样设计</text>
+<line x1="360" y1="100" x2="640" y2="100" stroke="var(--border)" stroke-width="0.5"/>
+
+<rect x="368" y="112" width="272" height="76" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="0.5"/>
+<text x="380" y="134" font-family="var(--font-sans)" font-size="13" font-weight="500" fill="var(--foreground)">1. 横向卡片，不照搬 OBS 竖条</text>
+<text x="380" y="155" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">混音器仅约 246px 宽；横向卡片能完整容纳</text>
+<text x="380" y="173" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">名称 + dB + 滑块 + 菜单，密度更高、滚动更少</text>
+
+<rect x="368" y="200" width="272" height="76" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="0.5"/>
+<text x="380" y="222" font-family="var(--font-sans)" font-size="13" font-weight="500" fill="var(--foreground)">2. 实时 dB 读数 + 0~-60 刻度</text>
+<text x="380" y="243" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">保留现有横向条骨架，升级为带刻度的 dB 栏；</text>
+<text x="380" y="261" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">静音显示 -∞，一眼看出「在动、多大、有无削波」</text>
+
+<rect x="368" y="288" width="272" height="76" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="0.5"/>
+<text x="380" y="310" font-family="var(--font-sans)" font-size="13" font-weight="500" fill="var(--foreground)">3. 双声道 L/R + 绿黄红阈值</text>
+<text x="380" y="331" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">-12 dB 以下绿、接近 0 dB 黄/红，白色峰值保持；</text>
+<text x="380" y="349" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">沿用独立实体自驱刷新，空闲 0 重绘、CPU 不变</text>
+
+<rect x="368" y="376" width="272" height="88" rx="8" fill="var(--card)" stroke="var(--viz-series-1)" stroke-width="0.5"/>
+<text x="380" y="398" font-family="var(--font-sans)" font-size="13" font-weight="500" fill="var(--foreground)">4. 媒体源同名通道 +「媒体」徽标</text>
+<text x="380" y="419" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">带音轨媒体源添加后自动生成，与源同名、随源删除；</text>
+<text x="380" y="437" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">无音轨不生成；徽标区分设备通道与媒体通道</text>
+<text x="380" y="455" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">音量/静音写回该媒体源并参与推流混音</text>
+
+<text x="40" y="486" font-family="var(--font-sans)" font-size="12" fill="var(--muted-foreground)">配色全走既有深浅色主题令牌；左右 8px 对称边距、Always 滚动条与实时预览/取消回滚机制零改动</text>
+</svg>

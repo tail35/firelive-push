@@ -29,7 +29,7 @@ fn def_keyframe_interval() -> u32 { 2 }
 fn def_cpu_preset() -> String { "medium".to_string() }
 fn def_video_profile() -> String { "main".to_string() }
 fn def_video_tune() -> String { "film".to_string() }
-fn def_x264_options() -> String { "bframes=0".to_string() }
+fn def_x264_options() -> String { String::new() }
 fn def_audio_encoder() -> String { "aac".to_string() }
 fn def_video_bitrate() -> u32 { 2500 }
 fn def_audio_bitrate() -> u32 { 48 }

@@ -172,3 +172,36 @@ fn sync_scrollbar_mode(cx: &mut App) {
   2. 混音器溢出时静止状态即显示滚动条，「系统声音」下方内容明显提示可继续滚动。
   3. 设置 → 外观 → 选「浅色」实时变色，源/混音器滚动条随主题变浅灰；点「取消」回滚深色，滚动条模式保持不变。
   4. 未溢出项（原 5 个源 / 2 个全局通道）不出现多余滚动条。
+
+---
+
+## 8. 后续微调：混音器通道卡片左右边距对称（2026-12-23）
+
+### 8.1 诉求与根因
+
+混音器面板里「麦克风」「系统声音」等通道卡片，右缘到滚动条的留白应与左缘到面板左边界线的留白相等。实测发现滚动条为 **overlay 覆盖层**，不占布局宽度，且自身距容器右缘还有约 5px 内缩；只给左右相同 `p(px(6.0))` 时，右侧 6px padding 被滚动条覆盖，卡片几乎贴住滚动条。
+
+### 8.2 设计
+
+- 把公共 helper 扩展为 `panel_scroll_container_with_gutter(id, padding, scrollbar_gutter)`，内层容器由 `p(padding)` 改为 `pl/pr/pt/pb`，其中 `pr = padding + scrollbar_gutter`；原 `panel_scroll_container()` 以 `gutter = 0` 委托，场景/源面板行为完全不变。
+- 混音器调用 `panel_scroll_container_with_gutter(PANEL_SCROLL_IDS[2], 6.0, 11.0)`。11px = 常态滚动条 6px + 覆盖层右缘内缩约 5px，经实机像素标定。
+- 颜色仍走 `rgb()`/`rgba()` 主题令牌；`preview_theme()` 中的 `sync_scrollbar_mode()`（`ScrollbarMode::Always`）、实时预览 / 保存写盘 / 取消回滚机制零改动，不新增设置项。
+
+### 8.3 实机像素验证（深色与浅色一致）
+
+在 y=790 扫描线（相对混音器面板 crop 起点）测量：
+
+| 位置 | 改前 | gutter=6 | gutter=11（最终） |
+|---|---|---|---|
+| 面板左边界线 → 卡片左边框 | 5 → 14（空隙 8px） | 5 → 14（8px） | 5 → 14（8px） |
+| 卡片右边框 → 滚动条左缘 | 卡片被覆盖，0px | 235 → 239（3–4px） | 230 → 239（8px） |
+| 结论 | 不对称 | 仍差约 5px | **8px = 8px，对称** |
+
+- 浅色主题下相同坐标颜色由 `(26,26,46)/(44,62,107)/(74,74,77)` 变为 `(251,251,251)/(231,231,231)/(173,173,173)`，几何完全一致；点「取消」回滚深色且 `prefs.json` 未写盘。
+- 滚轮滚动混音器内容仍有像素变化（diff bbox `(9,37,239,181)`），滚动与拖动功能未受影响。
+- 验证时临时注入 4 个音频通道使混音器溢出，结束后已恢复原 `scenes.json`（5 个源）/ `prefs.json`（theme=0）。
+
+### 8.4 回归
+
+- 新增 `mixer_channel_left_and_right_gutter_are_symmetric`（源码契约 + 实测标定的边距公式 + hover 态留白 + 滚动条策略不随主题变化）；`panel_scroll_viewport_contract` 同步更新为带 gutter 的 helper 断言。
+- `cargo test --features live --bin firepush`：**79 passed / 0 failed / 1 ignored**（连续多次）；`cargo build --release --features live` 通过。
