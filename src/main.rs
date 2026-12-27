@@ -247,10 +247,12 @@ mod rtmp_self_test {
                 return;
             }
         };
+        let backup = std::env::var("RTMP_BACKUP_URL").ok().filter(|u| !u.is_empty());
         log::info!(
-            "[SELFTEST] 使用推流地址来源: {} | 地址: {}",
+            "[SELFTEST] 使用推流地址来源: {} | 地址: {} | 备份地址: {}",
             source,
-            mask_secret(&url)
+            mask_secret(&url),
+            backup.as_deref().map(mask_secret).unwrap_or_else(|| "<none>".into())
         );
 
         // 采集：造一个"活的"测试画面（每帧平移的彩色条），证明推流的是真实视频帧。
@@ -282,6 +284,7 @@ mod rtmp_self_test {
         // 转码 + 推流配置
         let mut cfg = StreamingConfig::default();
         cfg.rtmp_primary_url = url.clone();
+        cfg.rtmp_backup_url = backup.clone();
         cfg.video_source = VideoSource::Camera;
         cfg.output_width = w;
         cfg.output_height = h;
@@ -320,23 +323,35 @@ mod rtmp_self_test {
             }
         }
 
-        // 推 8 秒，期间引擎持续写视频包
-        let push_secs = 8u64;
+        // 推流时长：默认 8 秒，可用 RTMP_PUSH_SECS 延长（用于播放器拉流联调）
+        let push_secs = std::env::var("RTMP_PUSH_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(8);
         std::thread::sleep(Duration::from_secs(push_secs));
         let v = engine.video_packets();
         let a = engine.audio_packets();
         let errs = engine.push_error_count();
+        let snap = engine.stats.lock().unwrap().clone();
+        for s in &snap.streams {
+            log::info!(
+                "[SELFTEST] 线路 {}: connected={} fps={:.1} dropped_total={} drop_rate={:.2}%",
+                s.name, s.connected, s.fps, s.dropped_total, s.drop_rate
+            );
+        }
+        let backup_ok = backup.is_none()
+            || (snap.streams.len() >= 2 && snap.streams[1].connected);
         log::info!(
-            "[SELFTEST] 推流 {}s: video_packets={} audio_packets={} push_errors={}",
-            push_secs, v, a, errs
+            "[SELFTEST] 推流 {}s: video_packets={} audio_packets={} push_errors={} backup_ok={}",
+            push_secs, v, a, errs, backup_ok
         );
         let _ = engine.stop();
         let _ = pub_thread.join();
         log::info!("[SELFTEST] 总耗时 {:.1}s", start.elapsed().as_secs_f64());
-        if v == 0 || a == 0 || errs > 0 {
+        if v == 0 || a == 0 || errs > 0 || !backup_ok {
             panic!(
-                "[SELFTEST] ❌ 推流未真正写出数据 (video_packets={}, audio_packets={}, push_errors={})",
-                v, a, errs
+                "[SELFTEST] ❌ 推流未真正写出数据 (video_packets={}, audio_packets={}, push_errors={}, backup_ok={})",
+                v, a, errs, backup_ok
             );
         }
         log::info!(
